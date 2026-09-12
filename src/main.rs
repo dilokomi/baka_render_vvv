@@ -2,10 +2,13 @@ use std::{sync::OnceLock, time};
 
 use sdl3::{event::Event, messagebox, video::Window};
 use tracing::info;
+mod r_vulkan;
+use r_vulkan::{BakaRender, VsyncMode};
 
-/// 保存主窗口泄漏出来的地址，供 panic 钩子作为弹窗的父窗口使用。
+/// 保存主窗口的地址，供 panic 钩子作为弹窗的父窗口使用。
 static WINDOW: OnceLock<usize> = OnceLock::new();
 static PANIC_MESSAGE: OnceLock<String> = OnceLock::new();
+
 
 fn main() {
     tracing_subscriber::fmt::init();
@@ -54,6 +57,10 @@ fn main() {
         info!("Primary display: {}", display_name);
 
         let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
+    }
+    {
+        let _span = tracing::info_span!("render init").entered();
+        let _render = BakaRender::new(window, VsyncMode::Mailbox);
     }
     {
         let _span = tracing::info_span!("main loop").entered();

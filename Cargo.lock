@@ -16,6 +16,7 @@ name = "baka_render_vvv"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "bitflags",
  "sdl3",
  "tokio",
  "tracing",
