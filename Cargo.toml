@@ -9,6 +9,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 sdl3 = { version = "0", features = ["ash"] }
+bitflags = "2.13.2"
 
 [profile.dev.package."*"]
 opt-level = 2
