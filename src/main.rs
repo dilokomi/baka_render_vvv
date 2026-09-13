@@ -3,12 +3,11 @@ use std::{sync::OnceLock, time};
 use sdl3::{event::Event, messagebox, video::Window};
 use tracing::info;
 mod r_vulkan;
-use r_vulkan::{BakaRender, VsyncMode};
+use r_vulkan::BakaRender;
 
 /// 保存主窗口的地址，供 panic 钩子作为弹窗的父窗口使用。
 static WINDOW: OnceLock<usize> = OnceLock::new();
 static PANIC_MESSAGE: OnceLock<String> = OnceLock::new();
-
 
 fn main() {
     tracing_subscriber::fmt::init();
@@ -18,15 +17,8 @@ fn main() {
         if PANIC_MESSAGE.set(e.to_string()).is_ok() {
             //只在第一次panic时显示弹窗
             //窗口还没创建时是 `None`，此时弹窗退化成没有父窗口。
-            let window = WINDOW
-                .get()
-                .map(|addr| unsafe { &*(*addr as *const Window) });
-            let _ = messagebox::show_simple_message_box(
-                messagebox::MessageBoxFlag::ERROR,
-                "error",
-                &e.to_string(),
-                window,
-            );
+            let window = WINDOW.get().map(|addr| unsafe { &*(*addr as *const Window) });
+            let _ = messagebox::show_simple_message_box(messagebox::MessageBoxFlag::ERROR, "error", &e.to_string(), window);
         }
     }));
     let sdl_context;
@@ -34,6 +26,7 @@ fn main() {
     let window: &'static Window;
     {
         let _span = tracing::info_span!("sdl init").entered();
+        info!("platform: {}", std::env::consts::OS);
         sdl_context = sdl3::init().unwrap();
         video_subsystem = sdl_context.video().unwrap();
         window = Box::leak(Box::new(
@@ -60,7 +53,7 @@ fn main() {
     }
     {
         let _span = tracing::info_span!("render init").entered();
-        let _render = BakaRender::new(window, VsyncMode::Mailbox);
+        let _render = BakaRender::new(window);
     }
     {
         let _span = tracing::info_span!("main loop").entered();
@@ -79,5 +72,4 @@ fn main() {
             last_tick = time.elapsed();
         }
     }
-    
 }
