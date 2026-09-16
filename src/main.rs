@@ -60,7 +60,9 @@ fn main() {
         let _span = tracing::info_span!("main loop").entered();
         let mut event_pump = sdl_context.event_pump().unwrap();
         let time = time::Instant::now();
+        let mut last_second = time.elapsed();//用于计算fps
         let mut last_tick = time.elapsed();
+        let mut fps = 0;
         info!("Starting main loop");
         'running: loop {
             for event in event_pump.poll_iter() {
@@ -71,7 +73,15 @@ fn main() {
             }
             render.draw_frame();
             let _frame_time = time.elapsed() - last_tick; //帧生成时间
+            
+            if time.elapsed() - last_second >= time::Duration::from_secs(1) {
+                info!("FPS: {}", fps);
+                fps = 0;
+                last_second += time::Duration::from_secs(1);
+            }
             last_tick = time.elapsed();
+            fps += 1;   
+            
         }
         render.wait_idle();
     }
