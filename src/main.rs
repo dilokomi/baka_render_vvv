@@ -51,9 +51,10 @@ fn main() {
 
         let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
     }
+    let mut render;
     {
         let _span = tracing::info_span!("render init").entered();
-        let _render = BakaRender::new(window);
+        render = BakaRender::new(window);
     }
     {
         let _span = tracing::info_span!("main loop").entered();
@@ -68,8 +69,10 @@ fn main() {
                     _ => {}
                 }
             }
+            render.draw_frame();
             let _frame_time = time.elapsed() - last_tick; //帧生成时间
             last_tick = time.elapsed();
         }
+        render.wait_idle();
     }
 }

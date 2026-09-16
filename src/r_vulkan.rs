@@ -1,32 +1,48 @@
-use ash::{khr::swapchain, vk};
+use ash::vk;
 use bitflags::bitflags;
+use sdl3::render;
 use std::ffi::CString;
 use tracing::info;
-static VK_API_VERSION: u32 = vk::API_VERSION_1_3;
+const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
+const MAX_FRAMES_IN_FLIGHT: usize = 2;
+const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
 bitflags! {
     #[derive(Debug)]
     struct RenderFeatures: u64 {
         const MailboxPresent        = 1<<0;
         const Colorspace            = 1<<1;
         const HDRMetadata           = 1<<2;
-        const ColorSpacescRGB       = 1<<3;
-        const ColorSpaceHDR10PQ     = 1<<4;
+        const ColorSpaceSCRGB       = 1<<3;
     }
 }
 pub struct BakaRender<'a> {
     window: &'a sdl3::video::Window,
     pub render_features: RenderFeatures,
+    frame_index: usize,
     vulkan_entry: ash::Entry,
     vulkan_instance: ash::Instance,
     vulkan_physical_device: ash::vk::PhysicalDevice,
     vulkan_surface: ash::vk::SurfaceKHR,
-    queue_family_indice: u32,
+    queue_family_index: u32,
     vulkan_device: ash::Device,
+    graphics_queue: vk::Queue,
+    present_queue: vk::Queue,
     swapchain_loader: ash::khr::swapchain::Device,
     swapchain_format: vk::SurfaceFormatKHR,
     swapchain_extent: vk::Extent2D,
     swapchain_present_mode: vk::PresentModeKHR,
     swapchain: ash::vk::SwapchainKHR,
+    swapchain_images: Vec<vk::Image>,
+    swapchain_image_views: Vec<vk::ImageView>,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline_cache: vk::PipelineCache,
+    graphics_pipeline: vk::Pipeline,
+    command_pool: vk::CommandPool,
+    command_buffers: Vec<vk::CommandBuffer>,
+
+    present_complete_semaphores: Vec<vk::Semaphore>,
+    render_finished_semaphores: Vec<vk::Semaphore>,
+    in_flight_fences: Vec<vk::Fence>,
 }
 impl<'a> BakaRender<'a> {
     fn is_extension_exists(extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
@@ -43,14 +59,16 @@ impl<'a> BakaRender<'a> {
         let vulkan_physical_device = Self::pick_physical_device(&vulkan_instance);
         let surface_loader = ash::khr::surface::Instance::new(&vulkan_entry, &vulkan_instance);
         let vulkan_surface = Self::create_surface(window, &vulkan_instance);
-        let queue_family_indice =
-            Self::find_queue_family_indice(&vulkan_instance, vulkan_physical_device, &surface_loader, vulkan_surface);
+        let queue_family_index =
+            Self::find_queue_family_index(&vulkan_instance, vulkan_physical_device, &surface_loader, vulkan_surface);
         let vulkan_device = Self::create_logical_device(
             &vulkan_instance,
             vulkan_physical_device,
-            queue_family_indice,
+            queue_family_index,
             &mut render_features,
         );
+        let graphics_queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
+        let present_queue = graphics_queue;
         let swapchain_loader = ash::khr::swapchain::Device::new(&vulkan_instance, &vulkan_device);
         let swapchain_capabilities = unsafe {
             surface_loader
@@ -70,21 +88,86 @@ impl<'a> BakaRender<'a> {
             &swapchain_extent,
             &swapchain_present_mode,
         );
+        let swapchain_images = unsafe {
+            swapchain_loader
+                .get_swapchain_images(swapchain)
+                .expect("Failed to get swapchain images")
+        };
+        let swapchain_image_views = Self::create_swapchain_image_views(&vulkan_device, &swapchain_format, &swapchain_images);
+        let pipeline_layout = unsafe {
+            vulkan_device
+                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+                .expect("Failed to create pipeline layout")
+        };
+        let pipeline_cache = unsafe {
+            vulkan_device
+                .create_pipeline_cache(
+                    &vk::PipelineCacheCreateInfo::default().initial_data(&std::fs::read(PIPELINE_CACHE_PATH).unwrap_or_default()),
+                    None,
+                )
+                .expect("Failed to create pipeline cache")
+        };
+        let graphics_pipeline = Self::create_graphics_pipeline(
+            &vulkan_device,
+            swapchain_extent,
+            &swapchain_format,
+            &pipeline_layout,
+            &pipeline_cache,
+        );
+        let command_pool = unsafe {
+            vulkan_device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(queue_family_index)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), //允许单独重新记录命令缓冲区，如果没有此标志，则必须一起重置所有命令缓冲区
+                    None,
+                )
+                .expect("Failed to create command pool")
+        };
+        let command_buffers = unsafe {
+            vulkan_device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(command_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(MAX_FRAMES_IN_FLIGHT as u32),
+                )
+                .expect("Failed to allocate Vulkan Command Buffer")
+        };
+        let (present_complete_semaphores, render_finished_semaphores, in_flight_fences) =
+            Self::create_sync_objects(swapchain_images.len(), &vulkan_device);
+
         BakaRender {
             window,
             render_features,
+            frame_index: 0,
             vulkan_entry,
             vulkan_instance,
             vulkan_physical_device,
             vulkan_surface,
-            queue_family_indice,
+            queue_family_index,
             vulkan_device,
+            graphics_queue,
+            present_queue,
             swapchain_loader,
             swapchain_format,
             swapchain_extent,
             swapchain_present_mode,
             swapchain,
+            swapchain_images,
+            swapchain_image_views,
+            pipeline_layout,
+            pipeline_cache,
+            graphics_pipeline,
+            command_pool,
+            command_buffers,
+            present_complete_semaphores,
+            render_finished_semaphores,
+            in_flight_fences,
         }
+    }
+    pub fn wait_idle(&self) {
+        unsafe {self.vulkan_device.device_wait_idle().expect("Failed to wait device idle");}
     }
     fn create_vulkan_instance(window: &'a sdl3::video::Window, vulkan_entry: &ash::Entry) -> ash::Instance {
         let _span = tracing::info_span!("instance create").entered();
@@ -139,7 +222,7 @@ impl<'a> BakaRender<'a> {
             let api_version = properties.api_version;
             if api_version < VK_API_VERSION {
                 info!(
-                    "Physical Device {} API Version: {}.{}.{} is too low, need 1.3 or higher",
+                    "Physical device {} API version {}.{}.{} is too low; Vulkan 1.3 or higher is required",
                     unsafe { std::ffi::CStr::from_ptr(properties.device_name.as_ptr()).to_str().unwrap() },
                     vk::api_version_major(api_version),
                     vk::api_version_minor(api_version),
@@ -162,7 +245,7 @@ impl<'a> BakaRender<'a> {
         let physical_device = *physical_device.expect("failed to find a suitable GPU!");
         let api_version = unsafe { vulkan_instance.get_physical_device_properties(physical_device).api_version };
         info!(
-            "Selected Physical Device API Version: {}.{}.{}",
+            "Selected physical device API version: {}.{}.{}",
             vk::api_version_major(api_version),
             vk::api_version_minor(api_version),
             vk::api_version_patch(api_version)
@@ -189,14 +272,14 @@ impl<'a> BakaRender<'a> {
         };
         surface
     }
-    fn find_queue_family_indice(
+    fn find_queue_family_index(
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         surface_loader: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
     ) -> u32 {
         let _span = tracing::info_span!("find queue families").entered();
-        let mut queue_family_indice = None; //不存在渲染和呈现使用不同队列的消费级设备
+        let mut queue_family_index = None; // !!!不存在渲染和呈现使用不同队列的消费级设备(大概)
         let queue_families = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
         for (i, queue_family) in queue_families.iter().enumerate() {
             if queue_family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
@@ -206,16 +289,16 @@ impl<'a> BakaRender<'a> {
                         .unwrap()
                 }
             {
-                queue_family_indice = Some(i as u32);
+                queue_family_index = Some(i as u32);
                 break;
             }
         }
-        queue_family_indice.expect("Failed to find a suitable queue family")
+        queue_family_index.expect("Failed to find a suitable queue family")
     }
     fn create_logical_device(
         vulkan_instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
-        queue_family_indice: u32,
+        queue_family_index: u32,
         render_features: &mut RenderFeatures,
     ) -> ash::Device {
         let _span = tracing::info_span!("create logical device").entered();
@@ -229,17 +312,18 @@ impl<'a> BakaRender<'a> {
         if Self::is_extension_exists(&device_extensions, vk::KHR_SWAPCHAIN_NAME) {
             extensions.push(vk::KHR_SWAPCHAIN_NAME);
         } else {
-            panic!("Required extension VK_KHR_swapchain not supported");
+            panic!("Required extension VK_KHR_swapchain is not supported");
         }
-        if Self::is_extension_exists(&device_extensions, vk::EXT_HDR_METADATA_NAME) {
-            info!("HDR_METADATA extension supported");
-            extensions.push(vk::EXT_HDR_METADATA_NAME);
-            render_features.insert(RenderFeatures::HDRMetadata);
-        }
+        //scRGB不需要hdr metadata
+        // if Self::is_extension_exists(&device_extensions, vk::EXT_HDR_METADATA_NAME) {
+        //     info!("HDR_METADATA extension supported");
+        //     extensions.push(vk::EXT_HDR_METADATA_NAME);
+        //     render_features.insert(RenderFeatures::HDRMetadata);
+        // }
         let extension_ptrs: Vec<*const i8> = extensions.iter().map(|s| s.as_ptr()).collect();
         let priorities = [1.0f32];
         let queue_create_infos = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family_indice)
+            .queue_family_index(queue_family_index)
             .queue_priorities(&priorities)];
 
         let mut features11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
@@ -283,15 +367,7 @@ impl<'a> BakaRender<'a> {
         });
         if swapchain_format.is_some() {
             info!("Selected swapchain format: {:?}", swapchain_format.unwrap());
-            render_features.insert(RenderFeatures::ColorSpacescRGB);
-            return *swapchain_format.unwrap();
-        }
-        let swapchain_format = formats
-            .iter()
-            .find(|f| f.format == vk::Format::A2B10G10R10_UNORM_PACK32 && f.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT);
-        if swapchain_format.is_some() {
-            info!("Selected swapchain format: {:?}", swapchain_format.unwrap());
-            render_features.insert(RenderFeatures::ColorSpaceHDR10PQ);
+            render_features.insert(RenderFeatures::ColorSpaceSCRGB);
             return *swapchain_format.unwrap();
         }
         let swapchain_format = formats.iter().find(|f| {
@@ -302,7 +378,7 @@ impl<'a> BakaRender<'a> {
             info!("Selected swapchain format: {:?}", swapchain_format.unwrap());
             return *swapchain_format.unwrap();
         }
-        panic!("Required swapchain format not supported");
+        panic!("Required swapchain format is not supported");
     }
     fn get_swapchain_extent(
         window: &'a sdl3::video::Window,
@@ -332,6 +408,7 @@ impl<'a> BakaRender<'a> {
         surface_loader: &ash::khr::surface::Instance,
         surface: &vk::SurfaceKHR,
     ) -> vk::PresentModeKHR {
+        let _span = tracing::info_span!("choose swapchain present mode").entered();
         let available_present_modes = unsafe {
             surface_loader
                 .get_physical_device_surface_present_modes(physical_device, *surface)
@@ -375,11 +452,373 @@ impl<'a> BakaRender<'a> {
             .pre_transform(swapchain_capabilities.current_transform) //使用当前的预变换(屏幕旋转)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE) //窗口不透明,需要透明改成别的
             .present_mode(*swapchain_present_mode)
-            .clipped(true);//裁剪掉,不渲染看不见的区域
+            .clipped(true); //裁剪掉,不渲染看不见的区域
         unsafe {
             swapchain_loader
                 .create_swapchain(&swapchain_create_info, None)
                 .expect("Failed to create swapchain")
         }
+    }
+    fn create_swapchain_image_views(
+        vulkan_device: &ash::Device,
+        swapchain_format: &vk::SurfaceFormatKHR,
+        swapchain_images: &Vec<vk::Image>,
+    ) -> Vec<vk::ImageView> {
+        let swapchain_image_views: Vec<vk::ImageView> = swapchain_images
+            .iter()
+            .map(|&image| {
+                let swapchain_image_view_create_info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(swapchain_format.format)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .base_mip_level(0)
+                            .level_count(1)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    );
+                unsafe {
+                    vulkan_device
+                        .create_image_view(&swapchain_image_view_create_info, None)
+                        .expect("Failed to create swapchain image view")
+                }
+            })
+            .collect();
+        swapchain_image_views
+    }
+    fn create_graphics_pipeline(
+        vulkan_device: &ash::Device,
+        swapchain_extent: vk::Extent2D,
+        swapchain_format: &vk::SurfaceFormatKHR,
+        pipeline_layout: &vk::PipelineLayout,
+        pipeline_cache: &vk::PipelineCache,
+    ) -> vk::Pipeline {
+        let _span = tracing::info_span!("create_graphics_pipeline").entered();
+        let shader_module = unsafe {
+            vulkan_device
+                .create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(bytemuck::cast_slice(
+                        &std::fs::read("shaders/shader.spv").expect("Failed to read shader file"),
+                    )),
+                    None,
+                )
+                .unwrap()
+        };
+        let vert_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(shader_module)
+            .name(c"vertMain");
+        let frag_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(shader_module)
+            .name(c"fragMain");
+        let shader_stages = [vert_shader_stage_info, frag_shader_stage_info];
+
+        // 更改视口和裁切不需要重建管线(调整窗口大小)
+        let dynamic_state_info = vk::PipelineDynamicStateCreateInfo::default()
+            .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+
+        let vertex_input_info = vk::PipelineVertexInputStateCreateInfo::default();
+
+        let input_assembly_info = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST) // 每3个顶点组成三角形，不复用
+            .primitive_restart_enable(false); //复用顶点的格式需要这个
+
+        let viewport = vk::Viewport::default()
+            .x(0.0)
+            .y(0.0)
+            .width(swapchain_extent.width as f32)
+            .height(swapchain_extent.height as f32)
+            .min_depth(0.0)
+            .max_depth(1.0);
+        let scissor = vk::Rect2D::default()
+            .offset(vk::Offset2D { x: 0, y: 0 })
+            .extent(swapchain_extent);
+        let viewports = [viewport];
+        let scissors = [scissor];
+        let viewport_state_info = vk::PipelineViewportStateCreateInfo::default()
+            .viewports(&viewports)
+            .scissors(&scissors);
+
+        //光栅化
+        let rasterizer_info = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(false) //如果启用，超出近平面和远平面的部分会被夹紧到近平面和远平面上，而不是被丢弃。
+            .rasterizer_discard_enable(false) //如果启用，所有的图元都会被丢弃，光栅化阶段会被跳过。
+            .polygon_mode(vk::PolygonMode::FILL) //填充三角形
+            .line_width(1.0)
+            .cull_mode(vk::CullModeFlags::BACK) //剔除背面
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE) //逆时针为正面
+            .depth_bias_enable(false); //深度偏移,解决Z-fighting
+
+        //TODO 多重采样
+        let multisampling_info = vk::PipelineMultisampleStateCreateInfo::default()
+            .sample_shading_enable(false)
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+
+        //颜色混合
+        let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(
+                vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A,
+            )
+            .blend_enable(false);
+        let color_blend_attachments = [color_blend_attachment];
+        let color_blend_info = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(false) //如果启用，使用逻辑位运算而不是混合
+            .attachments(&color_blend_attachments);
+
+        //动态渲染
+        let mut pipeline_rendering_create_info =
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(std::slice::from_ref(&swapchain_format.format));
+
+        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&shader_stages)
+            .vertex_input_state(&vertex_input_info)
+            .input_assembly_state(&input_assembly_info)
+            .viewport_state(&viewport_state_info)
+            .rasterization_state(&rasterizer_info)
+            .multisample_state(&multisampling_info)
+            .color_blend_state(&color_blend_info)
+            .dynamic_state(&dynamic_state_info)
+            .layout(*pipeline_layout)
+            .push_next(&mut pipeline_rendering_create_info);
+        info!("Creating graphics pipeline");
+        unsafe {
+            vulkan_device
+                .create_graphics_pipelines(*pipeline_cache, &[pipeline_info], None)
+                .expect("Failed to create graphics pipeline")[0]
+        }
+    }
+    fn transition_image_layout(
+        &self,
+        image: &vk::Image,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        src_access_mask: vk::AccessFlags2,
+        dst_access_mask: vk::AccessFlags2,
+        src_stage_mask: vk::PipelineStageFlags2,
+        dst_stage_mask: vk::PipelineStageFlags2,
+    ) {
+        let barrier = vk::ImageMemoryBarrier2::default()
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .src_access_mask(src_access_mask)
+            .dst_access_mask(dst_access_mask)
+            .src_stage_mask(src_stage_mask)
+            .dst_stage_mask(dst_stage_mask)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(*image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            );
+        unsafe {
+            self.vulkan_device.cmd_pipeline_barrier2(
+                self.command_buffers[self.frame_index],
+                &vk::DependencyInfo::default().image_memory_barriers(&[barrier]),
+            );
+        }
+    }
+    fn create_sync_objects(
+        swapchain_images_len: usize,
+        device: &ash::Device,
+    ) -> (Vec<vk::Semaphore>, Vec<vk::Semaphore>, Vec<vk::Fence>) {
+        let mut present_complete_semaphores = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut render_finished_semaphores = Vec::with_capacity(swapchain_images_len);
+        let mut in_flight_fences = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+
+        let semaphore_info = vk::SemaphoreCreateInfo::default();
+        let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED); // 初始状态为信号状态
+        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+            let present_complete_semaphore = unsafe {
+                device
+                    .create_semaphore(&semaphore_info, None)
+                    .expect("Failed to create image-available semaphore")
+            };
+
+            let in_flight_fence = unsafe {
+                device
+                    .create_fence(&fence_info, None)
+                    .expect("Failed to create in-flight fence")
+            };
+            present_complete_semaphores.push(present_complete_semaphore);
+            in_flight_fences.push(in_flight_fence);
+        }
+        for _ in 0..swapchain_images_len {
+            let render_finished_semaphore = unsafe {
+                device
+                    .create_semaphore(&semaphore_info, None)
+                    .expect("Failed to create render-finished semaphore")
+            };
+            render_finished_semaphores.push(render_finished_semaphore);
+        }
+        (present_complete_semaphores, render_finished_semaphores, in_flight_fences)
+    }
+    fn record_command_buffer(&self, image_index: usize) {
+        let _span = tracing::info_span!("vulkan record_command_buffer").entered();
+        let image = self.swapchain_images[image_index];
+        unsafe {
+            self.vulkan_device
+                .begin_command_buffer(
+                    self.command_buffers[self.frame_index],
+                    &vk::CommandBufferBeginInfo::default(),
+                )
+                .expect("Failed to begin recording command buffer");
+        }
+
+        self.transition_image_layout(
+            &image,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::AccessFlags2::empty(),
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        );
+
+        const CLEAR_VALUE: vk::ClearValue = vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 1.0],
+            },
+        };
+
+        let attachment_infos = [vk::RenderingAttachmentInfo::default()
+            .image_view(self.swapchain_image_views[image_index])
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(CLEAR_VALUE)];
+        let rendering_info = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: self.swapchain_extent,
+            })
+            .layer_count(1)
+            .color_attachments(&attachment_infos);
+
+        unsafe {
+            self.vulkan_device
+                .cmd_begin_rendering(self.command_buffers[self.frame_index], &rendering_info);
+            self.vulkan_device.cmd_bind_pipeline(
+                self.command_buffers[self.frame_index],
+                vk::PipelineBindPoint::GRAPHICS,
+                self.graphics_pipeline,
+            );
+            self.vulkan_device.cmd_set_viewport(
+                self.command_buffers[self.frame_index],
+                0,
+                &[vk::Viewport::default()
+                    .x(0.0)
+                    .y(0.0)
+                    .width(self.swapchain_extent.width as f32)
+                    .height(self.swapchain_extent.height as f32)
+                    .min_depth(0.0)
+                    .max_depth(1.0)],
+            );
+            self.vulkan_device.cmd_set_scissor(
+                self.command_buffers[self.frame_index],
+                0,
+                &[vk::Rect2D::default()
+                    .offset(vk::Offset2D { x: 0, y: 0 })
+                    .extent(self.swapchain_extent)],
+            );
+
+            self.vulkan_device
+                .cmd_draw(self.command_buffers[self.frame_index], 3, 1, 0, 0);
+            self.vulkan_device.cmd_end_rendering(self.command_buffers[self.frame_index]);
+        }
+        //再把格式换回去用于呈现
+        self.transition_image_layout(
+            &image,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::PRESENT_SRC_KHR,
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags2::empty(),
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+        );
+        unsafe {
+            self.vulkan_device
+                .end_command_buffer(self.command_buffers[self.frame_index])
+                .expect("Failed to end command buffer")
+        };
+    }
+    pub fn draw_frame(&mut self) {
+        let _span = tracing::info_span!("vulkan draw_frame").entered();
+        let in_flight_fence = self.in_flight_fences[self.frame_index]; 
+        let present_complete_semaphore = self.present_complete_semaphores[self.frame_index];
+        let command_buffer = self.command_buffers[self.frame_index];
+        unsafe {
+            self.vulkan_device
+                .wait_for_fences(&[in_flight_fence], true, u64::MAX)
+                .expect("Failed to wait for draw-frame fence");
+        };
+        unsafe {
+            self.vulkan_device
+                .reset_fences(&[in_flight_fence])
+                .expect("Failed to reset fences");
+        };
+        let acquire_next_image = unsafe {
+            self.swapchain_loader.acquire_next_image2(
+                &vk::AcquireNextImageInfoKHR::default()
+                    .swapchain(self.swapchain)
+                    .timeout(u64::MAX)
+                    .semaphore(present_complete_semaphore)
+                    .device_mask(1),
+            )
+        };
+        if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR) = acquire_next_image {
+            // self.recreate_swapchain();
+            info!("acquire_next_image/Swapchain out of date, recreating...");
+            return;
+        }
+        let image_index = acquire_next_image.expect("Failed to acquire next image").0 as usize;
+        let render_finished_semaphore = self.render_finished_semaphores[image_index];
+        self.record_command_buffer(image_index);
+
+        //提交
+        let submit_info = vk::SubmitInfo::default()
+                        .wait_semaphores(std::slice::from_ref(&present_complete_semaphore))
+                        .wait_dst_stage_mask(&[vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT])
+                        .command_buffers(std::slice::from_ref(&command_buffer))
+                        .signal_semaphores(std::slice::from_ref(&render_finished_semaphore));
+        unsafe {
+            self.vulkan_device
+                .queue_submit(
+                    self.graphics_queue,
+                    &[submit_info],
+                    in_flight_fence,
+                )
+                .expect("Failed to submit draw command buffer");
+        }
+
+        //呈现
+        let image_indices = [image_index as u32];
+        let present_info = vk::PresentInfoKHR::default()
+            .wait_semaphores(std::slice::from_ref(&render_finished_semaphore))
+            .swapchains(std::slice::from_ref(&self.swapchain))
+            .image_indices(&image_indices);
+        let queue_present = unsafe { self.swapchain_loader.queue_present(self.present_queue, &present_info) };
+
+        if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR) = queue_present {
+            // self.recreate_swapchain();
+            info!("queue_present/Swapchain out of date or suboptimal, recreating...");
+        } else {
+            queue_present.expect("Failed to present swapchain image");
+        }
+        self.frame_index = (self.frame_index + 1) % MAX_FRAMES_IN_FLIGHT;
+    }
+}
+impl Drop for BakaRender<'_> {
+    fn drop(&mut self) {
+        unsafe { self.vulkan_device.device_wait_idle().unwrap() };
+        let cache_data = unsafe { self.vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
+        std::fs::write(PIPELINE_CACHE_PATH, cache_data).ok();
     }
 }
