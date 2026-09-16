@@ -549,7 +549,7 @@ impl<'a> BakaRender<'a> {
             .polygon_mode(vk::PolygonMode::FILL) //填充三角形
             .line_width(1.0)
             .cull_mode(vk::CullModeFlags::BACK) //剔除背面
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE) //逆时针为正面
+            .front_face(vk::FrontFace::CLOCKWISE)
             .depth_bias_enable(false); //深度偏移,解决Z-fighting
 
         //TODO 多重采样
