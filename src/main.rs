@@ -2,7 +2,7 @@ use std::{fs::File, sync::OnceLock, time};
 
 use ash::vk;
 use sdl3::{event::Event, messagebox, video::Window};
-use tracing::{error, info};
+use tracing::info;
 mod r_vulkan;
 use r_vulkan::BakaRender;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
