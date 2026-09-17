@@ -842,7 +842,7 @@ impl<'a> BakaRender<'a> {
         );
         if self.swapchain_format != swapchain_format {
             info!("Swapchain format changed to {swapchain_format:?}");
-            //TODO 重建管线
+            //TODO 重建管线/或者上VK_EXT_shader_object
         }
         self.swapchain_format = swapchain_format;
 
