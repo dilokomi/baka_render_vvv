@@ -1,14 +1,14 @@
 use ash::vk;
 use bitflags::bitflags;
-use sdl3::render;
 use std::ffi::CString;
 use tracing::info;
+
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
 const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
 bitflags! {
     #[derive(Debug)]
-    struct RenderFeatures: u64 {
+    pub struct RenderFeatures: u64 {
         const MailboxPresent        = 1<<0;
         const Colorspace            = 1<<1;
         const HDRMetadata           = 1<<2;
@@ -19,25 +19,26 @@ pub struct BakaRender<'a> {
     window: &'a sdl3::video::Window,
     pub render_features: RenderFeatures,
     frame_index: usize,
-    vulkan_entry: ash::Entry,
-    vulkan_instance: ash::Instance,
+    // vulkan_entry: ash::Entry,
+    // vulkan_instance: ash::Instance,
     vulkan_physical_device: ash::vk::PhysicalDevice,
+    surface_loader: ash::khr::surface::Instance,
     vulkan_surface: ash::vk::SurfaceKHR,
-    queue_family_index: u32,
+    // queue_family_index: u32,
     vulkan_device: ash::Device,
     graphics_queue: vk::Queue,
     present_queue: vk::Queue,
     swapchain_loader: ash::khr::swapchain::Device,
     swapchain_format: vk::SurfaceFormatKHR,
     swapchain_extent: vk::Extent2D,
-    swapchain_present_mode: vk::PresentModeKHR,
+    // swapchain_present_mode: vk::PresentModeKHR,
     swapchain: ash::vk::SwapchainKHR,
     swapchain_images: Vec<vk::Image>,
     swapchain_image_views: Vec<vk::ImageView>,
-    pipeline_layout: vk::PipelineLayout,
+    // pipeline_layout: vk::PipelineLayout,
     pipeline_cache: vk::PipelineCache,
     graphics_pipeline: vk::Pipeline,
-    command_pool: vk::CommandPool,
+    // command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
 
     present_complete_semaphores: Vec<vk::Semaphore>,
@@ -61,12 +62,7 @@ impl<'a> BakaRender<'a> {
         let vulkan_surface = Self::create_surface(window, &vulkan_instance);
         let queue_family_index =
             Self::find_queue_family_index(&vulkan_instance, vulkan_physical_device, &surface_loader, vulkan_surface);
-        let vulkan_device = Self::create_logical_device(
-            &vulkan_instance,
-            vulkan_physical_device,
-            queue_family_index,
-            &mut render_features,
-        );
+        let vulkan_device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index);
         let graphics_queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         let present_queue = graphics_queue;
         let swapchain_loader = ash::khr::swapchain::Device::new(&vulkan_instance, &vulkan_device);
@@ -141,25 +137,26 @@ impl<'a> BakaRender<'a> {
             window,
             render_features,
             frame_index: 0,
-            vulkan_entry,
-            vulkan_instance,
+            // vulkan_entry,
+            // vulkan_instance,
             vulkan_physical_device,
+            surface_loader,
             vulkan_surface,
-            queue_family_index,
+            // queue_family_index,
             vulkan_device,
             graphics_queue,
             present_queue,
             swapchain_loader,
             swapchain_format,
             swapchain_extent,
-            swapchain_present_mode,
+            // swapchain_present_mode,
             swapchain,
             swapchain_images,
             swapchain_image_views,
-            pipeline_layout,
+            // pipeline_layout,
             pipeline_cache,
             graphics_pipeline,
-            command_pool,
+            // command_pool,
             command_buffers,
             present_complete_semaphores,
             render_finished_semaphores,
@@ -167,9 +164,11 @@ impl<'a> BakaRender<'a> {
         }
     }
     pub fn wait_idle(&self) {
-        unsafe {self.vulkan_device.device_wait_idle().expect("Failed to wait device idle");}
+        unsafe {
+            self.vulkan_device.device_wait_idle().expect("Failed to wait device idle");
+        }
     }
-    fn create_vulkan_instance(window: &'a sdl3::video::Window, vulkan_entry: &ash::Entry) -> ash::Instance {
+    fn create_vulkan_instance(window: &sdl3::video::Window, vulkan_entry: &ash::Entry) -> ash::Instance {
         let _span = tracing::info_span!("instance create").entered();
         let mut layers: Vec<&str> = Vec::new();
         if cfg!(debug_assertions) {
@@ -263,7 +262,7 @@ impl<'a> BakaRender<'a> {
         info!("Selected Physical Device: {:?}", physical_device_name);
         physical_device
     }
-    fn create_surface(window: &'a sdl3::video::Window, instance: &ash::Instance) -> vk::SurfaceKHR {
+    fn create_surface(window: &sdl3::video::Window, instance: &ash::Instance) -> vk::SurfaceKHR {
         let _span = tracing::info_span!("create surface").entered();
         let surface = unsafe {
             window
@@ -299,7 +298,6 @@ impl<'a> BakaRender<'a> {
         vulkan_instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         queue_family_index: u32,
-        render_features: &mut RenderFeatures,
     ) -> ash::Device {
         let _span = tracing::info_span!("create logical device").entered();
 
@@ -380,10 +378,7 @@ impl<'a> BakaRender<'a> {
         }
         panic!("Required swapchain format is not supported");
     }
-    fn get_swapchain_extent(
-        window: &'a sdl3::video::Window,
-        swapchain_capabilities: &vk::SurfaceCapabilitiesKHR,
-    ) -> vk::Extent2D {
+    fn get_swapchain_extent(window: &sdl3::video::Window, swapchain_capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Extent2D {
         let _span = tracing::info_span!("get swapchain extent").entered();
         let swapchain_extent = if swapchain_capabilities.current_extent.width != u32::MAX {
             swapchain_capabilities.current_extent
@@ -665,10 +660,7 @@ impl<'a> BakaRender<'a> {
         let image = self.swapchain_images[image_index];
         unsafe {
             self.vulkan_device
-                .begin_command_buffer(
-                    self.command_buffers[self.frame_index],
-                    &vk::CommandBufferBeginInfo::default(),
-                )
+                .begin_command_buffer(self.command_buffers[self.frame_index], &vk::CommandBufferBeginInfo::default())
                 .expect("Failed to begin recording command buffer");
         }
 
@@ -749,52 +741,52 @@ impl<'a> BakaRender<'a> {
                 .expect("Failed to end command buffer")
         };
     }
-    pub fn draw_frame(&mut self) {
-        let _span = tracing::info_span!("vulkan draw_frame").entered();
-        let in_flight_fence = self.in_flight_fences[self.frame_index]; 
-        let present_complete_semaphore = self.present_complete_semaphores[self.frame_index];
-        let command_buffer = self.command_buffers[self.frame_index];
+    pub fn acquire_next_image(&mut self) -> Result<usize, vk::Result> {
+        let _span = tracing::info_span!("vulkan acquire_next_image").entered();
+
         unsafe {
             self.vulkan_device
-                .wait_for_fences(&[in_flight_fence], true, u64::MAX)
+                .wait_for_fences(&[self.in_flight_fences[self.frame_index]], true, u64::MAX)
                 .expect("Failed to wait for draw-frame fence");
         };
-        unsafe {
-            self.vulkan_device
-                .reset_fences(&[in_flight_fence])
-                .expect("Failed to reset fences");
-        };
+
         let acquire_next_image = unsafe {
             self.swapchain_loader.acquire_next_image2(
                 &vk::AcquireNextImageInfoKHR::default()
                     .swapchain(self.swapchain)
                     .timeout(u64::MAX)
-                    .semaphore(present_complete_semaphore)
+                    .semaphore(self.present_complete_semaphores[self.frame_index])
                     .device_mask(1),
             )
         };
         if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR) = acquire_next_image {
-            // self.recreate_swapchain();
             info!("acquire_next_image/Swapchain out of date, recreating...");
-            return;
+            self.recreate_swapchain();
+            return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
         }
-        let image_index = acquire_next_image.expect("Failed to acquire next image").0 as usize;
+        unsafe {
+            self.vulkan_device
+                .reset_fences(&[self.in_flight_fences[self.frame_index]])
+                .expect("Failed to reset fences");
+        };
+        acquire_next_image.map(|(index, _)| index as usize)
+    }
+    pub fn draw_frame(&mut self, image_index: usize) {
+        let _span = tracing::info_span!("vulkan draw_frame").entered();
+
+        let command_buffer = self.command_buffers[self.frame_index];
         let render_finished_semaphore = self.render_finished_semaphores[image_index];
         self.record_command_buffer(image_index);
 
         //提交
         let submit_info = vk::SubmitInfo::default()
-                        .wait_semaphores(std::slice::from_ref(&present_complete_semaphore))
-                        .wait_dst_stage_mask(&[vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT])
-                        .command_buffers(std::slice::from_ref(&command_buffer))
-                        .signal_semaphores(std::slice::from_ref(&render_finished_semaphore));
+            .wait_semaphores(std::slice::from_ref(&self.present_complete_semaphores[self.frame_index]))
+            .wait_dst_stage_mask(&[vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT])
+            .command_buffers(std::slice::from_ref(&command_buffer))
+            .signal_semaphores(std::slice::from_ref(&render_finished_semaphore));
         unsafe {
             self.vulkan_device
-                .queue_submit(
-                    self.graphics_queue,
-                    &[submit_info],
-                    in_flight_fence,
-                )
+                .queue_submit(self.graphics_queue, &[submit_info], self.in_flight_fences[self.frame_index])
                 .expect("Failed to submit draw command buffer");
         }
 
@@ -807,15 +799,64 @@ impl<'a> BakaRender<'a> {
         let queue_present = unsafe { self.swapchain_loader.queue_present(self.present_queue, &present_info) };
 
         if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR) = queue_present {
-            // self.recreate_swapchain();
             info!("queue_present/Swapchain out of date or suboptimal, recreating...");
+            self.recreate_swapchain();
         } else {
             queue_present.expect("Failed to present swapchain image");
         }
         self.frame_index = (self.frame_index + 1) % MAX_FRAMES_IN_FLIGHT;
     }
+    pub fn recreate_swapchain(&mut self) {
+        let _span = tracing::info_span!("vulkan recreate_swapchain").entered();
+        let mut swapchain_capabilities = unsafe {
+            self.surface_loader
+                .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
+                .unwrap()
+        };
+        //窗口最小化时等待
+        while (swapchain_capabilities.current_extent.width == 0) || (swapchain_capabilities.current_extent.height == 0) {
+            swapchain_capabilities = unsafe {
+                self.surface_loader
+                    .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
+                    .unwrap()
+            };
+            unsafe { sdl3::sys::events::SDL_WaitEvent(std::ptr::null_mut()) };
+        }
+        unsafe { self.vulkan_device.device_wait_idle().unwrap() };
+
+        self.swapchain_image_views.clear();
+        unsafe { self.swapchain_loader.destroy_swapchain(self.swapchain, None) };
+        self.swapchain_format = Self::choose_swapchain_formats(
+            self.vulkan_physical_device,
+            &self.surface_loader,
+            &self.vulkan_surface,
+            &mut self.render_features,
+        );
+        self.swapchain_extent = Self::get_swapchain_extent(self.window, &swapchain_capabilities);
+        let swapchain_present_mode = Self::choose_swapchain_present_mode(
+            &mut self.render_features,
+            self.vulkan_physical_device,
+            &self.surface_loader,
+            &self.vulkan_surface,
+        );
+        info!(
+            "Recreating swapchain with format: {:?}, extent: {:?}, present mode: {:?}",
+            self.swapchain_format, self.swapchain_extent, swapchain_present_mode
+        );
+        self.swapchain = Self::create_swapchain(
+            &self.vulkan_surface,
+            &self.swapchain_loader,
+            &swapchain_capabilities,
+            &self.swapchain_format,
+            &self.swapchain_extent,
+            &swapchain_present_mode,
+        );
+        self.swapchain_images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain).unwrap() };
+        self.swapchain_image_views =
+            Self::create_swapchain_image_views(&self.vulkan_device, &self.swapchain_format, &self.swapchain_images);
+    }
 }
-impl Drop for BakaRender<'_> {
+impl<'a> Drop for BakaRender<'a> {
     fn drop(&mut self) {
         unsafe { self.vulkan_device.device_wait_idle().unwrap() };
         let cache_data = unsafe { self.vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
