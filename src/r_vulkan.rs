@@ -19,6 +19,7 @@ pub struct BakaRender<'a> {
     window: &'a sdl3::video::Window,
     pub render_features: RenderFeatures,
     frame_index: usize,
+    pub framebuffer_resized: bool,
     // vulkan_entry: ash::Entry,
     // vulkan_instance: ash::Instance,
     vulkan_physical_device: ash::vk::PhysicalDevice,
@@ -31,7 +32,7 @@ pub struct BakaRender<'a> {
     swapchain_loader: ash::khr::swapchain::Device,
     swapchain_format: vk::SurfaceFormatKHR,
     swapchain_extent: vk::Extent2D,
-    // swapchain_present_mode: vk::PresentModeKHR,
+    swapchain_present_mode: vk::PresentModeKHR,
     swapchain: ash::vk::SwapchainKHR,
     swapchain_images: Vec<vk::Image>,
     swapchain_image_views: Vec<vk::ImageView>,
@@ -73,9 +74,12 @@ impl<'a> BakaRender<'a> {
         };
         let swapchain_format =
             Self::choose_swapchain_formats(vulkan_physical_device, &surface_loader, &vulkan_surface, &mut render_features);
+        info!("swapchain format: {swapchain_format:?}");
         let swapchain_extent = Self::get_swapchain_extent(window, &swapchain_capabilities);
+        info!("swapchain extent: {swapchain_extent:?}");
         let swapchain_present_mode =
             Self::choose_swapchain_present_mode(&mut render_features, vulkan_physical_device, &surface_loader, &vulkan_surface);
+        info!("swapchain present mode: {swapchain_present_mode:?}");
         let swapchain = Self::create_swapchain(
             &vulkan_surface,
             &swapchain_loader,
@@ -137,6 +141,7 @@ impl<'a> BakaRender<'a> {
             window,
             render_features,
             frame_index: 0,
+            framebuffer_resized: false,
             // vulkan_entry,
             // vulkan_instance,
             vulkan_physical_device,
@@ -149,7 +154,7 @@ impl<'a> BakaRender<'a> {
             swapchain_loader,
             swapchain_format,
             swapchain_extent,
-            // swapchain_present_mode,
+            swapchain_present_mode,
             swapchain,
             swapchain_images,
             swapchain_image_views,
@@ -364,7 +369,6 @@ impl<'a> BakaRender<'a> {
             f.format == vk::Format::R16G16B16A16_SFLOAT && f.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
         });
         if swapchain_format.is_some() {
-            info!("Selected swapchain format: {:?}", swapchain_format.unwrap());
             render_features.insert(RenderFeatures::ColorSpaceSCRGB);
             return *swapchain_format.unwrap();
         }
@@ -373,7 +377,6 @@ impl<'a> BakaRender<'a> {
                 && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
         });
         if swapchain_format.is_some() {
-            info!("Selected swapchain format: {:?}", swapchain_format.unwrap());
             return *swapchain_format.unwrap();
         }
         panic!("Required swapchain format is not supported");
@@ -411,10 +414,8 @@ impl<'a> BakaRender<'a> {
         };
         if available_present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
             render_features.insert(RenderFeatures::MailboxPresent);
-            info!("Selected present mode: MAILBOX");
             return vk::PresentModeKHR::MAILBOX;
         }
-        info!("Selected present mode: FIFO");
         vk::PresentModeKHR::FIFO
     }
     fn create_swapchain(
@@ -798,13 +799,19 @@ impl<'a> BakaRender<'a> {
             .image_indices(&image_indices);
         let queue_present = unsafe { self.swapchain_loader.queue_present(self.present_queue, &present_info) };
 
-        if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR) = queue_present {
-            info!("queue_present/Swapchain out of date or suboptimal, recreating...");
-            self.recreate_swapchain();
-        } else {
-            queue_present.expect("Failed to present swapchain image");
+        match queue_present {
+            Ok(false) => {}
+            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                info!("queue_present out of date or suboptimal, recreating...");
+                self.recreate_swapchain();
+            }
+            Err(e) => panic!("Failed to present swapchain image: {e:?}"),
         }
         self.frame_index = (self.frame_index + 1) % MAX_FRAMES_IN_FLIGHT;
+
+        if self.framebuffer_resized {
+            self.recreate_swapchain();
+        }
     }
     pub fn recreate_swapchain(&mut self) {
         let _span = tracing::info_span!("vulkan recreate_swapchain").entered();
@@ -826,34 +833,62 @@ impl<'a> BakaRender<'a> {
 
         self.swapchain_image_views.clear();
         unsafe { self.swapchain_loader.destroy_swapchain(self.swapchain, None) };
-        self.swapchain_format = Self::choose_swapchain_formats(
+
+        let swapchain_format = Self::choose_swapchain_formats(
             self.vulkan_physical_device,
             &self.surface_loader,
             &self.vulkan_surface,
             &mut self.render_features,
         );
-        self.swapchain_extent = Self::get_swapchain_extent(self.window, &swapchain_capabilities);
+        if self.swapchain_format != swapchain_format {
+            info!("Swapchain format changed to {swapchain_format:?}");
+            //TODO 重建管线
+        }
+        self.swapchain_format = swapchain_format;
+
+        let swapchain_extent = Self::get_swapchain_extent(self.window, &swapchain_capabilities);
+        if self.swapchain_extent != swapchain_extent {
+            info!("Swapchain extent changed to {swapchain_extent:?}");
+        }
+        self.swapchain_extent = swapchain_extent;
+
         let swapchain_present_mode = Self::choose_swapchain_present_mode(
             &mut self.render_features,
             self.vulkan_physical_device,
             &self.surface_loader,
             &self.vulkan_surface,
         );
-        info!(
-            "Recreating swapchain with format: {:?}, extent: {:?}, present mode: {:?}",
-            self.swapchain_format, self.swapchain_extent, swapchain_present_mode
-        );
+        if self.swapchain_present_mode != swapchain_present_mode {
+            info!("Swapchain present mode changed to {swapchain_present_mode:?}");
+        }
+        self.swapchain_present_mode = swapchain_present_mode;
         self.swapchain = Self::create_swapchain(
             &self.vulkan_surface,
             &self.swapchain_loader,
             &swapchain_capabilities,
             &self.swapchain_format,
             &self.swapchain_extent,
-            &swapchain_present_mode,
+            &self.swapchain_present_mode,
         );
         self.swapchain_images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain).unwrap() };
         self.swapchain_image_views =
             Self::create_swapchain_image_views(&self.vulkan_device, &self.swapchain_format, &self.swapchain_images);
+        //render_finished_semaphores是跟交换链图像的数量走的,更改显示器可能会fifo<-> mailbox,交换链图像数量会2<->3
+        //present_complete_semaphores和in_flight_fences是跟并行帧的数量走的
+        for render_finished_semaphore in &self.render_finished_semaphores{
+            unsafe { self.vulkan_device.destroy_semaphore(*render_finished_semaphore, None) };
+        }
+        self.render_finished_semaphores.clear();
+        let semaphore_info = vk::SemaphoreCreateInfo::default();
+        for _ in 0..self.swapchain_images.len() {
+            let render_finished_semaphore = unsafe {
+                self.vulkan_device
+                    .create_semaphore(&semaphore_info, None)
+                    .expect("Failed to create render-finished semaphore")
+            };
+            self.render_finished_semaphores.push(render_finished_semaphore);
+        }
+        self.framebuffer_resized = false;
     }
 }
 impl<'a> Drop for BakaRender<'a> {

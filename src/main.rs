@@ -71,18 +71,17 @@ fn main() {
         let mut fps = 0;
         info!("Starting main loop");
         'running: loop {
-            let image_index = render.acquire_next_image();
-            if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR) = image_index {
-                continue 'running;
-            }
-            let image_index = image_index.expect("Failed to acquire next image");
-
+            let image_index = match render.acquire_next_image() {
+                Ok(index) => index,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => continue 'running,
+                Err(e) => panic!("Failed to acquire next image: {e:?}"),
+            };
             for event in event_pump.poll_iter() {
                 match event {
                     Event::Window { win_event, .. } => match win_event {
                         sdl3::event::WindowEvent::Resized(width, height) => {
                             info!("Window resized to {}x{}", width, height);
-                            render.recreate_swapchain();
+                            render.framebuffer_resized = true;
                         }
                         _ => {}
                     },
