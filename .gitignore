@@ -1,3 +1,4 @@
 /target
 *.spv
 pipeline.cache
+app.log

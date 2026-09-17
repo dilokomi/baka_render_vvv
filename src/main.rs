@@ -1,16 +1,22 @@
-use std::{sync::OnceLock, time};
+use std::{fs::File, sync::OnceLock, time};
 
+use ash::vk;
 use sdl3::{event::Event, messagebox, video::Window};
-use tracing::info;
+use tracing::{error, info};
 mod r_vulkan;
 use r_vulkan::BakaRender;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 /// 保存主窗口的地址，供 panic 钩子作为弹窗的父窗口使用。
 static WINDOW: OnceLock<usize> = OnceLock::new();
 static PANIC_MESSAGE: OnceLock<String> = OnceLock::new();
 
 fn main() {
-    tracing_subscriber::fmt::init();
+    let file = File::create("app.log").unwrap();
+    let (file_out, _guard) = tracing_appender::non_blocking(file);
+    let stdout_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stdout);
+    let file_layer = tracing_subscriber::fmt::layer().with_writer(file_out);
+    tracing_subscriber::registry().with(stdout_layer).with(file_layer).init();
     std::panic::set_hook(Box::new(|e| {
         //自定义钩子会顶掉默认的 panic 打印，所以这里要自己把原因写出来
         tracing::error!("panic at {e}");
@@ -60,28 +66,40 @@ fn main() {
         let _span = tracing::info_span!("main loop").entered();
         let mut event_pump = sdl_context.event_pump().unwrap();
         let time = time::Instant::now();
-        let mut last_second = time.elapsed();//用于计算fps
+        let mut last_second = time.elapsed(); //用于计算fps
         let mut last_tick = time.elapsed();
         let mut fps = 0;
         info!("Starting main loop");
         'running: loop {
+            let image_index = render.acquire_next_image();
+            if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR) = image_index {
+                continue 'running;
+            }
+            let image_index = image_index.expect("Failed to acquire next image");
+
             for event in event_pump.poll_iter() {
                 match event {
+                    Event::Window { win_event, .. } => match win_event {
+                        sdl3::event::WindowEvent::Resized(width, height) => {
+                            info!("Window resized to {}x{}", width, height);
+                            render.recreate_swapchain();
+                        }
+                        _ => {}
+                    },
                     Event::Quit { .. } => break 'running,
                     _ => {}
                 }
             }
-            render.draw_frame();
+            render.draw_frame(image_index);
             let _frame_time = time.elapsed() - last_tick; //帧生成时间
-            
+
             if time.elapsed() - last_second >= time::Duration::from_secs(1) {
                 info!("FPS: {}", fps);
                 fps = 0;
                 last_second += time::Duration::from_secs(1);
             }
             last_tick = time.elapsed();
-            fps += 1;   
-            
+            fps += 1;
         }
         render.wait_idle();
     }
