@@ -55,10 +55,8 @@ fn main() {
         let display_name = display.get_name().unwrap_or("Unknown Display".to_string());
         info!("Primary display: {}", display_name);
         let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
-        let display_modes = display.get_fullscreen_modes().unwrap();
-        for mode in display_modes {
-            info!("{}x{} @ {} Hz", mode.w, mode.h, mode.refresh_rate);
-        }
+        let _display_modes = display.get_fullscreen_modes().unwrap();
+    
     }
     let mut render;
     {
