@@ -1,6 +1,6 @@
 use std::{fs::File, sync::OnceLock, time};
 
-use ash::vk;
+use ash::vk::{self};
 use sdl3::{event::Event, messagebox, video::Window};
 use tracing::info;
 mod r_vulkan;
@@ -54,8 +54,11 @@ fn main() {
         let display = displays.first().unwrap();
         let display_name = display.get_name().unwrap_or("Unknown Display".to_string());
         info!("Primary display: {}", display_name);
-
         let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
+        let display_modes = display.get_fullscreen_modes().unwrap();
+        for mode in display_modes {
+            info!("{}x{} @ {} Hz", mode.w, mode.h, mode.refresh_rate);
+        }
     }
     let mut render;
     {
@@ -65,12 +68,14 @@ fn main() {
     {
         let _span = tracing::info_span!("main loop").entered();
         let mut event_pump = sdl_context.event_pump().unwrap();
-        let time = time::Instant::now();
-        let mut last_second = time.elapsed(); //用于计算fps
-        let mut last_tick = time.elapsed();
+        let expected_frame_time = time::Duration::from_millis(1); //期望的帧间隔
+        let mut last_second = time::Instant::now(); //用于计算fps
+        let mut frame_start; //这一帧开始的时间
         let mut fps = 0;
+
         info!("Starting main loop");
         'running: loop {
+            frame_start = time::Instant::now();
             let image_index = match render.acquire_next_image() {
                 Ok(index) => index,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => continue 'running,
@@ -90,14 +95,17 @@ fn main() {
                 }
             }
             render.draw_frame(image_index);
-            let _frame_time = time.elapsed() - last_tick; //帧生成时间
 
-            if time.elapsed() - last_second >= time::Duration::from_secs(1) {
+            if frame_start - last_second >= time::Duration::from_secs(1) {
                 info!("FPS: {}", fps);
                 fps = 0;
-                last_second += time::Duration::from_secs(1);
+                last_second = frame_start
             }
-            last_tick = time.elapsed();
+            let sleep_time = frame_start + expected_frame_time;
+            let now = time::Instant::now();
+            if sleep_time > now {
+                spin_sleep::sleep(sleep_time - now);
+            }
             fps += 1;
         }
         render.wait_idle();
