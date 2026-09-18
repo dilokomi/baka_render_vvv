@@ -269,12 +269,11 @@ impl<'a> BakaRender<'a> {
     }
     fn create_surface(window: &sdl3::video::Window, instance: &ash::Instance) -> vk::SurfaceKHR {
         let _span = tracing::info_span!("create surface").entered();
-        let surface = unsafe {
+        unsafe {
             window
                 .vulkan_create_surface(instance.handle())
                 .expect("Failed to create Vulkan surface")
-        };
-        surface
+        }
     }
     fn find_queue_family_index(
         instance: &ash::Instance,
