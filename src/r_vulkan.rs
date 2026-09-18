@@ -9,10 +9,9 @@ const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
 bitflags! {
     #[derive(Debug)]
     pub struct RenderFeatures: u64 {
-        const MailboxPresent        = 1<<0;
-        const Colorspace            = 1<<1;
-        const HDRMetadata           = 1<<2;
-        const ColorSpaceSCRGB       = 1<<3;
+        const ColorSpace            = 1<<0;
+        const HDRMetadata           = 1<<1;
+        const ColorSpaceSCRGB       = 1<<2;
     }
 }
 pub struct BakaRender<'a> {
@@ -20,12 +19,12 @@ pub struct BakaRender<'a> {
     pub render_features: RenderFeatures,
     frame_index: usize,
     pub framebuffer_resized: bool,
-    // vulkan_entry: ash::Entry,
-    // vulkan_instance: ash::Instance,
+    _vulkan_entry: ash::Entry, //https://docs.rs/ash/latest/ash/struct.Entry.html#safety 这个变量必须保活
+    _vulkan_instance: ash::Instance,
     vulkan_physical_device: ash::vk::PhysicalDevice,
     surface_loader: ash::khr::surface::Instance,
     vulkan_surface: ash::vk::SurfaceKHR,
-    // queue_family_index: u32,
+    _queue_family_index: u32,
     vulkan_device: ash::Device,
     graphics_queue: vk::Queue,
     present_queue: vk::Queue,
@@ -36,10 +35,10 @@ pub struct BakaRender<'a> {
     swapchain: ash::vk::SwapchainKHR,
     swapchain_images: Vec<vk::Image>,
     swapchain_image_views: Vec<vk::ImageView>,
-    // pipeline_layout: vk::PipelineLayout,
+    _pipeline_layout: vk::PipelineLayout,
     pipeline_cache: vk::PipelineCache,
     graphics_pipeline: vk::Pipeline,
-    // command_pool: vk::CommandPool,
+    _command_pool: vk::CommandPool,
     command_buffers: Vec<vk::CommandBuffer>,
 
     present_complete_semaphores: Vec<vk::Semaphore>,
@@ -47,7 +46,7 @@ pub struct BakaRender<'a> {
     in_flight_fences: Vec<vk::Fence>,
 }
 impl<'a> BakaRender<'a> {
-    fn is_extension_exists(extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
+    fn has_extension(extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
         extensions.iter().any(|ext| {
             let ext_name = unsafe { std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) };
             ext_name == name
@@ -56,17 +55,17 @@ impl<'a> BakaRender<'a> {
     pub fn new(window: &'a sdl3::video::Window) -> Self {
         let _span = tracing::info_span!("vulkan init").entered();
         let mut render_features = RenderFeatures::empty();
-        let vulkan_entry = unsafe { ash::Entry::load().unwrap() };
-        let vulkan_instance = Self::create_vulkan_instance(window, &vulkan_entry);
-        let vulkan_physical_device = Self::pick_physical_device(&vulkan_instance);
-        let surface_loader = ash::khr::surface::Instance::new(&vulkan_entry, &vulkan_instance);
-        let vulkan_surface = Self::create_surface(window, &vulkan_instance);
-        let queue_family_index =
-            Self::find_queue_family_index(&vulkan_instance, vulkan_physical_device, &surface_loader, vulkan_surface);
-        let vulkan_device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index);
-        let graphics_queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
+        let _vulkan_entry = unsafe { ash::Entry::load().unwrap() };
+        let _vulkan_instance = Self::create_vulkan_instance(window, &_vulkan_entry);
+        let vulkan_physical_device = Self::pick_physical_device(&_vulkan_instance);
+        let surface_loader = ash::khr::surface::Instance::new(&_vulkan_entry, &_vulkan_instance);
+        let vulkan_surface = Self::create_surface(window, &_vulkan_instance);
+        let _queue_family_index =
+            Self::find_queue_family_index(&_vulkan_instance, vulkan_physical_device, &surface_loader, vulkan_surface);
+        let vulkan_device = Self::create_logical_device(&_vulkan_instance, vulkan_physical_device, _queue_family_index);
+        let graphics_queue = unsafe { vulkan_device.get_device_queue(_queue_family_index, 0) };
         let present_queue = graphics_queue;
-        let swapchain_loader = ash::khr::swapchain::Device::new(&vulkan_instance, &vulkan_device);
+        let swapchain_loader = ash::khr::swapchain::Device::new(&_vulkan_instance, &vulkan_device);
         let swapchain_capabilities = unsafe {
             surface_loader
                 .get_physical_device_surface_capabilities(vulkan_physical_device, vulkan_surface)
@@ -78,7 +77,7 @@ impl<'a> BakaRender<'a> {
         let swapchain_extent = Self::get_swapchain_extent(window, &swapchain_capabilities);
         info!("swapchain extent: {swapchain_extent:?}");
         let swapchain_present_mode =
-            Self::choose_swapchain_present_mode(&mut render_features, vulkan_physical_device, &surface_loader, &vulkan_surface);
+            Self::choose_swapchain_present_mode(vulkan_physical_device, &surface_loader, &vulkan_surface);
         info!("swapchain present mode: {swapchain_present_mode:?}");
         let swapchain = Self::create_swapchain(
             &vulkan_surface,
@@ -94,7 +93,7 @@ impl<'a> BakaRender<'a> {
                 .expect("Failed to get swapchain images")
         };
         let swapchain_image_views = Self::create_swapchain_image_views(&vulkan_device, &swapchain_format, &swapchain_images);
-        let pipeline_layout = unsafe {
+        let _pipeline_layout = unsafe {
             vulkan_device
                 .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
                 .expect("Failed to create pipeline layout")
@@ -111,14 +110,14 @@ impl<'a> BakaRender<'a> {
             &vulkan_device,
             swapchain_extent,
             &swapchain_format,
-            &pipeline_layout,
+            &_pipeline_layout,
             &pipeline_cache,
         );
-        let command_pool = unsafe {
+        let _command_pool = unsafe {
             vulkan_device
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(queue_family_index)
+                        .queue_family_index(_queue_family_index)
                         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), //允许单独重新记录命令缓冲区，如果没有此标志，则必须一起重置所有命令缓冲区
                     None,
                 )
@@ -128,7 +127,7 @@ impl<'a> BakaRender<'a> {
             vulkan_device
                 .allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(command_pool)
+                        .command_pool(_command_pool)
                         .level(vk::CommandBufferLevel::PRIMARY)
                         .command_buffer_count(MAX_FRAMES_IN_FLIGHT as u32),
                 )
@@ -142,12 +141,12 @@ impl<'a> BakaRender<'a> {
             render_features,
             frame_index: 0,
             framebuffer_resized: false,
-            // vulkan_entry,
-            // vulkan_instance,
+            _vulkan_entry,
+            _vulkan_instance,
             vulkan_physical_device,
             surface_loader,
             vulkan_surface,
-            // queue_family_index,
+            _queue_family_index,
             vulkan_device,
             graphics_queue,
             present_queue,
@@ -158,10 +157,10 @@ impl<'a> BakaRender<'a> {
             swapchain,
             swapchain_images,
             swapchain_image_views,
-            // pipeline_layout,
+            _pipeline_layout,
             pipeline_cache,
             graphics_pipeline,
-            // command_pool,
+            _command_pool,
             command_buffers,
             present_complete_semaphores,
             render_finished_semaphores,
@@ -189,7 +188,7 @@ impl<'a> BakaRender<'a> {
         c_extensions.push(vk::EXT_SWAPCHAIN_COLORSPACE_NAME.into());
         let available_extensions = unsafe { vulkan_entry.enumerate_instance_extension_properties(None).unwrap() };
         for i in &c_extensions {
-            if !Self::is_extension_exists(&available_extensions, i.as_c_str()) {
+            if !Self::has_extension(&available_extensions, i.as_c_str()) {
                 panic!("vulkan extension {} not found", i.to_str().unwrap());
             }
         }
@@ -240,7 +239,7 @@ impl<'a> BakaRender<'a> {
                     .expect("failed to enumerate device extension properties")
             };
             for extension in &[vk::KHR_SWAPCHAIN_NAME] {
-                if !Self::is_extension_exists(&available_extensions, extension) {
+                if !Self::has_extension(&available_extensions, extension) {
                     return false;
                 }
             }
@@ -254,6 +253,7 @@ impl<'a> BakaRender<'a> {
             vk::api_version_minor(api_version),
             vk::api_version_patch(api_version)
         );
+
         let physical_device_name = unsafe {
             std::ffi::CStr::from_ptr(
                 vulkan_instance
@@ -261,8 +261,8 @@ impl<'a> BakaRender<'a> {
                     .device_name
                     .as_ptr(),
             )
-            .to_str()
-            .unwrap()
+            .to_string_lossy()
+            .into_owned()
         };
         info!("Selected Physical Device: {:?}", physical_device_name);
         physical_device
@@ -312,7 +312,7 @@ impl<'a> BakaRender<'a> {
                 .unwrap()
         };
         let mut extensions = Vec::new();
-        if Self::is_extension_exists(&device_extensions, vk::KHR_SWAPCHAIN_NAME) {
+        if Self::has_extension(&device_extensions, vk::KHR_SWAPCHAIN_NAME) {
             extensions.push(vk::KHR_SWAPCHAIN_NAME);
         } else {
             panic!("Required extension VK_KHR_swapchain is not supported");
@@ -401,7 +401,6 @@ impl<'a> BakaRender<'a> {
         swapchain_extent
     }
     fn choose_swapchain_present_mode(
-        render_features: &mut RenderFeatures,
         physical_device: vk::PhysicalDevice,
         surface_loader: &ash::khr::surface::Instance,
         surface: &vk::SurfaceKHR,
@@ -413,7 +412,6 @@ impl<'a> BakaRender<'a> {
                 .unwrap()
         };
         if available_present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
-            render_features.insert(RenderFeatures::MailboxPresent);
             return vk::PresentModeKHR::MAILBOX;
         }
         vk::PresentModeKHR::FIFO
@@ -427,13 +425,17 @@ impl<'a> BakaRender<'a> {
         swapchain_present_mode: &vk::PresentModeKHR,
     ) -> vk::SwapchainKHR {
         let _span = tracing::info_span!("create swapchain").entered();
-        let mut image_count = 2;
-        if swapchain_present_mode == &vk::PresentModeKHR::MAILBOX {
-            if swapchain_capabilities.max_image_count > 0 {
-                image_count = 3.clamp(swapchain_capabilities.min_image_count, swapchain_capabilities.max_image_count);
-            } else {
-                image_count = 3.max(swapchain_capabilities.min_image_count);
-            }
+        let image_count;
+        let prefer_image_count = if swapchain_present_mode == &vk::PresentModeKHR::MAILBOX {
+            3
+        } else {
+            2
+        };
+        if swapchain_capabilities.max_image_count > 0 {
+            image_count =
+                prefer_image_count.clamp(swapchain_capabilities.min_image_count, swapchain_capabilities.max_image_count);
+        } else {
+            image_count = prefer_image_count.max(swapchain_capabilities.min_image_count);
         }
 
         let swapchain_create_info = vk::SwapchainCreateInfoKHR::default()
@@ -760,17 +762,26 @@ impl<'a> BakaRender<'a> {
                     .device_mask(1),
             )
         };
-        if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR) = acquire_next_image {
-            info!("acquire_next_image/Swapchain out of date, recreating...");
-            self.recreate_swapchain();
-            return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
-        }
+        let image_index = match acquire_next_image {
+            Ok((index, false)) => index as usize,
+            Ok((index, true)) => {
+                info!("acquire_next_image: suboptimal swapchain, recreating...");
+                self.recreate_swapchain();
+                return Ok(index as usize);
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                info!("acquire_next_image: swapchain out of date, recreating...");
+                self.recreate_swapchain();
+                return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
+            }
+            Err(e) => return Err(e),
+        };
         unsafe {
             self.vulkan_device
                 .reset_fences(&[self.in_flight_fences[self.frame_index]])
                 .expect("Failed to reset fences");
         };
-        acquire_next_image.map(|(index, _)| index as usize)
+        Ok(image_index) 
     }
     pub fn draw_frame(&mut self, image_index: usize) {
         let _span = tracing::info_span!("vulkan draw_frame").entered();
@@ -802,7 +813,7 @@ impl<'a> BakaRender<'a> {
         match queue_present {
             Ok(false) => {}
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                info!("queue_present out of date or suboptimal, recreating...");
+                info!("queue_present: out of date or suboptimal, recreating...");
                 self.recreate_swapchain();
             }
             Err(e) => panic!("Failed to present swapchain image: {e:?}"),
@@ -830,7 +841,10 @@ impl<'a> BakaRender<'a> {
             unsafe { sdl3::sys::events::SDL_WaitEvent(std::ptr::null_mut()) };
         }
         unsafe { self.vulkan_device.device_wait_idle().unwrap() };
-
+        for image_view in &self.swapchain_image_views {
+            //image view需要手动清理,因为是实现了copy的对象
+            unsafe { self.vulkan_device.destroy_image_view(*image_view, None) };
+        }
         self.swapchain_image_views.clear();
         unsafe { self.swapchain_loader.destroy_swapchain(self.swapchain, None) };
 
@@ -852,12 +866,8 @@ impl<'a> BakaRender<'a> {
         }
         self.swapchain_extent = swapchain_extent;
 
-        let swapchain_present_mode = Self::choose_swapchain_present_mode(
-            &mut self.render_features,
-            self.vulkan_physical_device,
-            &self.surface_loader,
-            &self.vulkan_surface,
-        );
+        let swapchain_present_mode =
+            Self::choose_swapchain_present_mode(self.vulkan_physical_device, &self.surface_loader, &self.vulkan_surface);
         if self.swapchain_present_mode != swapchain_present_mode {
             info!("Swapchain present mode changed to {swapchain_present_mode:?}");
         }
@@ -875,7 +885,7 @@ impl<'a> BakaRender<'a> {
             Self::create_swapchain_image_views(&self.vulkan_device, &self.swapchain_format, &self.swapchain_images);
         //render_finished_semaphores是跟交换链图像的数量走的,更改显示器可能会fifo<-> mailbox,交换链图像数量会2<->3
         //present_complete_semaphores和in_flight_fences是跟并行帧的数量走的
-        for render_finished_semaphore in &self.render_finished_semaphores{
+        for render_finished_semaphore in &self.render_finished_semaphores {
             unsafe { self.vulkan_device.destroy_semaphore(*render_finished_semaphore, None) };
         }
         self.render_finished_semaphores.clear();
