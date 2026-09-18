@@ -56,7 +56,7 @@ impl<'a> BakaRender<'a> {
         let _span = tracing::info_span!("vulkan init").entered();
         let mut render_features = RenderFeatures::empty();
         let _vulkan_entry = unsafe { ash::Entry::load().unwrap() };
-        let _vulkan_instance = Self::create_vulkan_instance(window, &_vulkan_entry);
+        let _vulkan_instance = Self::create_vulkan_instance(window, &_vulkan_entry, &mut render_features);
         let vulkan_physical_device = Self::pick_physical_device(&_vulkan_instance);
         let surface_loader = ash::khr::surface::Instance::new(&_vulkan_entry, &_vulkan_instance);
         let vulkan_surface = Self::create_surface(window, &_vulkan_instance);
@@ -66,6 +66,7 @@ impl<'a> BakaRender<'a> {
         let graphics_queue = unsafe { vulkan_device.get_device_queue(_queue_family_index, 0) };
         let present_queue = graphics_queue;
         let swapchain_loader = ash::khr::swapchain::Device::new(&_vulkan_instance, &vulkan_device);
+
         let swapchain_capabilities = unsafe {
             surface_loader
                 .get_physical_device_surface_capabilities(vulkan_physical_device, vulkan_surface)
@@ -172,7 +173,11 @@ impl<'a> BakaRender<'a> {
             self.vulkan_device.device_wait_idle().expect("Failed to wait device idle");
         }
     }
-    fn create_vulkan_instance(window: &sdl3::video::Window, vulkan_entry: &ash::Entry) -> ash::Instance {
+    fn create_vulkan_instance(
+        window: &sdl3::video::Window,
+        vulkan_entry: &ash::Entry,
+        render_features: &mut RenderFeatures,
+    ) -> ash::Instance {
         let _span = tracing::info_span!("instance create").entered();
         let mut layers: Vec<&str> = Vec::new();
         if cfg!(debug_assertions) {
@@ -183,15 +188,25 @@ impl<'a> BakaRender<'a> {
         let c_layers: Vec<CString> = layers.iter().map(|s| CString::new(*s).unwrap()).collect();
         let ptr_layers: Vec<*const i8> = c_layers.iter().map(|s| s.as_ptr()).collect();
 
-        let sdl_extensions = window.vulkan_instance_extensions().unwrap(); //sdl需要的扩展
-        let mut c_extensions: Vec<CString> = sdl_extensions.iter().map(|s| CString::new(s.clone()).unwrap()).collect();
-        c_extensions.push(vk::EXT_SWAPCHAIN_COLORSPACE_NAME.into());
         let available_extensions = unsafe { vulkan_entry.enumerate_instance_extension_properties(None).unwrap() };
-        for i in &c_extensions {
-            if !Self::has_extension(&available_extensions, i.as_c_str()) {
-                panic!("vulkan extension {} not found", i.to_str().unwrap());
+
+        //SDL 需要的扩展是硬要求
+        let sdl_extensions = window.vulkan_instance_extensions().unwrap();
+        let mut c_extensions: Vec<CString> = Vec::with_capacity(sdl_extensions.len() + 1);
+        for extension in &sdl_extensions {
+            let c_extension = CString::new(extension.clone()).unwrap();
+            if !Self::has_extension(&available_extensions, c_extension.as_c_str()) {
+                panic!("SDL required Vulkan extension {} not found", c_extension.to_str().unwrap());
             }
+            c_extensions.push(c_extension);
         }
+
+        if Self::has_extension(&available_extensions, vk::EXT_SWAPCHAIN_COLORSPACE_NAME) {
+            c_extensions.push(vk::EXT_SWAPCHAIN_COLORSPACE_NAME.into());
+            render_features.insert(RenderFeatures::ColorSpace);
+            info!("VK_EXT_swapchain_colorspace supported");
+        }
+
         let ptr_extensions: Vec<*const i8> = c_extensions.iter().map(|s| s.as_ptr()).collect();
         let app_info = vk::ApplicationInfo::default().api_version(VK_API_VERSION);
         let instance_create_info = vk::InstanceCreateInfo::default()
@@ -216,17 +231,24 @@ impl<'a> BakaRender<'a> {
         if physical_devices.is_empty() {
             panic!("failed to find GPUs with Vulkan support!");
         }
+        let mut properties = vk::PhysicalDeviceProperties2::default();
         physical_devices.sort_by_key(|e| {
-            let properties = unsafe { vulkan_instance.get_physical_device_properties(*e) };
-            std::cmp::Reverse(properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
+            unsafe { vulkan_instance.get_physical_device_properties2(*e, &mut properties) };
+            std::cmp::Reverse(properties.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
         }); //优先选择独立显卡
+
         let physical_device = physical_devices.iter().find(|device| {
-            let properties = unsafe { vulkan_instance.get_physical_device_properties(**device) };
-            let api_version = properties.api_version;
+            let mut properties = vk::PhysicalDeviceProperties2::default();
+            unsafe { vulkan_instance.get_physical_device_properties2(**device, &mut properties) };
+            let api_version = properties.properties.api_version;
             if api_version < VK_API_VERSION {
                 info!(
                     "Physical device {} API version {}.{}.{} is too low; Vulkan 1.3 or higher is required",
-                    unsafe { std::ffi::CStr::from_ptr(properties.device_name.as_ptr()).to_str().unwrap() },
+                    unsafe {
+                        std::ffi::CStr::from_ptr(properties.properties.device_name.as_ptr())
+                            .to_str()
+                            .unwrap()
+                    },
                     vk::api_version_major(api_version),
                     vk::api_version_minor(api_version),
                     vk::api_version_patch(api_version)
@@ -246,7 +268,11 @@ impl<'a> BakaRender<'a> {
             true
         });
         let physical_device = *physical_device.expect("failed to find a suitable GPU!");
-        let api_version = unsafe { vulkan_instance.get_physical_device_properties(physical_device).api_version };
+        let mut properties = vk::PhysicalDeviceProperties2::default();
+        let api_version = {
+            unsafe { vulkan_instance.get_physical_device_properties2(physical_device, &mut properties) };
+            properties.properties.api_version
+        };
         info!(
             "Selected physical device API version: {}.{}.{}",
             vk::api_version_major(api_version),
@@ -255,14 +281,9 @@ impl<'a> BakaRender<'a> {
         );
 
         let physical_device_name = unsafe {
-            std::ffi::CStr::from_ptr(
-                vulkan_instance
-                    .get_physical_device_properties(physical_device)
-                    .device_name
-                    .as_ptr(),
-            )
-            .to_string_lossy()
-            .into_owned()
+            std::ffi::CStr::from_ptr(properties.properties.device_name.as_ptr())
+                .to_string_lossy()
+                .into_owned()
         };
         info!("Selected Physical Device: {:?}", physical_device_name);
         physical_device
@@ -283,9 +304,18 @@ impl<'a> BakaRender<'a> {
     ) -> u32 {
         let _span = tracing::info_span!("find queue families").entered();
         let mut queue_family_index = None; // !!!不存在渲染和呈现使用不同队列的消费级设备(大概)
-        let queue_families = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
+
+        //get_physical_device_queue_family_properties2要求明确长度
+        let queue_family_count = unsafe { instance.get_physical_device_queue_family_properties2_len(physical_device) };
+        let mut queue_families = vec![vk::QueueFamilyProperties2::default(); queue_family_count];
+        unsafe {
+            instance.get_physical_device_queue_family_properties2(physical_device, &mut queue_families);
+        };
         for (i, queue_family) in queue_families.iter().enumerate() {
-            if queue_family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+            if queue_family
+                .queue_family_properties
+                .queue_flags
+                .contains(vk::QueueFlags::GRAPHICS)
                 && unsafe {
                     surface_loader
                         .get_physical_device_surface_support(physical_device, i as u32, surface)
@@ -317,11 +347,7 @@ impl<'a> BakaRender<'a> {
             panic!("Required extension VK_KHR_swapchain is not supported");
         }
         //scRGB不需要hdr metadata
-        // if Self::is_extension_exists(&device_extensions, vk::EXT_HDR_METADATA_NAME) {
-        //     info!("HDR_METADATA extension supported");
-        //     extensions.push(vk::EXT_HDR_METADATA_NAME);
-        //     render_features.insert(RenderFeatures::HDRMetadata);
-        // }
+
         let extension_ptrs: Vec<*const i8> = extensions.iter().map(|s| s.as_ptr()).collect();
         let priorities = [1.0f32];
         let queue_create_infos = [vk::DeviceQueueCreateInfo::default()
@@ -364,12 +390,15 @@ impl<'a> BakaRender<'a> {
                 .get_physical_device_surface_formats(physical_device, *surface)
                 .unwrap()
         };
-        let swapchain_format = formats.iter().find(|f| {
-            f.format == vk::Format::R16G16B16A16_SFLOAT && f.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
-        });
-        if swapchain_format.is_some() {
-            render_features.insert(RenderFeatures::ColorSpaceSCRGB);
-            return *swapchain_format.unwrap();
+        //EXTENDED_SRGB_LINEAR 依赖 VK_EXT_swapchain_colorspace,未启用时不去查询
+        if render_features.contains(RenderFeatures::ColorSpace) {
+            let swapchain_format = formats.iter().find(|f| {
+                f.format == vk::Format::R16G16B16A16_SFLOAT && f.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
+            });
+            if swapchain_format.is_some() {
+                render_features.insert(RenderFeatures::ColorSpaceSCRGB);
+                return *swapchain_format.unwrap();
+            }
         }
         let swapchain_format = formats.iter().find(|f| {
             f.format == vk::Format::B8G8R8A8_SRGB//这是非线性的格式,因为人眼对颜色的感知是非线性的
@@ -382,7 +411,7 @@ impl<'a> BakaRender<'a> {
     }
     fn get_swapchain_extent(window: &sdl3::video::Window, swapchain_capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Extent2D {
         let _span = tracing::info_span!("get swapchain extent").entered();
-        let swapchain_extent = if swapchain_capabilities.current_extent.width != u32::MAX {
+        if swapchain_capabilities.current_extent.width != u32::MAX {
             swapchain_capabilities.current_extent
         } else {
             let (width, height) = window.size_in_pixels();
@@ -396,8 +425,7 @@ impl<'a> BakaRender<'a> {
                     swapchain_capabilities.max_image_extent.height,
                 ),
             }
-        };
-        swapchain_extent
+        }
     }
     fn choose_swapchain_present_mode(
         physical_device: vk::PhysicalDevice,
@@ -459,7 +487,7 @@ impl<'a> BakaRender<'a> {
     fn create_swapchain_image_views(
         vulkan_device: &ash::Device,
         swapchain_format: &vk::SurfaceFormatKHR,
-        swapchain_images: &Vec<vk::Image>,
+        swapchain_images: &[vk::Image],
     ) -> Vec<vk::ImageView> {
         let swapchain_image_views: Vec<vk::ImageView> = swapchain_images
             .iter()
@@ -670,9 +698,9 @@ impl<'a> BakaRender<'a> {
             &image,
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::AccessFlags2::empty(),
+            vk::AccessFlags2::NONE,
             vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, //必须和QueueSubmit 的.wait_dst_stage_mask()有交集
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
         );
 
@@ -733,9 +761,9 @@ impl<'a> BakaRender<'a> {
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             vk::ImageLayout::PRESENT_SRC_KHR,
             vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            vk::AccessFlags2::empty(),
+            vk::AccessFlags2::NONE,
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+            vk::PipelineStageFlags2::NONE,
         );
         unsafe {
             self.vulkan_device
@@ -780,7 +808,7 @@ impl<'a> BakaRender<'a> {
                 .reset_fences(&[self.in_flight_fences[self.frame_index]])
                 .expect("Failed to reset fences");
         };
-        Ok(image_index) 
+        Ok(image_index)
     }
     pub fn draw_frame(&mut self, image_index: usize) {
         let _span = tracing::info_span!("vulkan draw_frame").entered();
@@ -790,14 +818,20 @@ impl<'a> BakaRender<'a> {
         self.record_command_buffer(image_index);
 
         //提交
-        let submit_info = vk::SubmitInfo::default()
-            .wait_semaphores(std::slice::from_ref(&self.present_complete_semaphores[self.frame_index]))
-            .wait_dst_stage_mask(&[vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT])
-            .command_buffers(std::slice::from_ref(&command_buffer))
-            .signal_semaphores(std::slice::from_ref(&render_finished_semaphore));
+        let wait_semaphore_submit_infos = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.present_complete_semaphores[self.frame_index])
+            .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)];
+        let signal_semaphore_submit_infos = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(render_finished_semaphore)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let command_buffer_submit_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
+        let submit_info = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&wait_semaphore_submit_infos)
+            .signal_semaphore_infos(&signal_semaphore_submit_infos)
+            .command_buffer_infos(&command_buffer_submit_infos);
         unsafe {
             self.vulkan_device
-                .queue_submit(self.graphics_queue, &[submit_info], self.in_flight_fences[self.frame_index])
+                .queue_submit2(self.graphics_queue, &[submit_info], self.in_flight_fences[self.frame_index])
                 .expect("Failed to submit draw command buffer");
         }
 
