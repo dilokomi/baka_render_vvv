@@ -1,6 +1,7 @@
 use ash::vk;
 use bitflags::bitflags;
-use std::ffi::CString;
+use glam::{Mat4, Vec2, Vec3, camera::rh};
+use std::{ffi::CString, mem::offset_of, time};
 use tracing::info;
 
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
@@ -14,10 +15,64 @@ bitflags! {
         const ColorSpaceSCRGB       = 1<<2;
     }
 }
+pub struct Vertex {
+    pub pos: Vec2,
+    pub color: Vec3,
+}
+impl Vertex {
+    pub fn get_binding_description() -> vk::VertexInputBindingDescription {
+        vk::VertexInputBindingDescription::default()
+            .binding(0)
+            .stride(std::mem::size_of::<Vertex>() as u32)
+            .input_rate(vk::VertexInputRate::VERTEX)
+    }
+    pub fn get_attribute_descriptions() -> [vk::VertexInputAttributeDescription; 2] {
+        [
+            vk::VertexInputAttributeDescription::default()
+                .location(0)
+                .binding(0)
+                .format(vk::Format::R32G32_SFLOAT)
+                .offset(offset_of!(Vertex, pos) as u32),
+            vk::VertexInputAttributeDescription::default()
+                .location(1)
+                .binding(0)
+                .format(vk::Format::R32G32B32_SFLOAT)
+                .offset(offset_of!(Vertex, color) as u32),
+        ]
+    }
+}
+const VERTEXS: [Vertex; 4] = [
+    Vertex {
+        pos: Vec2::new(-0.5, -0.5),
+        color: Vec3::new(1.0, 0.0, 0.0),
+    },
+    Vertex {
+        pos: Vec2::new(0.5, -0.5),
+        color: Vec3::new(0.0, 1.0, 0.0),
+    },
+    Vertex {
+        pos: Vec2::new(0.5, 0.5),
+        color: Vec3::new(0.0, 0.0, 1.0),
+    },
+    Vertex {
+        pos: Vec2::new(-0.5, 0.5),
+        color: Vec3::new(1.0, 1.0, 1.0),
+    },
+];
+const INDICES: [u16; 6] = [
+    0, 1, 2, //
+    2, 3, 0,
+];
+struct UniformBufferObject {
+    model: Mat4,
+    view: Mat4,
+    proj: Mat4,
+    mvp: Mat4,
+}
 pub struct BakaRender<'a> {
     window: &'a sdl3::video::Window,
     pub render_features: RenderFeatures,
-    frame_index: usize,
+    frame_index: usize,//并行帧的index,不是交换链图像
     pub framebuffer_resized: bool,
     _vulkan_entry: ash::Entry, //https://docs.rs/ash/latest/ash/struct.Entry.html#safety 这个变量必须保活
     _vulkan_instance: ash::Instance,
@@ -35,11 +90,21 @@ pub struct BakaRender<'a> {
     swapchain: ash::vk::SwapchainKHR,
     swapchain_images: Vec<vk::Image>,
     swapchain_image_views: Vec<vk::ImageView>,
-    _pipeline_layout: vk::PipelineLayout,
+    _descriptor_set_layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
     pipeline_cache: vk::PipelineCache,
     graphics_pipeline: vk::Pipeline,
     _command_pool: vk::CommandPool,
+    vertex_buffer: vk::Buffer,
+    _vertex_buffer_memory: vk::DeviceMemory,
+    index_buffer: vk::Buffer,
+    _index_buffer_memory: vk::DeviceMemory,
+    uniform_buffers: Vec<vk::Buffer>,
+    _uniform_buffers_memory: Vec<vk::DeviceMemory>,
+    uniform_buffers_mapped: Vec<*mut UniformBufferObject>, //保留mapped不需要每一帧都map
     command_buffers: Vec<vk::CommandBuffer>,
+    descriptor_pool: vk::DescriptorPool,
+    descriptor_sets: Vec<vk::DescriptorSet>,
 
     present_complete_semaphores: Vec<vk::Semaphore>,
     render_finished_semaphores: Vec<vk::Semaphore>,
@@ -94,9 +159,13 @@ impl<'a> BakaRender<'a> {
                 .expect("Failed to get swapchain images")
         };
         let swapchain_image_views = Self::create_swapchain_image_views(&vulkan_device, &swapchain_format, &swapchain_images);
-        let _pipeline_layout = unsafe {
+        let _descriptor_set_layout = Self::create_descriptor_set_layout(&vulkan_device);
+        let pipeline_layout = unsafe {
             vulkan_device
-                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&[_descriptor_set_layout]),
+                    None,
+                )
                 .expect("Failed to create pipeline layout")
         };
         let pipeline_cache = unsafe {
@@ -107,11 +176,12 @@ impl<'a> BakaRender<'a> {
                 )
                 .expect("Failed to create pipeline cache")
         };
+
         let graphics_pipeline = Self::create_graphics_pipeline(
             &vulkan_device,
             swapchain_extent,
             &swapchain_format,
-            &_pipeline_layout,
+            &pipeline_layout,
             &pipeline_cache,
         );
         let _command_pool = unsafe {
@@ -124,6 +194,25 @@ impl<'a> BakaRender<'a> {
                 )
                 .expect("Failed to create command pool")
         };
+        let (vertex_buffer, _vertex_buffer_memory) = Self::create_vertex_buffer(
+            &_vulkan_instance,
+            &vulkan_device,
+            vulkan_physical_device,
+            &_command_pool,
+            &graphics_queue,
+        );
+        let (index_buffer, _index_buffer_memory) = Self::create_index_buffer(
+            &_vulkan_instance,
+            &vulkan_device,
+            vulkan_physical_device,
+            &_command_pool,
+            &graphics_queue,
+        );
+        let (uniform_buffers, _uniform_buffers_memory, uniform_buffers_mapped) =
+            Self::create_uniform_buffers(&_vulkan_instance, &vulkan_device, vulkan_physical_device);
+        let descriptor_pool = Self::create_descriptor_pool(&vulkan_device);
+        let descriptor_sets =
+            Self::create_descriptor_sets(&_descriptor_set_layout, &descriptor_pool, &vulkan_device, &uniform_buffers);
         let command_buffers = unsafe {
             vulkan_device
                 .allocate_command_buffers(
@@ -158,10 +247,20 @@ impl<'a> BakaRender<'a> {
             swapchain,
             swapchain_images,
             swapchain_image_views,
-            _pipeline_layout,
+            _descriptor_set_layout,
+            pipeline_layout,
             pipeline_cache,
             graphics_pipeline,
             _command_pool,
+            vertex_buffer,
+            _vertex_buffer_memory,
+            index_buffer,
+            _index_buffer_memory,
+            uniform_buffers,
+            _uniform_buffers_memory,
+            uniform_buffers_mapped,
+            descriptor_pool,
+            descriptor_sets,
             command_buffers,
             present_complete_semaphores,
             render_finished_semaphores,
@@ -513,6 +612,19 @@ impl<'a> BakaRender<'a> {
             .collect();
         swapchain_image_views
     }
+    fn create_descriptor_set_layout(vulkan_device: &ash::Device) -> vk::DescriptorSetLayout {
+        let ubo_layout_binding = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX)]; //绑定在顶点着色器阶段
+        let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&ubo_layout_binding);
+        unsafe {
+            vulkan_device
+                .create_descriptor_set_layout(&layout_info, None)
+                .expect("Failed to create descriptor set layout")
+        }
+    }
     fn create_graphics_pipeline(
         vulkan_device: &ash::Device,
         swapchain_extent: vk::Extent2D,
@@ -545,7 +657,11 @@ impl<'a> BakaRender<'a> {
         let dynamic_state_info = vk::PipelineDynamicStateCreateInfo::default()
             .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
 
-        let vertex_input_info = vk::PipelineVertexInputStateCreateInfo::default();
+        let binding_descriptions = [Vertex::get_binding_description()];
+        let attribute_descriptions = Vertex::get_attribute_descriptions();
+        let vertex_input_info = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&binding_descriptions)
+            .vertex_attribute_descriptions(&attribute_descriptions);
 
         let input_assembly_info = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST) // 每3个顶点组成三角形，不复用
@@ -574,7 +690,7 @@ impl<'a> BakaRender<'a> {
             .polygon_mode(vk::PolygonMode::FILL) //填充三角形
             .line_width(1.0)
             .cull_mode(vk::CullModeFlags::BACK) //剔除背面
-            .front_face(vk::FrontFace::CLOCKWISE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
             .depth_bias_enable(false); //深度偏移,解决Z-fighting
 
         //TODO 多重采样
@@ -685,6 +801,265 @@ impl<'a> BakaRender<'a> {
         }
         (present_complete_semaphores, render_finished_semaphores, in_flight_fences)
     }
+    fn find_memory_type(
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        memory_type_bits: u32,
+        properties: vk::MemoryPropertyFlags,
+    ) -> u32 {
+        let mut memory_properties = vk::PhysicalDeviceMemoryProperties2::default();
+        unsafe { instance.get_physical_device_memory_properties2(physical_device, &mut memory_properties) };
+        for (i, memory_type) in memory_properties.memory_properties.memory_types.iter().enumerate() {
+            if (memory_type_bits & (1 << i)) != 0 && memory_type.property_flags.contains(properties) {
+                return i as u32;
+            }
+        }
+        panic!("Failed to find suitable memory type");
+    }
+    fn create_buffer(
+        instance: &ash::Instance,
+        vulkan_device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        size: vk::DeviceSize,
+        usage: vk::BufferUsageFlags,
+        properties: vk::MemoryPropertyFlags,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory), vk::Result> {
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { vulkan_device.create_buffer(&buffer_info, None)? };
+        let mem_requirements = unsafe { vulkan_device.get_buffer_memory_requirements(buffer) };
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(mem_requirements.size)
+            .memory_type_index(Self::find_memory_type(
+                instance,
+                physical_device,
+                mem_requirements.memory_type_bits,
+                properties,
+            ));
+        let buffer_memory = unsafe { vulkan_device.allocate_memory(&alloc_info, None)? };
+        unsafe { vulkan_device.bind_buffer_memory(buffer, buffer_memory, 0)? };
+        Ok((buffer, buffer_memory))
+    }
+    fn copy_buffer(
+        vulkan_device: &ash::Device,
+        command_pool: vk::CommandPool,
+        submit_queue: &vk::Queue,
+        src_buffer: vk::Buffer,
+        dst_buffer: vk::Buffer,
+        size: vk::DeviceSize,
+    ) {
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let command_buffer =
+            unsafe { vulkan_device.allocate_command_buffers(&alloc_info) }.expect("Failed to allocate command buffers")[0];
+        unsafe {
+            vulkan_device
+                .begin_command_buffer(
+                    command_buffer,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .expect("Failed to begin recording command buffer");
+        }
+        let regions = [vk::BufferCopy2::default().src_offset(0).dst_offset(0).size(size)];
+        let copy_buffer_info = vk::CopyBufferInfo2::default()
+            .src_buffer(src_buffer)
+            .dst_buffer(dst_buffer)
+            .regions(&regions);
+        unsafe {
+            vulkan_device.cmd_copy_buffer2(command_buffer, &copy_buffer_info);
+            vulkan_device
+                .end_command_buffer(command_buffer)
+                .expect("Failed to end recording command buffer");
+        }
+        let command_buffer_submit_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
+        let submit_info = vk::SubmitInfo2::default().command_buffer_infos(&command_buffer_submit_infos);
+        unsafe {
+            vulkan_device
+                .queue_submit2(*submit_queue, &[submit_info], vk::Fence::null())
+                .expect("Failed to submit copy command buffer");
+            vulkan_device
+                .queue_wait_idle(*submit_queue)
+                .expect("Failed to wait for queue idle");
+            vulkan_device.free_command_buffers(command_pool, &[command_buffer]);
+        }
+    }
+    fn create_vertex_buffer(
+        instance: &ash::Instance,
+        vulkan_device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        command_pool: &vk::CommandPool,
+        submit_queue: &vk::Queue,
+    ) -> (vk::Buffer, vk::DeviceMemory) {
+        let buffer_size = (std::mem::size_of::<Vertex>() * VERTEXS.len()) as vk::DeviceSize;
+        let (staging_buffer, staging_buffer_memory) = Self::create_buffer(
+            instance,
+            vulkan_device,
+            physical_device,
+            buffer_size,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .expect("Failed to create staging buffer");
+        let data = unsafe {
+            vulkan_device
+                .map_memory(staging_buffer_memory, 0, buffer_size, vk::MemoryMapFlags::empty())
+                .expect("Failed to map staging buffer memory")
+        } as *mut Vertex;
+        unsafe {
+            data.copy_from_nonoverlapping(VERTEXS.as_ptr(), VERTEXS.len());
+            vulkan_device.unmap_memory(staging_buffer_memory);
+        }
+        let (vertex_buffer, vertex_buffer_memory) = Self::create_buffer(
+            instance,
+            vulkan_device,
+            physical_device,
+            buffer_size,
+            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .expect("Failed to create vertex buffer");
+        Self::copy_buffer(
+            vulkan_device,
+            *command_pool,
+            submit_queue,
+            staging_buffer,
+            vertex_buffer,
+            buffer_size,
+        );
+        unsafe {
+            vulkan_device.destroy_buffer(staging_buffer, None);
+            vulkan_device.free_memory(staging_buffer_memory, None);
+        }
+        (vertex_buffer, vertex_buffer_memory)
+    }
+    fn create_index_buffer(
+        instance: &ash::Instance,
+        vulkan_device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        command_pool: &vk::CommandPool,
+        submit_queue: &vk::Queue,
+    ) -> (vk::Buffer, vk::DeviceMemory) {
+        let buffer_size = (std::mem::size_of::<u16>() * INDICES.len()) as vk::DeviceSize;
+        let (staging_buffer, staging_buffer_memory) = Self::create_buffer(
+            instance,
+            vulkan_device,
+            physical_device,
+            buffer_size,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .expect("Failed to create staging buffer");
+        let data = unsafe {
+            vulkan_device
+                .map_memory(staging_buffer_memory, 0, buffer_size, vk::MemoryMapFlags::empty())
+                .expect("Failed to map staging buffer memory")
+        } as *mut u16;
+        unsafe {
+            data.copy_from_nonoverlapping(INDICES.as_ptr(), INDICES.len());
+            vulkan_device.unmap_memory(staging_buffer_memory);
+        }
+        let (index_buffer, index_buffer_memory) = Self::create_buffer(
+            instance,
+            vulkan_device,
+            physical_device,
+            buffer_size,
+            vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .expect("Failed to create index buffer");
+        Self::copy_buffer(
+            vulkan_device,
+            *command_pool,
+            submit_queue,
+            staging_buffer,
+            index_buffer,
+            buffer_size,
+        );
+        unsafe {
+            vulkan_device.destroy_buffer(staging_buffer, None);
+            vulkan_device.free_memory(staging_buffer_memory, None);
+        }
+        (index_buffer, index_buffer_memory)
+    }
+    fn create_uniform_buffers(
+        instance: &ash::Instance,
+        vulkan_device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+    ) -> (Vec<vk::Buffer>, Vec<vk::DeviceMemory>, Vec<*mut UniformBufferObject>) {
+        let mut uniform_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut uniform_buffers_memory = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut uniform_buffers_mapped = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+            let buffer_size = std::mem::size_of::<UniformBufferObject>() as vk::DeviceSize;
+            let (buffer, buffer_memory) = Self::create_buffer(
+                instance,
+                vulkan_device,
+                physical_device,
+                buffer_size,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .expect("Failed to create uniform buffer");
+            uniform_buffers.push(buffer);
+            uniform_buffers_memory.push(buffer_memory);
+            let mapped = unsafe {
+                vulkan_device
+                    .map_memory(buffer_memory, 0, buffer_size, vk::MemoryMapFlags::empty())
+                    .expect("Failed to map uniform buffer memory")
+            } as *mut UniformBufferObject;
+            uniform_buffers_mapped.push(mapped);
+        }
+        (uniform_buffers, uniform_buffers_memory, uniform_buffers_mapped)
+    }
+    fn create_descriptor_pool(vulkan_device: &ash::Device) -> vk::DescriptorPool {
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(MAX_FRAMES_IN_FLIGHT as u32)];
+        let descriptor_pool_create_info = vk::DescriptorPoolCreateInfo::default()
+            .pool_sizes(&pool_sizes)
+            .max_sets(MAX_FRAMES_IN_FLIGHT as u32)
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET); //允许单独释放描述符集，如果没有此标志，则必须一起释放所有描述符集
+        unsafe {
+            vulkan_device
+                .create_descriptor_pool(&descriptor_pool_create_info, None)
+                .expect("Failed to create descriptor pool")
+        }
+    }
+    fn create_descriptor_sets(
+        descriptor_set_layouts: &vk::DescriptorSetLayout,
+        descriptor_pool: &vk::DescriptorPool,
+        vulkan_device: &ash::Device,
+        uniform_buffers: &Vec<vk::Buffer>,
+    ) -> Vec<vk::DescriptorSet> {
+        let layouts = vec![*descriptor_set_layouts; MAX_FRAMES_IN_FLIGHT];
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(*descriptor_pool)
+            .set_layouts(&layouts); //根据layouts的数量分配描述符集
+        let descriptor_sets = unsafe {
+            vulkan_device
+                .allocate_descriptor_sets(&alloc_info)
+                .expect("Failed to allocate descriptor sets")
+        };
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
+            let buffer_info = vk::DescriptorBufferInfo::default()
+                .buffer(uniform_buffers[i])
+                .offset(0)
+                .range(std::mem::size_of::<UniformBufferObject>() as vk::DeviceSize);
+            let descriptor_write = vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(std::slice::from_ref(&buffer_info));
+            unsafe {
+                vulkan_device.update_descriptor_sets(&[descriptor_write], &[]);
+            }
+        }
+        descriptor_sets
+    }
     fn record_command_buffer(&self, image_index: usize) {
         let _span = tracing::info_span!("vulkan record_command_buffer").entered();
         let image = self.swapchain_images[image_index];
@@ -750,9 +1125,30 @@ impl<'a> BakaRender<'a> {
                     .offset(vk::Offset2D { x: 0, y: 0 })
                     .extent(self.swapchain_extent)],
             );
-
             self.vulkan_device
-                .cmd_draw(self.command_buffers[self.frame_index], 3, 1, 0, 0);
+                .cmd_bind_vertex_buffers(self.command_buffers[self.frame_index], 0, &[self.vertex_buffer], &[0]);
+            self.vulkan_device.cmd_bind_index_buffer(
+                self.command_buffers[self.frame_index],
+                self.index_buffer,
+                0,
+                vk::IndexType::UINT16,
+            );
+            self.vulkan_device.cmd_bind_descriptor_sets(
+                self.command_buffers[self.frame_index],
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline_layout,
+                0,
+                &[self.descriptor_sets[self.frame_index]],
+                &[],
+            );
+            self.vulkan_device.cmd_draw_indexed(
+                self.command_buffers[self.frame_index], //
+                INDICES.len() as u32,
+                1,
+                0,
+                0,
+                0,
+            );
             self.vulkan_device.cmd_end_rendering(self.command_buffers[self.frame_index]);
         }
         //再把格式换回去用于呈现
@@ -770,6 +1166,27 @@ impl<'a> BakaRender<'a> {
                 .end_command_buffer(self.command_buffers[self.frame_index])
                 .expect("Failed to end command buffer")
         };
+    }
+    fn update_uniform_buffer(&mut self, current_image: usize) {
+        static TIME: std::sync::OnceLock<time::Instant> = std::sync::OnceLock::new();
+        let start_time = TIME.get_or_init(time::Instant::now);
+        let current_time = time::Instant::now();
+        let time = current_time.duration_since(*start_time);
+
+        let model = glam::Mat4::from_rotation_z(time.as_secs_f32() * 90f32.to_radians());
+        let view = rh::view::look_at_mat4(glam::Vec3::new(1.0, 1.0, 1.0), Vec3::ZERO, Vec3::Y);
+        let proj = rh::proj::vulkan::perspective(
+            //这里要用vulkan的perspective,和opengl的y轴方向相反
+            45f32.to_radians(),
+            self.swapchain_extent.width as f32 / self.swapchain_extent.height as f32,
+            0.1,
+            10.0,
+        );
+        let mvp = proj * view * model;
+        let uniform_buffer_object = UniformBufferObject { model, view, proj, mvp };
+        unsafe {
+            self.uniform_buffers_mapped[current_image].copy_from_nonoverlapping(&uniform_buffer_object, 1);
+        }
     }
     pub fn acquire_next_image(&mut self) -> Result<usize, vk::Result> {
         let _span = tracing::info_span!("vulkan acquire_next_image").entered();
@@ -812,7 +1229,7 @@ impl<'a> BakaRender<'a> {
     }
     pub fn draw_frame(&mut self, image_index: usize) {
         let _span = tracing::info_span!("vulkan draw_frame").entered();
-
+        self.update_uniform_buffer(self.frame_index);
         let command_buffer = self.command_buffers[self.frame_index];
         let render_finished_semaphore = self.render_finished_semaphores[image_index];
         self.record_command_buffer(image_index);

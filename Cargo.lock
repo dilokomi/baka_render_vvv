@@ -18,6 +18,7 @@ dependencies = [
  "ash",
  "bitflags",
  "bytemuck",
+ "glam",
  "sdl3",
  "spin_sleep",
  "tokio",
@@ -80,6 +81,12 @@ dependencies = [
  "libc",
  "windows-sys",
 ]
+
+[[package]]
+name = "glam"
+version = "0.33.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e762b9b188634fc508d4ec54b62ea3d352c43fd431d18d05d46f559f217f4725"
 
 [[package]]
 name = "lazy_static"

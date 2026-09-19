@@ -102,7 +102,7 @@ fn main() {
             let sleep_time = frame_start + expected_frame_time;
             let now = time::Instant::now();
             if sleep_time > now {
-                spin_sleep::sleep(sleep_time - now);
+                // spin_sleep::sleep(sleep_time - now);
             }
             fps += 1;
         }
