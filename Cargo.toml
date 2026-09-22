@@ -11,10 +11,9 @@ tracing-subscriber = "0.3"
 sdl3 = { version = "0", features = ["ash"] }
 bitflags = "2"
 bytemuck = "1"
-tracing-appender = "0"
+tracing-appender = "0.2.5"
 spin_sleep = "1"
-glam = "0"
-thiserror = "2"
+glam = "0.33.7"
 
 [profile.dev.package."*"]
 opt-level = 2

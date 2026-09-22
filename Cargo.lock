@@ -21,7 +21,6 @@ dependencies = [
  "glam",
  "sdl3",
  "spin_sleep",
- "thiserror",
  "tokio",
  "tracing",
  "tracing-appender",
