@@ -69,8 +69,8 @@ struct UniformBufferObject {
     proj: Mat4,
     mvp: Mat4,
 }
-pub struct BakaRender<'a> {
-    window: &'a sdl3::video::Window,
+pub struct BakaRenderVulkan {
+    pub window: sdl3::video::Window,
     pub render_features: RenderFeatures,
     frame_index: usize,//并行帧的index,不是交换链图像
     pub framebuffer_resized: bool,
@@ -109,22 +109,23 @@ pub struct BakaRender<'a> {
     present_complete_semaphores: Vec<vk::Semaphore>,
     render_finished_semaphores: Vec<vk::Semaphore>,
     in_flight_fences: Vec<vk::Fence>,
+    
 }
-impl<'a> BakaRender<'a> {
+impl BakaRenderVulkan {
     fn has_extension(extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
         extensions.iter().any(|ext| {
             let ext_name = unsafe { std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) };
             ext_name == name
         })
     }
-    pub fn new(window: &'a sdl3::video::Window) -> Self {
+    pub fn new(window: sdl3::video::Window) -> Self {
         let _span = tracing::info_span!("vulkan init").entered();
         let mut render_features = RenderFeatures::empty();
         let _vulkan_entry = unsafe { ash::Entry::load().unwrap() };
-        let _vulkan_instance = Self::create_vulkan_instance(window, &_vulkan_entry, &mut render_features);
+        let _vulkan_instance = Self::create_vulkan_instance(&window, &_vulkan_entry, &mut render_features);
         let vulkan_physical_device = Self::pick_physical_device(&_vulkan_instance);
         let surface_loader = ash::khr::surface::Instance::new(&_vulkan_entry, &_vulkan_instance);
-        let vulkan_surface = Self::create_surface(window, &_vulkan_instance);
+        let vulkan_surface = Self::create_surface(&window, &_vulkan_instance);
         let _queue_family_index =
             Self::find_queue_family_index(&_vulkan_instance, vulkan_physical_device, &surface_loader, vulkan_surface);
         let vulkan_device = Self::create_logical_device(&_vulkan_instance, vulkan_physical_device, _queue_family_index);
@@ -140,7 +141,7 @@ impl<'a> BakaRender<'a> {
         let swapchain_format =
             Self::choose_swapchain_formats(vulkan_physical_device, &surface_loader, &vulkan_surface, &mut render_features);
         info!("swapchain format: {swapchain_format:?}");
-        let swapchain_extent = Self::get_swapchain_extent(window, &swapchain_capabilities);
+        let swapchain_extent = Self::get_swapchain_extent(&window, &swapchain_capabilities);
         info!("swapchain extent: {swapchain_extent:?}");
         let swapchain_present_mode =
             Self::choose_swapchain_present_mode(vulkan_physical_device, &surface_loader, &vulkan_surface);
@@ -226,7 +227,7 @@ impl<'a> BakaRender<'a> {
         let (present_complete_semaphores, render_finished_semaphores, in_flight_fences) =
             Self::create_sync_objects(swapchain_images.len(), &vulkan_device);
 
-        BakaRender {
+        BakaRenderVulkan {
             window,
             render_features,
             frame_index: 0,
@@ -1310,7 +1311,7 @@ impl<'a> BakaRender<'a> {
         }
         self.swapchain_format = swapchain_format;
 
-        let swapchain_extent = Self::get_swapchain_extent(self.window, &swapchain_capabilities);
+        let swapchain_extent = Self::get_swapchain_extent(&self.window, &swapchain_capabilities);
         if self.swapchain_extent != swapchain_extent {
             info!("Swapchain extent changed to {swapchain_extent:?}");
         }
@@ -1351,7 +1352,7 @@ impl<'a> BakaRender<'a> {
         self.framebuffer_resized = false;
     }
 }
-impl<'a> Drop for BakaRender<'a> {
+impl<'a> Drop for BakaRenderVulkan {
     fn drop(&mut self) {
         unsafe { self.vulkan_device.device_wait_idle().unwrap() };
         let cache_data = unsafe { self.vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
