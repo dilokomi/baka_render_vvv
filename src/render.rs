@@ -1,25 +1,29 @@
 use crate::WINDOW;
 use crate::r_vulkan::BakaRenderVulkan;
-use ash::vk;
 use thiserror::Error;
 use tracing::info;
 
 
 #[derive(Error, Debug)]
 pub enum BakaRenderError {
-    #[error("failed to acquire the next image")]
-    AcquireNextImageFailed,
+    #[error("failed to acquire the next swapchain image because the surface is out of date")]
+    AcquireNextImageOutOfDate,
 }
 #[derive(PartialEq, Eq)]
 pub enum GraphicsApi {
     Vulkan,
     //TODO dx12
 }
-enum BakaRenderBackend {
-    Vulkan(BakaRenderVulkan),
+
+pub trait RenderBackend {
+    /// acquire拆开,因为垂直同步的话会在这里阻塞,避免垂直同步造成输入延迟
+    fn acquire_next_image(&mut self) -> Result<usize, BakaRenderError>;
+    fn recreate_swapchain(&mut self);
+    fn draw_frame(&mut self, image_index: usize);
+    fn wait_idle(&self);
 }
 pub struct BakaRender {
-    render: BakaRenderBackend,
+    render: Box<dyn RenderBackend>,
 }
 impl BakaRender {
     pub fn new(video_subsystem: sdl3::VideoSubsystem, backend: GraphicsApi) -> Self {
@@ -40,35 +44,26 @@ impl BakaRender {
         //禁用屏幕保护程序
         video_subsystem.disable_screen_saver().unwrap();
         let render = match backend {
-            GraphicsApi::Vulkan => BakaRenderBackend::Vulkan(BakaRenderVulkan::new(window)),
+            GraphicsApi::Vulkan => BakaRenderVulkan::new(window),
         };
         Self {
-            render,
+            render: Box::new(render),
         }
     }
     pub fn acquire_next_image(&mut self) -> Result<usize, BakaRenderError> {
-        match &mut self.render {
-            BakaRenderBackend::Vulkan(vulkan) => match vulkan.acquire_next_image() {
-                Ok(index) => Ok(index),
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Err(BakaRenderError::AcquireNextImageFailed),
-                Err(e) => panic!("Failed to acquire next image: {e:?}"),
-            },
-        }
+        self.render.acquire_next_image()
     }
-    ///实际调整大小发生在present之后,这里只是标记
-    pub fn framebuffer_resized(&mut self){
-        match &mut self.render {
-            BakaRenderBackend::Vulkan(vulkan) => vulkan.framebuffer_resized = true,
-        }
+
+    pub fn recreate_swapchain(&mut self) {
+        self.render.recreate_swapchain();
     }
+
     pub fn draw_frame(&mut self, image_index: usize) {
-        match &mut self.render {
-            BakaRenderBackend::Vulkan(vulkan) => vulkan.draw_frame(image_index),
-        }
+        self.render.draw_frame(image_index);
     }
-    pub fn wait_idle(&mut self) {
-        match &mut self.render {
-            BakaRenderBackend::Vulkan(vulkan) => vulkan.wait_idle(),
-        }
+
+    pub fn wait_idle(&self) {
+        self.render.wait_idle();
     }
+    
 }

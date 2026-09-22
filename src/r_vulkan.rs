@@ -4,6 +4,8 @@ use glam::{Mat4, Vec2, Vec3, camera::rh};
 use std::{ffi::CString, mem::offset_of, time};
 use tracing::info;
 
+use crate::render::{BakaRenderError, RenderBackend};
+
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
 const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
@@ -72,7 +74,7 @@ struct UniformBufferObject {
 pub struct BakaRenderVulkan {
     pub window: sdl3::video::Window,
     pub render_features: RenderFeatures,
-    frame_index: usize,//并行帧的index,不是交换链图像
+    frame_index: usize, //并行帧的index,不是交换链图像
     pub framebuffer_resized: bool,
     _vulkan_entry: ash::Entry, //https://docs.rs/ash/latest/ash/struct.Entry.html#safety 这个变量必须保活
     _vulkan_instance: ash::Instance,
@@ -109,7 +111,6 @@ pub struct BakaRenderVulkan {
     present_complete_semaphores: Vec<vk::Semaphore>,
     render_finished_semaphores: Vec<vk::Semaphore>,
     in_flight_fences: Vec<vk::Fence>,
-    
 }
 impl BakaRenderVulkan {
     fn has_extension(extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
@@ -268,11 +269,7 @@ impl BakaRenderVulkan {
             in_flight_fences,
         }
     }
-    pub fn wait_idle(&self) {
-        unsafe {
-            self.vulkan_device.device_wait_idle().expect("Failed to wait device idle");
-        }
-    }
+    
     fn create_vulkan_instance(
         window: &sdl3::video::Window,
         vulkan_entry: &ash::Entry,
@@ -1189,7 +1186,18 @@ impl BakaRenderVulkan {
             self.uniform_buffers_mapped[current_image].copy_from_nonoverlapping(&uniform_buffer_object, 1);
         }
     }
-    pub fn acquire_next_image(&mut self) -> Result<usize, vk::Result> {
+
+}
+impl<'a> Drop for BakaRenderVulkan {
+    fn drop(&mut self) {
+        unsafe { self.vulkan_device.device_wait_idle().unwrap() };
+        let cache_data = unsafe { self.vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
+        std::fs::write(PIPELINE_CACHE_PATH, cache_data).ok();
+    }
+}
+
+impl RenderBackend for BakaRenderVulkan {
+    fn acquire_next_image(&mut self) -> Result<usize, BakaRenderError> {
         let _span = tracing::info_span!("vulkan acquire_next_image").entered();
 
         unsafe {
@@ -1217,9 +1225,9 @@ impl BakaRenderVulkan {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 info!("acquire_next_image: swapchain out of date, recreating...");
                 self.recreate_swapchain();
-                return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
+                return Err(BakaRenderError::AcquireNextImageOutOfDate);
             }
-            Err(e) => return Err(e),
+            Err(_) => panic!("Failed to acquire next image"),
         };
         unsafe {
             self.vulkan_device
@@ -1228,54 +1236,7 @@ impl BakaRenderVulkan {
         };
         Ok(image_index)
     }
-    pub fn draw_frame(&mut self, image_index: usize) {
-        let _span = tracing::info_span!("vulkan draw_frame").entered();
-        self.update_uniform_buffer(self.frame_index);
-        let command_buffer = self.command_buffers[self.frame_index];
-        let render_finished_semaphore = self.render_finished_semaphores[image_index];
-        self.record_command_buffer(image_index);
-
-        //提交
-        let wait_semaphore_submit_infos = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(self.present_complete_semaphores[self.frame_index])
-            .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)];
-        let signal_semaphore_submit_infos = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(render_finished_semaphore)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        let command_buffer_submit_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
-        let submit_info = vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&wait_semaphore_submit_infos)
-            .signal_semaphore_infos(&signal_semaphore_submit_infos)
-            .command_buffer_infos(&command_buffer_submit_infos);
-        unsafe {
-            self.vulkan_device
-                .queue_submit2(self.graphics_queue, &[submit_info], self.in_flight_fences[self.frame_index])
-                .expect("Failed to submit draw command buffer");
-        }
-
-        //呈现
-        let image_indices = [image_index as u32];
-        let present_info = vk::PresentInfoKHR::default()
-            .wait_semaphores(std::slice::from_ref(&render_finished_semaphore))
-            .swapchains(std::slice::from_ref(&self.swapchain))
-            .image_indices(&image_indices);
-        let queue_present = unsafe { self.swapchain_loader.queue_present(self.present_queue, &present_info) };
-
-        match queue_present {
-            Ok(false) => {}
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                info!("queue_present: out of date or suboptimal, recreating...");
-                self.recreate_swapchain();
-            }
-            Err(e) => panic!("Failed to present swapchain image: {e:?}"),
-        }
-        self.frame_index = (self.frame_index + 1) % MAX_FRAMES_IN_FLIGHT;
-
-        if self.framebuffer_resized {
-            self.recreate_swapchain();
-        }
-    }
-    pub fn recreate_swapchain(&mut self) {
+    fn recreate_swapchain(&mut self) {
         let _span = tracing::info_span!("vulkan recreate_swapchain").entered();
         let mut swapchain_capabilities = unsafe {
             self.surface_loader
@@ -1351,11 +1312,56 @@ impl BakaRenderVulkan {
         }
         self.framebuffer_resized = false;
     }
-}
-impl<'a> Drop for BakaRenderVulkan {
-    fn drop(&mut self) {
-        unsafe { self.vulkan_device.device_wait_idle().unwrap() };
-        let cache_data = unsafe { self.vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
-        std::fs::write(PIPELINE_CACHE_PATH, cache_data).ok();
+    fn draw_frame(&mut self, image_index: usize) {
+        let _span = tracing::info_span!("vulkan draw_frame").entered();
+        self.update_uniform_buffer(self.frame_index);
+        let command_buffer = self.command_buffers[self.frame_index];
+        let render_finished_semaphore = self.render_finished_semaphores[image_index];
+        self.record_command_buffer(image_index);
+
+        //提交
+        let wait_semaphore_submit_infos = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.present_complete_semaphores[self.frame_index])
+            .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)];
+        let signal_semaphore_submit_infos = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(render_finished_semaphore)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let command_buffer_submit_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
+        let submit_info = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&wait_semaphore_submit_infos)
+            .signal_semaphore_infos(&signal_semaphore_submit_infos)
+            .command_buffer_infos(&command_buffer_submit_infos);
+        unsafe {
+            self.vulkan_device
+                .queue_submit2(self.graphics_queue, &[submit_info], self.in_flight_fences[self.frame_index])
+                .expect("Failed to submit draw command buffer");
+        }
+
+        //呈现
+        let image_indices = [image_index as u32];
+        let present_info = vk::PresentInfoKHR::default()
+            .wait_semaphores(std::slice::from_ref(&render_finished_semaphore))
+            .swapchains(std::slice::from_ref(&self.swapchain))
+            .image_indices(&image_indices);
+        let queue_present = unsafe { self.swapchain_loader.queue_present(self.present_queue, &present_info) };
+
+        match queue_present {
+            Ok(false) => {}
+            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                info!("queue_present: out of date or suboptimal, recreating...");
+                self.recreate_swapchain();
+            }
+            Err(e) => panic!("Failed to present swapchain image: {e:?}"),
+        }
+        self.frame_index = (self.frame_index + 1) % MAX_FRAMES_IN_FLIGHT;
+
+        if self.framebuffer_resized {
+            self.recreate_swapchain();
+        }
+    }
+    fn wait_idle(&self) {
+        unsafe {
+            self.vulkan_device.device_wait_idle().expect("Failed to wait device idle");
+        }
     }
 }
