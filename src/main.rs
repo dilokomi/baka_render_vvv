@@ -54,7 +54,7 @@ fn main() {
             let image_index = match render.acquire_next_image() {
                 //垂直同步时这里主要阻塞
                 Ok(index) => index,
-                Err(BakaRenderError::AcquireNextImageFailed) => continue 'running,
+                Err(BakaRenderError::AcquireNextImageOutOfDate) => continue 'running,
             };
             //把鼠标键盘事件插在acquire和submit之间,确保延迟最低
             for event in event_pump.poll_iter() {
@@ -62,7 +62,7 @@ fn main() {
                     Event::Window { win_event, .. } => match win_event {
                         sdl3::event::WindowEvent::Resized(width, height) => {
                             info!("Window resized to {}x{}", width, height);
-                            render.framebuffer_resized();
+                            render.recreate_swapchain();
                         }
                         _ => {}
                     },
