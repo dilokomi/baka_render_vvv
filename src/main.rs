@@ -1,12 +1,11 @@
-use sdl3::{event::Event, messagebox, video::Window};
 use std::{fs::File, sync::OnceLock, time};
-use tracing::info;
-mod render;
-mod r_vulkan;
-use render::BakaRender;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::render::BakaRenderError;
+use ash::vk::{self};
+use sdl3::{event::Event, messagebox, video::Window};
+use tracing::info;
+mod r_vulkan;
+use r_vulkan::BakaRender;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 /// 保存主窗口的地址，供 panic 钩子作为弹窗的父窗口使用。
 static WINDOW: OnceLock<usize> = OnceLock::new();
@@ -36,10 +35,34 @@ fn main() {
         info!("platform: {}", std::env::consts::OS);
         sdl_context = sdl3::init().unwrap();
         video_subsystem = sdl_context.video().unwrap();
+        window = Box::leak(Box::new(
+            video_subsystem
+                .window("baka_render", 800, 600)
+                .position_centered()
+                .resizable()
+                .vulkan()
+                .build()
+                .unwrap(),
+        ));
+        //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
+        WINDOW.set(window as *const Window as usize).unwrap();
+        //禁用屏幕保护程序
+        video_subsystem.disable_screen_saver().unwrap();
+        let displays = video_subsystem.displays().expect("Failed to get displays");
+        info!("Number of displays: {}", displays.len());
+        //TODO 多显示器
+        let display = displays.first().unwrap();
+        let display_name = display.get_name().unwrap_or("Unknown Display".to_string());
+        info!("Primary display: {}", display_name);
+        let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
+        let _display_modes = display.get_fullscreen_modes().unwrap();
     
     }
-    let mut render = BakaRender::new(video_subsystem, render::GraphicsApi::Vulkan);
-    
+    let mut render;
+    {
+        let _span = tracing::info_span!("render init").entered();
+        render = BakaRender::new(window);
+    }
     {
         let _span = tracing::info_span!("main loop").entered();
         let mut event_pump = sdl_context.event_pump().unwrap();
@@ -52,17 +75,16 @@ fn main() {
         'running: loop {
             frame_start = time::Instant::now();
             let image_index = match render.acquire_next_image() {
-                //垂直同步时这里主要阻塞
                 Ok(index) => index,
-                Err(BakaRenderError::AcquireNextImageOutOfDate) => continue 'running,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => continue 'running,
+                Err(e) => panic!("Failed to acquire next image: {e:?}"),
             };
-            //把鼠标键盘事件插在acquire和submit之间,确保延迟最低
             for event in event_pump.poll_iter() {
                 match event {
                     Event::Window { win_event, .. } => match win_event {
                         sdl3::event::WindowEvent::Resized(width, height) => {
                             info!("Window resized to {}x{}", width, height);
-                            render.recreate_swapchain();
+                            render.framebuffer_resized = true;
                         }
                         _ => {}
                     },
@@ -80,7 +102,7 @@ fn main() {
             let sleep_time = frame_start + expected_frame_time;
             let now = time::Instant::now();
             if sleep_time > now {
-                spin_sleep::sleep(sleep_time - now);
+                // spin_sleep::sleep(sleep_time - now);
             }
             fps += 1;
         }

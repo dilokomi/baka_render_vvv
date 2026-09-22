@@ -4,8 +4,6 @@ use glam::{Mat4, Vec2, Vec3, camera::rh};
 use std::{ffi::CString, mem::offset_of, time};
 use tracing::info;
 
-use crate::render::{BakaRenderError, RenderBackend};
-
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
 const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
@@ -71,10 +69,10 @@ struct UniformBufferObject {
     proj: Mat4,
     mvp: Mat4,
 }
-pub struct BakaRenderVulkan {
-    pub window: sdl3::video::Window,
+pub struct BakaRender<'a> {
+    window: &'a sdl3::video::Window,
     pub render_features: RenderFeatures,
-    frame_index: usize, //并行帧的index,不是交换链图像
+    frame_index: usize,//并行帧的index,不是交换链图像
     pub framebuffer_resized: bool,
     _vulkan_entry: ash::Entry, //https://docs.rs/ash/latest/ash/struct.Entry.html#safety 这个变量必须保活
     _vulkan_instance: ash::Instance,
@@ -112,21 +110,21 @@ pub struct BakaRenderVulkan {
     render_finished_semaphores: Vec<vk::Semaphore>,
     in_flight_fences: Vec<vk::Fence>,
 }
-impl BakaRenderVulkan {
+impl<'a> BakaRender<'a> {
     fn has_extension(extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
         extensions.iter().any(|ext| {
             let ext_name = unsafe { std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) };
             ext_name == name
         })
     }
-    pub fn new(window: sdl3::video::Window) -> Self {
+    pub fn new(window: &'a sdl3::video::Window) -> Self {
         let _span = tracing::info_span!("vulkan init").entered();
         let mut render_features = RenderFeatures::empty();
         let _vulkan_entry = unsafe { ash::Entry::load().unwrap() };
-        let _vulkan_instance = Self::create_vulkan_instance(&window, &_vulkan_entry, &mut render_features);
+        let _vulkan_instance = Self::create_vulkan_instance(window, &_vulkan_entry, &mut render_features);
         let vulkan_physical_device = Self::pick_physical_device(&_vulkan_instance);
         let surface_loader = ash::khr::surface::Instance::new(&_vulkan_entry, &_vulkan_instance);
-        let vulkan_surface = Self::create_surface(&window, &_vulkan_instance);
+        let vulkan_surface = Self::create_surface(window, &_vulkan_instance);
         let _queue_family_index =
             Self::find_queue_family_index(&_vulkan_instance, vulkan_physical_device, &surface_loader, vulkan_surface);
         let vulkan_device = Self::create_logical_device(&_vulkan_instance, vulkan_physical_device, _queue_family_index);
@@ -142,7 +140,7 @@ impl BakaRenderVulkan {
         let swapchain_format =
             Self::choose_swapchain_formats(vulkan_physical_device, &surface_loader, &vulkan_surface, &mut render_features);
         info!("swapchain format: {swapchain_format:?}");
-        let swapchain_extent = Self::get_swapchain_extent(&window, &swapchain_capabilities);
+        let swapchain_extent = Self::get_swapchain_extent(window, &swapchain_capabilities);
         info!("swapchain extent: {swapchain_extent:?}");
         let swapchain_present_mode =
             Self::choose_swapchain_present_mode(vulkan_physical_device, &surface_loader, &vulkan_surface);
@@ -228,7 +226,7 @@ impl BakaRenderVulkan {
         let (present_complete_semaphores, render_finished_semaphores, in_flight_fences) =
             Self::create_sync_objects(swapchain_images.len(), &vulkan_device);
 
-        BakaRenderVulkan {
+        BakaRender {
             window,
             render_features,
             frame_index: 0,
@@ -269,7 +267,11 @@ impl BakaRenderVulkan {
             in_flight_fences,
         }
     }
-    
+    pub fn wait_idle(&self) {
+        unsafe {
+            self.vulkan_device.device_wait_idle().expect("Failed to wait device idle");
+        }
+    }
     fn create_vulkan_instance(
         window: &sdl3::video::Window,
         vulkan_entry: &ash::Entry,
@@ -1186,18 +1188,7 @@ impl BakaRenderVulkan {
             self.uniform_buffers_mapped[current_image].copy_from_nonoverlapping(&uniform_buffer_object, 1);
         }
     }
-
-}
-impl<'a> Drop for BakaRenderVulkan {
-    fn drop(&mut self) {
-        unsafe { self.vulkan_device.device_wait_idle().unwrap() };
-        let cache_data = unsafe { self.vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
-        std::fs::write(PIPELINE_CACHE_PATH, cache_data).ok();
-    }
-}
-
-impl RenderBackend for BakaRenderVulkan {
-    fn acquire_next_image(&mut self) -> Result<usize, BakaRenderError> {
+    pub fn acquire_next_image(&mut self) -> Result<usize, vk::Result> {
         let _span = tracing::info_span!("vulkan acquire_next_image").entered();
 
         unsafe {
@@ -1225,9 +1216,9 @@ impl RenderBackend for BakaRenderVulkan {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 info!("acquire_next_image: swapchain out of date, recreating...");
                 self.recreate_swapchain();
-                return Err(BakaRenderError::AcquireNextImageOutOfDate);
+                return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
             }
-            Err(_) => panic!("Failed to acquire next image"),
+            Err(e) => return Err(e),
         };
         unsafe {
             self.vulkan_device
@@ -1236,83 +1227,7 @@ impl RenderBackend for BakaRenderVulkan {
         };
         Ok(image_index)
     }
-    fn recreate_swapchain(&mut self) {
-        let _span = tracing::info_span!("vulkan recreate_swapchain").entered();
-        let mut swapchain_capabilities = unsafe {
-            self.surface_loader
-                .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
-                .unwrap()
-        };
-        //窗口最小化时等待
-        while (swapchain_capabilities.current_extent.width == 0) || (swapchain_capabilities.current_extent.height == 0) {
-            swapchain_capabilities = unsafe {
-                self.surface_loader
-                    .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
-                    .unwrap()
-            };
-            unsafe { sdl3::sys::events::SDL_WaitEvent(std::ptr::null_mut()) };
-        }
-        unsafe { self.vulkan_device.device_wait_idle().unwrap() };
-        for image_view in &self.swapchain_image_views {
-            //image view需要手动清理,因为是实现了copy的对象
-            unsafe { self.vulkan_device.destroy_image_view(*image_view, None) };
-        }
-        self.swapchain_image_views.clear();
-        unsafe { self.swapchain_loader.destroy_swapchain(self.swapchain, None) };
-
-        let swapchain_format = Self::choose_swapchain_formats(
-            self.vulkan_physical_device,
-            &self.surface_loader,
-            &self.vulkan_surface,
-            &mut self.render_features,
-        );
-        if self.swapchain_format != swapchain_format {
-            info!("Swapchain format changed to {swapchain_format:?}");
-            //TODO 重建管线/或者上VK_EXT_shader_object
-        }
-        self.swapchain_format = swapchain_format;
-
-        let swapchain_extent = Self::get_swapchain_extent(&self.window, &swapchain_capabilities);
-        if self.swapchain_extent != swapchain_extent {
-            info!("Swapchain extent changed to {swapchain_extent:?}");
-        }
-        self.swapchain_extent = swapchain_extent;
-
-        let swapchain_present_mode =
-            Self::choose_swapchain_present_mode(self.vulkan_physical_device, &self.surface_loader, &self.vulkan_surface);
-        if self.swapchain_present_mode != swapchain_present_mode {
-            info!("Swapchain present mode changed to {swapchain_present_mode:?}");
-        }
-        self.swapchain_present_mode = swapchain_present_mode;
-        self.swapchain = Self::create_swapchain(
-            &self.vulkan_surface,
-            &self.swapchain_loader,
-            &swapchain_capabilities,
-            &self.swapchain_format,
-            &self.swapchain_extent,
-            &self.swapchain_present_mode,
-        );
-        self.swapchain_images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain).unwrap() };
-        self.swapchain_image_views =
-            Self::create_swapchain_image_views(&self.vulkan_device, &self.swapchain_format, &self.swapchain_images);
-        //render_finished_semaphores是跟交换链图像的数量走的,更改显示器可能会fifo<-> mailbox,交换链图像数量会2<->3
-        //present_complete_semaphores和in_flight_fences是跟并行帧的数量走的
-        for render_finished_semaphore in &self.render_finished_semaphores {
-            unsafe { self.vulkan_device.destroy_semaphore(*render_finished_semaphore, None) };
-        }
-        self.render_finished_semaphores.clear();
-        let semaphore_info = vk::SemaphoreCreateInfo::default();
-        for _ in 0..self.swapchain_images.len() {
-            let render_finished_semaphore = unsafe {
-                self.vulkan_device
-                    .create_semaphore(&semaphore_info, None)
-                    .expect("Failed to create render-finished semaphore")
-            };
-            self.render_finished_semaphores.push(render_finished_semaphore);
-        }
-        self.framebuffer_resized = false;
-    }
-    fn draw_frame(&mut self, image_index: usize) {
+    pub fn draw_frame(&mut self, image_index: usize) {
         let _span = tracing::info_span!("vulkan draw_frame").entered();
         self.update_uniform_buffer(self.frame_index);
         let command_buffer = self.command_buffers[self.frame_index];
@@ -1359,9 +1274,87 @@ impl RenderBackend for BakaRenderVulkan {
             self.recreate_swapchain();
         }
     }
-    fn wait_idle(&self) {
-        unsafe {
-            self.vulkan_device.device_wait_idle().expect("Failed to wait device idle");
+    pub fn recreate_swapchain(&mut self) {
+        let _span = tracing::info_span!("vulkan recreate_swapchain").entered();
+        let mut swapchain_capabilities = unsafe {
+            self.surface_loader
+                .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
+                .unwrap()
+        };
+        //窗口最小化时等待
+        while (swapchain_capabilities.current_extent.width == 0) || (swapchain_capabilities.current_extent.height == 0) {
+            swapchain_capabilities = unsafe {
+                self.surface_loader
+                    .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
+                    .unwrap()
+            };
+            unsafe { sdl3::sys::events::SDL_WaitEvent(std::ptr::null_mut()) };
         }
+        unsafe { self.vulkan_device.device_wait_idle().unwrap() };
+        for image_view in &self.swapchain_image_views {
+            //image view需要手动清理,因为是实现了copy的对象
+            unsafe { self.vulkan_device.destroy_image_view(*image_view, None) };
+        }
+        self.swapchain_image_views.clear();
+        unsafe { self.swapchain_loader.destroy_swapchain(self.swapchain, None) };
+
+        let swapchain_format = Self::choose_swapchain_formats(
+            self.vulkan_physical_device,
+            &self.surface_loader,
+            &self.vulkan_surface,
+            &mut self.render_features,
+        );
+        if self.swapchain_format != swapchain_format {
+            info!("Swapchain format changed to {swapchain_format:?}");
+            //TODO 重建管线/或者上VK_EXT_shader_object
+        }
+        self.swapchain_format = swapchain_format;
+
+        let swapchain_extent = Self::get_swapchain_extent(self.window, &swapchain_capabilities);
+        if self.swapchain_extent != swapchain_extent {
+            info!("Swapchain extent changed to {swapchain_extent:?}");
+        }
+        self.swapchain_extent = swapchain_extent;
+
+        let swapchain_present_mode =
+            Self::choose_swapchain_present_mode(self.vulkan_physical_device, &self.surface_loader, &self.vulkan_surface);
+        if self.swapchain_present_mode != swapchain_present_mode {
+            info!("Swapchain present mode changed to {swapchain_present_mode:?}");
+        }
+        self.swapchain_present_mode = swapchain_present_mode;
+        self.swapchain = Self::create_swapchain(
+            &self.vulkan_surface,
+            &self.swapchain_loader,
+            &swapchain_capabilities,
+            &self.swapchain_format,
+            &self.swapchain_extent,
+            &self.swapchain_present_mode,
+        );
+        self.swapchain_images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain).unwrap() };
+        self.swapchain_image_views =
+            Self::create_swapchain_image_views(&self.vulkan_device, &self.swapchain_format, &self.swapchain_images);
+        //render_finished_semaphores是跟交换链图像的数量走的,更改显示器可能会fifo<-> mailbox,交换链图像数量会2<->3
+        //present_complete_semaphores和in_flight_fences是跟并行帧的数量走的
+        for render_finished_semaphore in &self.render_finished_semaphores {
+            unsafe { self.vulkan_device.destroy_semaphore(*render_finished_semaphore, None) };
+        }
+        self.render_finished_semaphores.clear();
+        let semaphore_info = vk::SemaphoreCreateInfo::default();
+        for _ in 0..self.swapchain_images.len() {
+            let render_finished_semaphore = unsafe {
+                self.vulkan_device
+                    .create_semaphore(&semaphore_info, None)
+                    .expect("Failed to create render-finished semaphore")
+            };
+            self.render_finished_semaphores.push(render_finished_semaphore);
+        }
+        self.framebuffer_resized = false;
+    }
+}
+impl<'a> Drop for BakaRender<'a> {
+    fn drop(&mut self) {
+        unsafe { self.vulkan_device.device_wait_idle().unwrap() };
+        let cache_data = unsafe { self.vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
+        std::fs::write(PIPELINE_CACHE_PATH, cache_data).ok();
     }
 }
