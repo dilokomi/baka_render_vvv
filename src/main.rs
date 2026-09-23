@@ -68,13 +68,10 @@ fn main() {
         let expected_frame_time = time::Duration::from_secs_f64(1.0 / 1000.0); //期望的帧间隔
         let fps_sample_window_interval = time::Duration::from_secs(1); //FPS 采样窗口
         let mut frames_time_queue = VecDeque::new(); //滑动窗口
-        let mut frames_time_sum = time::Duration::from_secs(0);
-        let mut last_frame_end = time::Instant::now();
         let mut last_fps_report = time::Instant::now(); // 上次输出时刻
         let mut deadline = time::Instant::now();
         info!("Starting main loop");
         'running: loop {
-            let frame_start = time::Instant::now();
             let image_index = match render.acquire_next_image() {
                 Ok(index) => index,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => continue 'running,
@@ -95,18 +92,23 @@ fn main() {
             }
             render.draw_frame(image_index);
             let frame_end = time::Instant::now();
-            let frame_time = frame_end - last_frame_end;
-            frames_time_queue.push_back(frame_time);
-            frames_time_sum += frame_time;
-            while frames_time_queue.len() > 1 && frames_time_sum > fps_sample_window_interval {
-                frames_time_sum -= frames_time_queue.pop_front().unwrap();
+            frames_time_queue.push_back(frame_end);
+            while let Some(&front) = frames_time_queue.front() {
+                if frame_end - front >= fps_sample_window_interval {
+                    frames_time_queue.pop_front();
+                } else {
+                    break;
+                }
             }
 
             if frame_end - last_fps_report >= time::Duration::from_secs(1) {
-                let fps = if !frames_time_queue.is_empty() {
-                    frames_time_queue.len() as f64 / frames_time_sum.as_secs_f64()
+                let fps = if frames_time_queue.len() >= 2 {
+                    let front = frames_time_queue.front().copied().unwrap();
+                    
+                    (frames_time_queue.len() - 1) //n个采样数据存在n-1个时间间隔
+                    as f64 / (frame_end - front).as_secs_f64()
                 } else {
-                    0.0
+                    1.0 / (frame_end - last_fps_report).as_secs_f64()
                 };
                 info!("FPS: {:.2}", fps);
                 last_fps_report = frame_end;
@@ -121,7 +123,6 @@ fn main() {
             if deadline > frame_end {
                 spin_sleep::sleep(deadline - frame_end);
             }
-            last_frame_end = frame_end;
         }
         render.wait_idle();
     }
