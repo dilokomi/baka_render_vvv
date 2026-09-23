@@ -1,4 +1,4 @@
-use std::{fs::File, sync::OnceLock, time};
+use std::{collections::VecDeque, fs::File, sync::OnceLock, thread::sleep, time};
 
 use ash::vk::{self};
 use sdl3::{event::Event, messagebox, video::Window};
@@ -56,7 +56,6 @@ fn main() {
         info!("Primary display: {}", display_name);
         let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
         let _display_modes = display.get_fullscreen_modes().unwrap();
-    
     }
     let mut render;
     {
@@ -66,14 +65,16 @@ fn main() {
     {
         let _span = tracing::info_span!("main loop").entered();
         let mut event_pump = sdl_context.event_pump().unwrap();
-        let expected_frame_time = time::Duration::from_millis(1); //期望的帧间隔
-        let mut last_second = time::Instant::now(); //用于计算fps
-        let mut frame_start; //这一帧开始的时间
-        let mut fps = 0;
-
+        let expected_frame_time = time::Duration::from_secs_f64(1.0 / 1000.0); //期望的帧间隔
+        let fps_sample_window_interval = time::Duration::from_secs(1); //FPS 采样窗口
+        let mut frames_time_queue = VecDeque::new(); //滑动窗口
+        let mut frames_time_sum = time::Duration::from_secs(0);
+        let mut last_frame_end = time::Instant::now();
+        let mut last_fps_report = time::Instant::now(); // 上次输出时刻
+        let mut deadline = time::Instant::now();
         info!("Starting main loop");
         'running: loop {
-            frame_start = time::Instant::now();
+            let frame_start = time::Instant::now();
             let image_index = match render.acquire_next_image() {
                 Ok(index) => index,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => continue 'running,
@@ -93,18 +94,34 @@ fn main() {
                 }
             }
             render.draw_frame(image_index);
+            let frame_end = time::Instant::now();
+            let frame_time = frame_end - last_frame_end;
+            frames_time_queue.push_back(frame_time);
+            frames_time_sum += frame_time;
+            while frames_time_queue.len() > 1 && frames_time_sum > fps_sample_window_interval {
+                frames_time_sum -= frames_time_queue.pop_front().unwrap();
+            }
 
-            if frame_start - last_second >= time::Duration::from_secs(1) {
-                info!("FPS: {}", fps);
-                fps = 0;
-                last_second = frame_start
+            if frame_end - last_fps_report >= time::Duration::from_secs(1) {
+                let fps = if !frames_time_queue.is_empty() {
+                    frames_time_queue.len() as f64 / frames_time_sum.as_secs_f64()
+                } else {
+                    0.0
+                };
+                info!("FPS: {:.2}", fps);
+                last_fps_report = frame_end;
             }
-            let sleep_time = frame_start + expected_frame_time;
-            let now = time::Instant::now();
-            if sleep_time > now {
-                // spin_sleep::sleep(sleep_time - now);
+
+            deadline += expected_frame_time;
+
+            while deadline < frame_end {
+                deadline += expected_frame_time;
             }
-            fps += 1;
+
+            if deadline > frame_end {
+                spin_sleep::sleep(deadline - frame_end);
+            }
+            last_frame_end = frame_end;
         }
         render.wait_idle();
     }
