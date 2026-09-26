@@ -1,6 +1,7 @@
 use ash::vk;
 use bitflags::bitflags;
 use glam::{Mat4, Vec2, Vec3, camera::rh};
+use sdl3::VideoSubsystem;
 use std::{ffi::CString, mem::offset_of, time};
 use tracing::info;
 
@@ -64,10 +65,10 @@ const INDICES: [u16; 6] = [
     2, 3, 0,
 ];
 struct UniformBufferObject {
-    model: Mat4,
-    view: Mat4,
-    proj: Mat4,
-    mvp: Mat4,
+    _model: Mat4,
+    _view: Mat4,
+    _proj: Mat4,
+    _mvp: Mat4,
 }
 struct QueueFamilyIndices {
     graphics_family: u32,
@@ -79,11 +80,11 @@ pub struct BakaRender<'a> {
     frame_index: usize,//并行帧的index,不是交换链图像
     pub framebuffer_resized: bool,
     _vulkan_entry: ash::Entry, //https://docs.rs/ash/latest/ash/struct.Entry.html#safety 这个变量必须保活
-    vulkan_instance: ash::Instance,
+    // vulkan_instance: ash::Instance,
     vulkan_physical_device: ash::vk::PhysicalDevice,
     surface_loader: ash::khr::surface::Instance,
     vulkan_surface: ash::vk::SurfaceKHR,
-    queue_family_indices: QueueFamilyIndices,
+    // queue_family_indices: QueueFamilyIndices,
     vulkan_device: ash::Device,
     graphics_queue: vk::Queue,
     present_queue: vk::Queue,
@@ -94,20 +95,20 @@ pub struct BakaRender<'a> {
     swapchain: ash::vk::SwapchainKHR,
     swapchain_images: Vec<vk::Image>,
     swapchain_image_views: Vec<vk::ImageView>,
-    _descriptor_set_layout: vk::DescriptorSetLayout,
+    // descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline_cache: vk::PipelineCache,
     graphics_pipeline: vk::Pipeline,
-    _command_pool: vk::CommandPool,
+    // command_pool: vk::CommandPool,
     vertex_buffer: vk::Buffer,
-    _vertex_buffer_memory: vk::DeviceMemory,
+    // vertex_buffer_memory: vk::DeviceMemory,
     index_buffer: vk::Buffer,
-    _index_buffer_memory: vk::DeviceMemory,
-    uniform_buffers: Vec<vk::Buffer>,
-    _uniform_buffers_memory: Vec<vk::DeviceMemory>,
+    // index_buffer_memory: vk::DeviceMemory,
+    // uniform_buffers: Vec<vk::Buffer>,
+    // uniform_buffers_memory: Vec<vk::DeviceMemory>,
     uniform_buffers_mapped: Vec<*mut UniformBufferObject>, //保留mapped不需要每一帧都map
     command_buffers: Vec<vk::CommandBuffer>,
-    descriptor_pool: vk::DescriptorPool,
+    // descriptor_pool: vk::DescriptorPool,
     descriptor_sets: Vec<vk::DescriptorSet>,
 
     present_complete_semaphores: Vec<vk::Semaphore>,
@@ -121,8 +122,31 @@ impl<'a> BakaRender<'a> {
             ext_name == name
         })
     }
-    pub fn new(window: &'a sdl3::video::Window) -> Self {
-        let _span = tracing::info_span!("vulkan init").entered();
+    pub fn new(video_subsystem: &VideoSubsystem) -> Self {
+        let _span = tracing::info_span!("render init").entered();
+        let window = Box::leak(Box::new(
+            video_subsystem
+                .window("baka_render", 800, 600)
+                .position_centered()
+                .resizable()
+                .vulkan()
+                .build()
+                .unwrap(),
+        ));
+        //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
+        crate::WINDOW.set(window as *const sdl3::video::Window as usize).unwrap();
+        //禁用屏幕保护程序
+        video_subsystem.disable_screen_saver().unwrap();
+        let displays = video_subsystem.displays().expect("Failed to get displays");
+        info!("Number of displays: {}", displays.len());
+        //TODO 多显示器
+        let display = displays.first().unwrap();
+        let display_name = display.get_name().unwrap_or("Unknown Display".to_string());
+        info!("Primary display: {}", display_name);
+        let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
+        let _display_modes = display.get_fullscreen_modes().unwrap();
+        //
+        
         let mut render_features = RenderFeatures::empty();
         let _vulkan_entry = unsafe { ash::Entry::load().unwrap() };
         let vulkan_instance = Self::create_vulkan_instance(window, &_vulkan_entry, &mut render_features);
@@ -163,11 +187,11 @@ impl<'a> BakaRender<'a> {
                 .expect("Failed to get swapchain images")
         };
         let swapchain_image_views = Self::create_swapchain_image_views(&vulkan_device, &swapchain_format, &swapchain_images);
-        let _descriptor_set_layout = Self::create_descriptor_set_layout(&vulkan_device);
+        let descriptor_set_layout = Self::create_descriptor_set_layout(&vulkan_device);
         let pipeline_layout = unsafe {
             vulkan_device
                 .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&[_descriptor_set_layout]),
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&[descriptor_set_layout]),
                     None,
                 )
                 .expect("Failed to create pipeline layout")
@@ -188,7 +212,7 @@ impl<'a> BakaRender<'a> {
             &pipeline_layout,
             &pipeline_cache,
         );
-        let _command_pool = unsafe {
+        let command_pool = unsafe {
             vulkan_device
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
@@ -198,30 +222,30 @@ impl<'a> BakaRender<'a> {
                 )
                 .expect("Failed to create command pool")
         };
-        let (vertex_buffer, _vertex_buffer_memory) = Self::create_vertex_buffer(
+        let (vertex_buffer, vertex_buffer_memory) = Self::create_vertex_buffer(
             &vulkan_instance,
             &vulkan_device,
             vulkan_physical_device,
-            &_command_pool,
+            &command_pool,
             &graphics_queue,
         );
-        let (index_buffer, _index_buffer_memory) = Self::create_index_buffer(
+        let (index_buffer, index_buffer_memory) = Self::create_index_buffer(
             &vulkan_instance,
             &vulkan_device,
             vulkan_physical_device,
-            &_command_pool,
+            &command_pool,
             &graphics_queue,
         );
-        let (uniform_buffers, _uniform_buffers_memory, uniform_buffers_mapped) =
+        let (uniform_buffers, uniform_buffers_memory, uniform_buffers_mapped) =
             Self::create_uniform_buffers(&vulkan_instance, &vulkan_device, vulkan_physical_device);
         let descriptor_pool = Self::create_descriptor_pool(&vulkan_device);
         let descriptor_sets =
-            Self::create_descriptor_sets(&_descriptor_set_layout, &descriptor_pool, &vulkan_device, &uniform_buffers);
+            Self::create_descriptor_sets(&descriptor_set_layout, &descriptor_pool, &vulkan_device, &uniform_buffers);
         let command_buffers = unsafe {
             vulkan_device
                 .allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(_command_pool)
+                        .command_pool(command_pool)
                         .level(vk::CommandBufferLevel::PRIMARY)
                         .command_buffer_count(MAX_FRAMES_IN_FLIGHT as u32),
                 )
@@ -236,11 +260,11 @@ impl<'a> BakaRender<'a> {
             frame_index: 0,
             framebuffer_resized: false,
             _vulkan_entry,
-            vulkan_instance,
+            // vulkan_instance,
             vulkan_physical_device,
             surface_loader,
             vulkan_surface,
-            queue_family_indices,
+            // queue_family_indices,
             vulkan_device,
             graphics_queue,
             present_queue,
@@ -251,19 +275,19 @@ impl<'a> BakaRender<'a> {
             swapchain,
             swapchain_images,
             swapchain_image_views,
-            _descriptor_set_layout,
+            // descriptor_set_layout,
             pipeline_layout,
             pipeline_cache,
             graphics_pipeline,
-            _command_pool,
+            // command_pool,
             vertex_buffer,
-            _vertex_buffer_memory,
+            // vertex_buffer_memory,
             index_buffer,
-            _index_buffer_memory,
-            uniform_buffers,
-            _uniform_buffers_memory,
+            // index_buffer_memory,
+            // uniform_buffers,
+            // uniform_buffers_memory,
             uniform_buffers_mapped,
-            descriptor_pool,
+            // descriptor_pool,
             descriptor_sets,
             command_buffers,
             present_complete_semaphores,
@@ -1207,7 +1231,7 @@ impl<'a> BakaRender<'a> {
             10.0,
         );
         let mvp = proj * view * model;
-        let uniform_buffer_object = UniformBufferObject { model, view, proj, mvp };
+        let uniform_buffer_object = UniformBufferObject { _model: model, _view: view, _proj: proj, _mvp: mvp };
         unsafe {
             self.uniform_buffers_mapped[current_image].copy_from_nonoverlapping(&uniform_buffer_object, 1);
         }

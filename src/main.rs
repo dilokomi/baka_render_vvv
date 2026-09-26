@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, fs::File, sync::OnceLock, thread::sleep, time};
+use std::{collections::VecDeque, fs::File, sync::OnceLock, time};
 
 use ash::vk::{self};
 use sdl3::{event::Event, messagebox, video::Window};
@@ -27,41 +27,11 @@ fn main() {
             let _ = messagebox::show_simple_message_box(messagebox::MessageBoxFlag::ERROR, "error", &e.to_string(), window);
         }
     }));
-    let sdl_context;
-    let video_subsystem;
-    let window: &'static Window;
-    {
-        let _span = tracing::info_span!("sdl init").entered();
-        info!("platform: {}", std::env::consts::OS);
-        sdl_context = sdl3::init().unwrap();
-        video_subsystem = sdl_context.video().unwrap();
-        window = Box::leak(Box::new(
-            video_subsystem
-                .window("baka_render", 800, 600)
-                .position_centered()
-                .resizable()
-                .vulkan()
-                .build()
-                .unwrap(),
-        ));
-        //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
-        WINDOW.set(window as *const Window as usize).unwrap();
-        //禁用屏幕保护程序
-        video_subsystem.disable_screen_saver().unwrap();
-        let displays = video_subsystem.displays().expect("Failed to get displays");
-        info!("Number of displays: {}", displays.len());
-        //TODO 多显示器
-        let display = displays.first().unwrap();
-        let display_name = display.get_name().unwrap_or("Unknown Display".to_string());
-        info!("Primary display: {}", display_name);
-        let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
-        let _display_modes = display.get_fullscreen_modes().unwrap();
-    }
-    let mut render;
-    {
-        let _span = tracing::info_span!("render init").entered();
-        render = BakaRender::new(window);
-    }
+    let sdl_context = sdl3::init().unwrap();
+    let video_subsystem = sdl_context.video().unwrap();
+    info!("platform: {}", std::env::consts::OS);
+    let mut render = BakaRender::new(&video_subsystem);
+
     {
         let _span = tracing::info_span!("main loop").entered();
         let mut event_pump = sdl_context.event_pump().unwrap();
@@ -104,9 +74,10 @@ fn main() {
             if frame_end - last_fps_report >= time::Duration::from_secs(1) {
                 let fps = if frames_time_queue.len() >= 2 {
                     let front = frames_time_queue.front().copied().unwrap();
-                    
+
                     (frames_time_queue.len() - 1) //n个采样数据存在n-1个时间间隔
-                    as f64 / (frame_end - front).as_secs_f64()
+                    as f64
+                        / (frame_end - front).as_secs_f64()
                 } else {
                     1.0 / (frame_end - last_fps_report).as_secs_f64()
                 };
@@ -116,8 +87,8 @@ fn main() {
 
             deadline += expected_frame_time;
 
-            while deadline < frame_end {
-                deadline += expected_frame_time;
+            if deadline < frame_end {
+                deadline = frame_end;
             }
 
             if deadline > frame_end {
