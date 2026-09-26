@@ -69,17 +69,21 @@ struct UniformBufferObject {
     proj: Mat4,
     mvp: Mat4,
 }
+struct QueueFamilyIndices {
+    graphics_family: u32,
+    present_family: u32,
+}
 pub struct BakaRender<'a> {
     window: &'a sdl3::video::Window,
     pub render_features: RenderFeatures,
     frame_index: usize,//并行帧的index,不是交换链图像
     pub framebuffer_resized: bool,
     _vulkan_entry: ash::Entry, //https://docs.rs/ash/latest/ash/struct.Entry.html#safety 这个变量必须保活
-    _vulkan_instance: ash::Instance,
+    vulkan_instance: ash::Instance,
     vulkan_physical_device: ash::vk::PhysicalDevice,
     surface_loader: ash::khr::surface::Instance,
     vulkan_surface: ash::vk::SurfaceKHR,
-    _queue_family_index: u32,
+    queue_family_indices: QueueFamilyIndices,
     vulkan_device: ash::Device,
     graphics_queue: vk::Queue,
     present_queue: vk::Queue,
@@ -121,16 +125,16 @@ impl<'a> BakaRender<'a> {
         let _span = tracing::info_span!("vulkan init").entered();
         let mut render_features = RenderFeatures::empty();
         let _vulkan_entry = unsafe { ash::Entry::load().unwrap() };
-        let _vulkan_instance = Self::create_vulkan_instance(window, &_vulkan_entry, &mut render_features);
-        let vulkan_physical_device = Self::pick_physical_device(&_vulkan_instance);
-        let surface_loader = ash::khr::surface::Instance::new(&_vulkan_entry, &_vulkan_instance);
-        let vulkan_surface = Self::create_surface(window, &_vulkan_instance);
-        let _queue_family_index =
-            Self::find_queue_family_index(&_vulkan_instance, vulkan_physical_device, &surface_loader, vulkan_surface);
-        let vulkan_device = Self::create_logical_device(&_vulkan_instance, vulkan_physical_device, _queue_family_index);
-        let graphics_queue = unsafe { vulkan_device.get_device_queue(_queue_family_index, 0) };
-        let present_queue = graphics_queue;
-        let swapchain_loader = ash::khr::swapchain::Device::new(&_vulkan_instance, &vulkan_device);
+        let vulkan_instance = Self::create_vulkan_instance(window, &_vulkan_entry, &mut render_features);
+        let vulkan_physical_device = Self::pick_physical_device(&vulkan_instance);
+        let surface_loader = ash::khr::surface::Instance::new(&_vulkan_entry, &vulkan_instance);
+        let vulkan_surface = Self::create_surface(window, &vulkan_instance);
+        let queue_family_indices =
+            Self::find_queue_family_index(&vulkan_instance, vulkan_physical_device, &surface_loader, vulkan_surface);
+        let vulkan_device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, &queue_family_indices);
+        let graphics_queue = unsafe { vulkan_device.get_device_queue(queue_family_indices.graphics_family, 0) };
+        let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_indices.present_family, 0) };
+        let swapchain_loader = ash::khr::swapchain::Device::new(&vulkan_instance, &vulkan_device);
 
         let swapchain_capabilities = unsafe {
             surface_loader
@@ -188,28 +192,28 @@ impl<'a> BakaRender<'a> {
             vulkan_device
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(_queue_family_index)
+                        .queue_family_index(queue_family_indices.graphics_family)
                         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), //允许单独重新记录命令缓冲区，如果没有此标志，则必须一起重置所有命令缓冲区
                     None,
                 )
                 .expect("Failed to create command pool")
         };
         let (vertex_buffer, _vertex_buffer_memory) = Self::create_vertex_buffer(
-            &_vulkan_instance,
+            &vulkan_instance,
             &vulkan_device,
             vulkan_physical_device,
             &_command_pool,
             &graphics_queue,
         );
         let (index_buffer, _index_buffer_memory) = Self::create_index_buffer(
-            &_vulkan_instance,
+            &vulkan_instance,
             &vulkan_device,
             vulkan_physical_device,
             &_command_pool,
             &graphics_queue,
         );
         let (uniform_buffers, _uniform_buffers_memory, uniform_buffers_mapped) =
-            Self::create_uniform_buffers(&_vulkan_instance, &vulkan_device, vulkan_physical_device);
+            Self::create_uniform_buffers(&vulkan_instance, &vulkan_device, vulkan_physical_device);
         let descriptor_pool = Self::create_descriptor_pool(&vulkan_device);
         let descriptor_sets =
             Self::create_descriptor_sets(&_descriptor_set_layout, &descriptor_pool, &vulkan_device, &uniform_buffers);
@@ -232,11 +236,11 @@ impl<'a> BakaRender<'a> {
             frame_index: 0,
             framebuffer_resized: false,
             _vulkan_entry,
-            _vulkan_instance,
+            vulkan_instance,
             vulkan_physical_device,
             surface_loader,
             vulkan_surface,
-            _queue_family_index,
+            queue_family_indices,
             vulkan_device,
             graphics_queue,
             present_queue,
@@ -400,9 +404,10 @@ impl<'a> BakaRender<'a> {
         physical_device: vk::PhysicalDevice,
         surface_loader: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
-    ) -> u32 {
+    ) -> QueueFamilyIndices {
         let _span = tracing::info_span!("find queue families").entered();
-        let mut queue_family_index = None; // !!!不存在渲染和呈现使用不同队列的消费级设备(大概)
+        let mut graphics_queue_index = None;
+        let mut present_queue_index = None;
 
         //get_physical_device_queue_family_properties2要求明确长度
         let queue_family_count = unsafe { instance.get_physical_device_queue_family_properties2_len(physical_device) };
@@ -415,22 +420,30 @@ impl<'a> BakaRender<'a> {
                 .queue_family_properties
                 .queue_flags
                 .contains(vk::QueueFlags::GRAPHICS)
-                && unsafe {
+                
+                
+            {
+                graphics_queue_index = Some(i as u32);
+            }
+            if unsafe {
                     surface_loader
                         .get_physical_device_surface_support(physical_device, i as u32, surface)
-                        .unwrap()
-                }
-            {
-                queue_family_index = Some(i as u32);
+                        .unwrap()}{
+                            present_queue_index = Some(i as u32);
+                        }
+            if graphics_queue_index.is_some() && present_queue_index.is_some() {
                 break;
             }
         }
-        queue_family_index.expect("Failed to find a suitable queue family")
+        QueueFamilyIndices {
+            graphics_family: graphics_queue_index.expect("Failed to find a suitable graphics queue family"),
+            present_family: present_queue_index.expect("Failed to find a suitable present queue family"),
+        }
     }
     fn create_logical_device(
         vulkan_instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
-        queue_family_index: u32,
+        queue_family_indices: &QueueFamilyIndices,
     ) -> ash::Device {
         let _span = tracing::info_span!("create logical device").entered();
 
@@ -449,9 +462,20 @@ impl<'a> BakaRender<'a> {
 
         let extension_ptrs: Vec<*const i8> = extensions.iter().map(|s| s.as_ptr()).collect();
         let priorities = [1.0f32];
-        let queue_create_infos = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family_index)
-            .queue_priorities(&priorities)];
+        let queue_create_infos = if queue_family_indices.graphics_family == queue_family_indices.present_family {
+            vec![vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(queue_family_indices.graphics_family)
+                .queue_priorities(&priorities)]
+        } else {
+            vec![
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(queue_family_indices.graphics_family)
+                    .queue_priorities(&priorities),
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(queue_family_indices.present_family)
+                    .queue_priorities(&priorities),
+            ]
+        };
 
         let mut features11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
