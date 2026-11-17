@@ -150,11 +150,11 @@ khronos_validation.gpuav_ray_tracing_buffers_consistency = false
 # Will have GPU-AV try and prevent crashes, but will be much slower to validate. If using Safe Mode, consider using selective shader instrumentation, to only instrument the shaders/pipelines causing issues.
 khronos_validation.gpuav_safe_mode = false
 
-# Selective Instrument Shaders
+# Scoped GPU-AV
 # =====================
-# When turned on, shaders are NOT instrumented unless selected. This can be done by:
+# When turned on, only selected shaders will be instrumented. Shader selection can be done by:
 - passing a VkValidationFeaturesEXT struct in the pNext of VkShaderModuleCreateInfo/VkPipelineShaderStageCreateInfo/vkCreateShadersEXT pNext
-- using a regex matching a shader/pipeline debug name.
+- using a pattern matching a shader/pipeline debug name.
 - Providing a CDL dump file to parse the debug names from it.
 khronos_validation.gpuav_select_instrumented_shaders = false
 
@@ -168,9 +168,9 @@ khronos_validation.gpuav_shader_instrumentation = true
 # Things invalid to do in SPIR-V but don't have a dedicated check (example: dividing an int by zero, reaching OpUnreachable, invalid casting, overflow/undeflow). When in safe mode, will modify the invalid usage.
 khronos_validation.gpuav_shader_sanitizer = true
 
-# Shader/pipeline name regexes
+# Shader/pipeline name patterns
 # =====================
-# Any shader or pipeline library debug name (set with vkSetDebugUtilsObjectNameEXT) fully matching any listed regular expression will be instrumented when creating pipelines with those shaders or libraries. Regex grammar: Modified ECMAScript. No support for shader objects yet. Warning: instrumentation being performed at final pipeline creation time, if shaders modules have already been destroyed at this step (possible when using pipeline libraries), they won't be found by this regex selection system. In this case, consider naming pipeline libraries instead.
+# Any shader or pipeline library debug name (set with vkSetDebugUtilsObjectNameEXT) fully matching any listed pattern will be instrumented when creating pipelines with those shaders or libraries. In a pattern, '*' matches any sequence of characters (including none), every other character is matched literally. For instance `foo` will only match for `foo`, `foo*` with every name starting with `foo`, `*foo*` every name containing `foo`. Warning: instrumentation being performed at final pipeline creation time, if shaders modules have already been destroyed at this step (possible when using pipeline libraries), they won't be found by this name selection system. In this case, consider naming pipeline libraries instead.
 khronos_validation.gpuav_shaders_to_instrument =
 
 # Shared Memory Data Race Detection
@@ -263,20 +263,15 @@ khronos_validation.stateless_param = true
 # Append a section of key-value properties to the error message. Useful for filtering errors.
 khronos_validation.syncval_message_extra_properties = false
 
-# Record-time validation
+# Record-time reporting
 # =====================
-# Enable early reporting during command buffer recording, at the command that caused the error. Only a subset of validation can run this early. Full validation runs during queue submission. Disabling this reduces validation overhead.
+# Report errors during command buffer recording, at the command that caused them. This runs a subset of full validation and adds CPU overhead. Disabling it does not reduce validation coverage. Full validation reports errors during queue submission.
 khronos_validation.syncval_record_time_validation = true
 
 # Shader accesses heuristic
 # =====================
 # Take into account memory accesses performed by the shader based on SPIR-V static analysis. Warning: can produce false-positives, can ignore certain types of accesses, does not support VK_EXT_descriptor_buffer.
 khronos_validation.syncval_shader_accesses_heuristic = false
-
-# Submit-time validation (legacy)
-# =====================
-# Enable synchronization validation on the boundary between submitted command buffers. This also validates accesses from presentation operations. This option can incur a significant performance cost.
-khronos_validation.syncval_submit_time_validation = true
 
 # Thread Safety
 # =====================
