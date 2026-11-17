@@ -1,6 +1,8 @@
 use ash::vk;
 use bitflags::bitflags;
 use glam::{Mat4, Vec2, Vec3, camera::rh};
+use half::{f16, vec::HalfFloatVecExt};
+use image::DynamicImage;
 use sdl3::VideoSubsystem;
 use std::{ffi::CString, mem::offset_of, time};
 use tracing::info;
@@ -71,7 +73,7 @@ struct UniformBufferObject {
     _proj: Mat4,
     _mvp: Mat4,
 }
-///事实上并不存在渲染和呈现不同的消费级设备,但是vulkan并没有强制这样要求.未来的设备有可能不同
+///事实上现在并不存在渲染和呈现不同的消费级设备,但是vulkan并没有强制这样要求.未来的设备有可能不同
 struct QueueFamilyIndices {
     graphics_family: u32,
     present_family: u32,
@@ -82,7 +84,7 @@ pub struct BakaRender<'a> {
     frame_index: usize, //并行帧的index,不是交换链图像
     pub framebuffer_resized: bool,
     _vulkan_entry: ash::Entry, //https://docs.rs/ash/latest/ash/struct.Entry.html#safety 这个变量必须保活
-    // vulkan_instance: ash::Instance,
+    vulkan_instance: ash::Instance,
     vulkan_physical_device: ash::vk::PhysicalDevice,
     surface_loader: ash::khr::surface::Instance,
     vulkan_surface: ash::vk::SurfaceKHR,
@@ -263,7 +265,7 @@ impl<'a> BakaRender<'a> {
             frame_index: 0,
             framebuffer_resized: false,
             _vulkan_entry,
-            // vulkan_instance,
+            vulkan_instance,
             vulkan_physical_device,
             surface_loader,
             vulkan_surface,
@@ -406,7 +408,8 @@ impl<'a> BakaRender<'a> {
                     } else {
                         return None;
                     };
-                {//支持的扩展
+                {
+                    //支持的扩展
                     let mut supported11 = vk::PhysicalDeviceVulkan11Features::default()
                     // .shader_draw_parameters(true)
                     ;
@@ -1167,6 +1170,30 @@ impl<'a> BakaRender<'a> {
             }
         }
         descriptor_sets
+    }
+    fn create_texture_image(&self, image_path: &str) {
+        let image = image::open(image_path).unwrap_or_default();
+        //大于f16的格式会被缩限到f16
+        let (image_format, u8vec, f16vec) = match image {
+            DynamicImage::ImageRgb16(_)
+            | DynamicImage::ImageRgba16(_)
+            | DynamicImage::ImageRgb32F(_)
+            | DynamicImage::ImageRgba32F(_) => (
+                vk::Format::R16G16B16A16_SFLOAT,
+                vec![],
+                Vec::<f16>::from_f32_slice(&image.to_rgba32f().into_raw()),
+            ),
+            _ => (vk::Format::R8G8B8A8_SRGB, image.to_rgba8().into_raw(), vec![]),
+        };
+        let (staging_buffer, staging_buffer_memory) = Self::create_buffer(
+            &self.vulkan_instance,
+            &self.vulkan_device,
+            self.vulkan_physical_device,
+            (u8vec.len() * std::mem::size_of::<u8>() + f16vec.len() * std::mem::size_of::<f16>()) as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .expect("Failed to create staging buffer");
     }
     fn record_command_buffer(&self, image_index: usize) {
         let _span = tracing::info_span!("vulkan record_command_buffer").entered();
