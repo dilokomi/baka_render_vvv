@@ -47,19 +47,19 @@ impl Vertex {
 const VERTEXS: [Vertex; 4] = [
     Vertex {
         pos: Vec2::new(-0.5, -0.5),
-        color: Vec3::new(1.0, 0.0, 0.0),
+        color: Vec3::new(10.0, 0.0, 0.0),
     },
     Vertex {
         pos: Vec2::new(0.5, -0.5),
-        color: Vec3::new(0.0, 1.0, 0.0),
+        color: Vec3::new(0.0, 10.0, 0.0),
     },
     Vertex {
         pos: Vec2::new(0.5, 0.5),
-        color: Vec3::new(0.0, 0.0, 1.0),
+        color: Vec3::new(0.0, 0.0, 10.0),
     },
     Vertex {
         pos: Vec2::new(-0.5, 0.5),
-        color: Vec3::new(10.0, 10.0, 10.0),
+        color: Vec3::new(10.0, 0.0, 10.0),
     },
 ];
 const INDICES: [u16; 6] = [
@@ -85,6 +85,7 @@ pub struct BakaRender<'a> {
     vulkan_surface: ash::vk::SurfaceKHR,
     queue_family_index: u32,
     vulkan_device: ash::Device,
+    hdr_metadata_loader: Option<ash::ext::hdr_metadata::Device>,
     queue: vk::Queue, //可能存在渲染和呈现并不是同一个队列族,但是等遇到了再写适配(
     // present_queue: vk::Queue,
     swapchain_loader: ash::khr::swapchain::Device,
@@ -155,7 +156,9 @@ impl<'a> BakaRender<'a> {
         let (vulkan_physical_device, queue_family_index) =
             Self::pick_physical_device(&vulkan_instance, &surface_loader, &vulkan_surface);
 
-        let vulkan_device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index);
+        let vulkan_device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index,&mut render_features);
+        let hdr_metadata_loader =
+            render_features.contains(RenderFeatures::HDRMetadata).then(|| ash::ext::hdr_metadata::Device::new(&vulkan_instance, &vulkan_device));
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
         let swapchain_loader = ash::khr::swapchain::Device::new(&vulkan_instance, &vulkan_device);
@@ -181,6 +184,7 @@ impl<'a> BakaRender<'a> {
             &swapchain_extent,
             &swapchain_present_mode,
         );
+        Self::set_hdr_metadata(&hdr_metadata_loader, swapchain);
         let swapchain_images = unsafe {
             swapchain_loader
                 .get_swapchain_images(swapchain)
@@ -266,6 +270,7 @@ impl<'a> BakaRender<'a> {
             vulkan_surface,
             queue_family_index,
             vulkan_device,
+            hdr_metadata_loader,
             queue,
             // present_queue,
             swapchain_loader,
@@ -506,6 +511,7 @@ impl<'a> BakaRender<'a> {
         vulkan_instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         queue_family_index: u32,
+        render_features: &mut RenderFeatures,
     ) -> ash::Device {
         let _span = tracing::info_span!("create logical device").entered();
 
@@ -520,7 +526,12 @@ impl<'a> BakaRender<'a> {
         } else {
             panic!("Required extension VK_KHR_swapchain is not supported");
         }
-        //scRGB不需要hdr metadata
+        //VK_EXT_hdr_metadata 是设备扩展;scRGB 原则上不需要,但是不给元数据合成器会限制最大亮度到80nits
+        let hdr_metadata_supported = Self::has_extension(&device_extensions, vk::EXT_HDR_METADATA_NAME);
+        if hdr_metadata_supported {
+            extensions.push(vk::EXT_HDR_METADATA_NAME);
+            render_features.insert(RenderFeatures::HDRMetadata);
+        }
 
         let extension_ptrs: Vec<*const i8> = extensions.iter().map(|s| s.as_ptr()).collect();
         let priorities = [1.0f32];
@@ -662,6 +673,25 @@ impl<'a> BakaRender<'a> {
             swapchain_loader
                 .create_swapchain(&swapchain_create_info, None)
                 .expect("Failed to create swapchain")
+        }
+    }
+    fn set_hdr_metadata(loader: &Option<ash::ext::hdr_metadata::Device>, swapchain: vk::SwapchainKHR) {
+        let Some(loader) = loader else {
+            return;
+        };
+        let metadata = vk::HdrMetadataEXT::default()
+            // .display_primary_red(vk::XYColorEXT { x: 0.708, y: 0.292 })
+            // .display_primary_green(vk::XYColorEXT { x: 0.170, y: 0.797 })
+            // .display_primary_blue(vk::XYColorEXT { x: 0.131, y: 0.046 })
+            //不设置白点kwin会崩溃.https://bugs.kde.org/show_bug.cgi?id=528428
+            .white_point(vk::XYColorEXT {x: 0.3127, y: 0.3290})
+            .max_luminance(800.0)
+            .min_luminance(0.0001)
+            .max_content_light_level(1000.0)
+            .max_frame_average_light_level(400.0)
+            ;
+        unsafe {
+            loader.set_hdr_metadata(&[swapchain], &[metadata]);
         }
     }
     fn create_swapchain_image_views(
@@ -1441,6 +1471,7 @@ impl<'a> BakaRender<'a> {
             &self.swapchain_extent,
             &self.swapchain_present_mode,
         );
+        // Self::set_hdr_metadata(&self.hdr_metadata_loader, self.swapchain);
         self.swapchain_images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain).unwrap() };
         self.swapchain_image_views =
             Self::create_swapchain_image_views(&self.vulkan_device, &self.swapchain_format, &self.swapchain_images);
