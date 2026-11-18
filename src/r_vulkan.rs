@@ -156,9 +156,15 @@ impl<'a> BakaRender<'a> {
         let (vulkan_physical_device, queue_family_index) =
             Self::pick_physical_device(&vulkan_instance, &surface_loader, &vulkan_surface);
 
-        let vulkan_device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index,&mut render_features);
-        let hdr_metadata_loader =
-            render_features.contains(RenderFeatures::HDRMetadata).then(|| ash::ext::hdr_metadata::Device::new(&vulkan_instance, &vulkan_device));
+        let vulkan_device = Self::create_logical_device(
+            &vulkan_instance,
+            vulkan_physical_device,
+            queue_family_index,
+            &mut render_features,
+        );
+        let hdr_metadata_loader = render_features
+            .contains(RenderFeatures::HDRMetadata)
+            .then(|| ash::ext::hdr_metadata::Device::new(&vulkan_instance, &vulkan_device));
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
         let swapchain_loader = ash::khr::swapchain::Device::new(&vulkan_instance, &vulkan_device);
@@ -684,11 +690,20 @@ impl<'a> BakaRender<'a> {
             // .display_primary_green(vk::XYColorEXT { x: 0.170, y: 0.797 })
             // .display_primary_blue(vk::XYColorEXT { x: 0.131, y: 0.046 })
             //不设置白点kwin会崩溃.https://bugs.kde.org/show_bug.cgi?id=528428
-            .white_point(vk::XYColorEXT {x: 0.3127, y: 0.3290})
-            .max_luminance(800.0)
-            .min_luminance(0.0001)
-            .max_content_light_level(1000.0)
-            .max_frame_average_light_level(400.0)
+            .white_point(vk::XYColorEXT { x: 0.3127, y: 0.3290 })
+            /*  
+                max_luminance 是母版显示器峰值,不是用户显示器峰值;
+                MaxCLL > max_luminance 时驱动会丢弃整份 mastering metadata,退回 SDR 范围。
+                有MaxCLL的情况下色调映射会使用MaxCLL,否则使用max_luminance
+
+                https://github.com/KDE/kwin/blob/f213b9afd80bfaaca1d7c4cb74250dbf4a0cc714/src/wayland/colormanagement_v1.cpp#L307
+                kwin只认为10000以内的亮度是有效的元数据,超过会设置max_luminance1000.
+
+            */
+            .max_luminance(10000.0)
+            // .min_luminance(0.0001)
+            .max_content_light_level(10000.0)//内容峰值亮度,驱动会根据这个值来判断是否需要色调映射
+            // .max_frame_average_light_level(400.0)
             ;
         unsafe {
             loader.set_hdr_metadata(&[swapchain], &[metadata]);
