@@ -59,7 +59,7 @@ const VERTEXS: [Vertex; 4] = [
     },
     Vertex {
         pos: Vec2::new(-0.5, 0.5),
-        color: Vec3::new(1.0, 1.0, 1.0),
+        color: Vec3::new(10.0, 10.0, 10.0),
     },
 ];
 const INDICES: [u16; 6] = [
@@ -151,10 +151,10 @@ impl<'a> BakaRender<'a> {
         let vulkan_instance = Self::create_vulkan_instance(window, &_vulkan_entry, &mut render_features);
         let surface_loader = ash::khr::surface::Instance::new(&_vulkan_entry, &vulkan_instance);
         let vulkan_surface = Self::create_surface(window, &vulkan_instance);
-        
+
         let (vulkan_physical_device, queue_family_index) =
             Self::pick_physical_device(&vulkan_instance, &surface_loader, &vulkan_surface);
-        
+
         let vulkan_device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index);
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
@@ -175,7 +175,6 @@ impl<'a> BakaRender<'a> {
         info!("swapchain present mode: {swapchain_present_mode:?}");
         let swapchain = Self::create_swapchain(
             &vulkan_surface,
-            queue_family_index,
             &swapchain_loader,
             &swapchain_capabilities,
             &swapchain_format,
@@ -580,8 +579,8 @@ impl<'a> BakaRender<'a> {
             }
         }
         let swapchain_format = formats.iter().find(|f| {
-            f.format == vk::Format::B8G8R8A8_SRGB//这是非线性的格式,因为人眼对颜色的感知是非线性的
-                && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+            //这是非线性的格式,因为人眼对颜色的感知是非线性的
+            f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
         });
         if swapchain_format.is_some() {
             return *swapchain_format.unwrap();
@@ -624,7 +623,6 @@ impl<'a> BakaRender<'a> {
     }
     fn create_swapchain(
         surface: &vk::SurfaceKHR,
-        queue_family_index: u32,
         swapchain_loader: &ash::khr::swapchain::Device,
         swapchain_capabilities: &vk::SurfaceCapabilitiesKHR,
         swapchain_format: &vk::SurfaceFormatKHR,
@@ -644,8 +642,8 @@ impl<'a> BakaRender<'a> {
         } else {
             image_count = prefer_image_count.max(swapchain_capabilities.min_image_count);
         }
-        let image_sharing_mode = vk::SharingMode::EXCLUSIVE; 
-        let queue_family_indices = vec![];//EXCLUSIVE模式这里传入空列表
+        let image_sharing_mode = vk::SharingMode::EXCLUSIVE;
+        let queue_family_indices = vec![]; //EXCLUSIVE模式这里传入空列表
         let swapchain_create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(*surface)
             .min_image_count(image_count)
@@ -1437,7 +1435,6 @@ impl<'a> BakaRender<'a> {
         self.swapchain_present_mode = swapchain_present_mode;
         self.swapchain = Self::create_swapchain(
             &self.vulkan_surface,
-            self.queue_family_index,
             &self.swapchain_loader,
             &swapchain_capabilities,
             &self.swapchain_format,
