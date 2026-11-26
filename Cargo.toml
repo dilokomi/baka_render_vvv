@@ -16,7 +16,8 @@ spin_sleep = "1"
 glam = "0.33.7"
 image = "0.25.10"
 half = "2.7.1"
-
+strum = "0.28"
+strum_macros = "0.28"
 [profile.dev]
 debug = "line-tables-only"
 [profile.release]

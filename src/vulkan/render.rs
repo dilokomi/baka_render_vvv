@@ -3,19 +3,26 @@ use bitflags::bitflags;
 use glam::{Mat4, Vec2, Vec3, camera::rh};
 use half::{f16, vec::HalfFloatVecExt};
 use image::DynamicImage;
-use sdl3::VideoSubsystem;
+use sdl3::{VideoSubsystem, properties::Getter};
 use std::{ffi::CString, mem::offset_of, time};
+
 use tracing::info;
 
+use crate::vulkan::graphics_shader_backend::choose_backend;
+
+use super::graphics_shader_backend::{GraphicsShaderBackend, PipelineDescriptorSet, PipelineKey};
+use super::{INDICES, VERTEXS};
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
-const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
+
 bitflags! {
     #[derive(Debug)]
     pub struct RenderFeatures: u64 {
         const ColorSpace            = 1<<0;
         const HDRMetadata           = 1<<1;
         const ColorSpaceSCRGB       = 1<<2;
+        const ShaderObjectExtension = 1<<3;
+        const ShaderObject          = 1<<4;//如果ShaderObject是支持的,ShaderObjectExtension必然支持,只需要检查这一处
     }
 }
 pub struct Vertex {
@@ -44,28 +51,7 @@ impl Vertex {
         ]
     }
 }
-const VERTEXS: [Vertex; 4] = [
-    Vertex {
-        pos: Vec2::new(-0.5, -0.5),
-        color: Vec3::new(10.0, 0.0, 0.0),
-    },
-    Vertex {
-        pos: Vec2::new(0.5, -0.5),
-        color: Vec3::new(0.0, 10.0, 0.0),
-    },
-    Vertex {
-        pos: Vec2::new(0.5, 0.5),
-        color: Vec3::new(0.0, 0.0, 10.0),
-    },
-    Vertex {
-        pos: Vec2::new(-0.5, 0.5),
-        color: Vec3::new(10.0, 0.0, 10.0),
-    },
-];
-const INDICES: [u16; 6] = [
-    0, 1, 2, //
-    2, 3, 0,
-];
+
 #[repr(C)] //rust结构体不保证顺序
 struct UniformBufferObject {
     _model: Mat4,
@@ -73,6 +59,7 @@ struct UniformBufferObject {
     _proj: Mat4,
     _mvp: Mat4,
 }
+
 pub struct BakaRender<'a> {
     window: &'a sdl3::video::Window,
     pub render_features: RenderFeatures,
@@ -96,9 +83,8 @@ pub struct BakaRender<'a> {
     swapchain_images: Vec<vk::Image>,
     swapchain_image_views: Vec<vk::ImageView>,
     // descriptor_set_layout: vk::DescriptorSetLayout,
-    pipeline_layout: vk::PipelineLayout,
-    pipeline_cache: vk::PipelineCache,
-    graphics_pipeline: vk::Pipeline,
+    shader_backend: Box<dyn GraphicsShaderBackend>,
+
     // command_pool: vk::CommandPool,
     vertex_buffer: vk::Buffer,
     // vertex_buffer_memory: vk::DeviceMemory,
@@ -106,10 +92,10 @@ pub struct BakaRender<'a> {
     // index_buffer_memory: vk::DeviceMemory,
     // uniform_buffers: Vec<vk::Buffer>,
     // uniform_buffers_memory: Vec<vk::DeviceMemory>,
-    uniform_buffers_mapped: Vec<*mut UniformBufferObject>, //保留mapped不需要每一帧都map
+    uniform_buffers_mapped: [*mut UniformBufferObject; MAX_FRAMES_IN_FLIGHT], //保留mapped不需要每一帧都map
     command_buffers: Vec<vk::CommandBuffer>,
     // descriptor_pool: vk::DescriptorPool,
-    descriptor_sets: Vec<vk::DescriptorSet>,
+    descriptor_sets: [Box<[vk::DescriptorSet]>; MAX_FRAMES_IN_FLIGHT],
 
     present_complete_semaphores: Vec<vk::Semaphore>,
     render_finished_semaphores: Vec<vk::Semaphore>,
@@ -122,6 +108,7 @@ impl<'a> BakaRender<'a> {
             ext_name == name
         })
     }
+
     pub fn new(video_subsystem: &VideoSubsystem) -> Self {
         let _span = tracing::info_span!("render init").entered();
         let window = Box::leak(Box::new(
@@ -154,7 +141,7 @@ impl<'a> BakaRender<'a> {
         let vulkan_surface = Self::create_surface(window, &vulkan_instance);
 
         let (vulkan_physical_device, queue_family_index) =
-            Self::pick_physical_device(&vulkan_instance, &surface_loader, &vulkan_surface);
+            Self::pick_physical_device(&vulkan_instance, &surface_loader, &vulkan_surface, &mut render_features);
 
         let vulkan_device = Self::create_logical_device(
             &vulkan_instance,
@@ -174,8 +161,14 @@ impl<'a> BakaRender<'a> {
                 .get_physical_device_surface_capabilities(vulkan_physical_device, vulkan_surface)
                 .unwrap()
         };
-        let swapchain_format =
-            Self::choose_swapchain_formats(vulkan_physical_device, &surface_loader, &vulkan_surface, &mut render_features);
+
+        let swapchain_format = Self::choose_swapchain_formats(
+            vulkan_physical_device,
+            &surface_loader,
+            &vulkan_surface,
+            &mut render_features,
+            window,
+        );
         info!("swapchain format: {swapchain_format:?}");
         let swapchain_extent = Self::get_swapchain_extent(window, &swapchain_capabilities);
         info!("swapchain extent: {swapchain_extent:?}");
@@ -197,31 +190,8 @@ impl<'a> BakaRender<'a> {
                 .expect("Failed to get swapchain images")
         };
         let swapchain_image_views = Self::create_swapchain_image_views(&vulkan_device, &swapchain_format, &swapchain_images);
-        let descriptor_set_layout = Self::create_descriptor_set_layout(&vulkan_device);
-        let pipeline_layout = unsafe {
-            vulkan_device
-                .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&[descriptor_set_layout]),
-                    None,
-                )
-                .expect("Failed to create pipeline layout")
-        };
-        let pipeline_cache = unsafe {
-            vulkan_device
-                .create_pipeline_cache(
-                    &vk::PipelineCacheCreateInfo::default().initial_data(&std::fs::read(PIPELINE_CACHE_PATH).unwrap_or_default()),
-                    None,
-                )
-                .expect("Failed to create pipeline cache")
-        };
+        let shader_backend = choose_backend(&vulkan_device, &render_features);
 
-        let graphics_pipeline = Self::create_graphics_pipeline(
-            &vulkan_device,
-            swapchain_extent,
-            &swapchain_format,
-            &pipeline_layout,
-            &pipeline_cache,
-        );
         let command_pool = unsafe {
             vulkan_device
                 .create_command_pool(
@@ -249,8 +219,12 @@ impl<'a> BakaRender<'a> {
         let (uniform_buffers, uniform_buffers_memory, uniform_buffers_mapped) =
             Self::create_uniform_buffers(&vulkan_instance, &vulkan_device, vulkan_physical_device);
         let descriptor_pool = Self::create_descriptor_pool(&vulkan_device);
-        let descriptor_sets =
-            Self::create_descriptor_sets(&descriptor_set_layout, &descriptor_pool, &vulkan_device, &uniform_buffers);
+        let descriptor_sets = Self::create_descriptor_sets(
+            &shader_backend.get_descriptor_set_layouts(PipelineDescriptorSet::Mesh),
+            &descriptor_pool,
+            &vulkan_device,
+            &uniform_buffers,
+        );
         let command_buffers = unsafe {
             vulkan_device
                 .allocate_command_buffers(
@@ -263,7 +237,7 @@ impl<'a> BakaRender<'a> {
         };
         let (present_complete_semaphores, render_finished_semaphores, in_flight_fences) =
             Self::create_sync_objects(swapchain_images.len(), &vulkan_device);
-
+        info!("Vulkan initialized successfully with features: {:?}", render_features);
         BakaRender {
             window,
             render_features,
@@ -287,9 +261,7 @@ impl<'a> BakaRender<'a> {
             swapchain_images,
             swapchain_image_views,
             // descriptor_set_layout,
-            pipeline_layout,
-            pipeline_cache,
-            graphics_pipeline,
+            shader_backend,
             // command_pool,
             vertex_buffer,
             // vertex_buffer_memory,
@@ -363,6 +335,7 @@ impl<'a> BakaRender<'a> {
         vulkan_instance: &ash::Instance,
         surface_loader: &ash::khr::surface::Instance,
         surface: &vk::SurfaceKHR,
+        render_features: &mut RenderFeatures,
     ) -> (vk::PhysicalDevice, u32) {
         let _span = tracing::info_span!("pick physical device").entered();
         let mut physical_devices = unsafe {
@@ -423,14 +396,11 @@ impl<'a> BakaRender<'a> {
                     let mut supported13 = vk::PhysicalDeviceVulkan13Features::default()
                         .dynamic_rendering(true)
                         .synchronization2(true);
-                    let mut supported_dynamic_state =
-                        vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
 
                     let mut supported2 = vk::PhysicalDeviceFeatures2::default()
                         .push_next(&mut supported11)
                         .push_next(&mut supported12)
-                        .push_next(&mut supported13)
-                        .push_next(&mut supported_dynamic_state);
+                        .push_next(&mut supported13);
                     unsafe {
                         vulkan_instance.get_physical_device_features2(*device, &mut supported2);
                     }
@@ -443,31 +413,42 @@ impl<'a> BakaRender<'a> {
                     if supported13.synchronization2 != vk::TRUE {
                         return None;
                     }
-                    if supported_dynamic_state.extended_dynamic_state != vk::TRUE {
-                        return None;
-                    }
                 }
                 Some((*device, queue_family_index))
             })
             .expect("failed to find a suitable GPU!");
-        let mut properties = vk::PhysicalDeviceProperties2::default();
-        let api_version = {
-            unsafe { vulkan_instance.get_physical_device_properties2(physical_device, &mut properties) };
-            properties.properties.api_version
-        };
-        info!(
-            "Selected physical device API version: {}.{}.{}",
-            vk::api_version_major(api_version),
-            vk::api_version_minor(api_version),
-            vk::api_version_patch(api_version)
-        );
+        {
+            let mut supported_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default() //
+                .shader_object(true);
+            let mut supported2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported_shader_object);
+            unsafe {
+                vulkan_instance.get_physical_device_features2(physical_device, &mut supported2);
+            }
+            if supported_shader_object.shader_object == vk::TRUE {
+                render_features.insert(RenderFeatures::ShaderObject);
+            }
+        }
+        {
+            let mut properties = vk::PhysicalDeviceProperties2::default();
+            let api_version = {
+                unsafe { vulkan_instance.get_physical_device_properties2(physical_device, &mut properties) };
+                properties.properties.api_version
+            };
+            info!(
+                "Selected physical device API version: {}.{}.{}",
+                vk::api_version_major(api_version),
+                vk::api_version_minor(api_version),
+                vk::api_version_patch(api_version)
+            );
 
-        let physical_device_name = unsafe {
-            std::ffi::CStr::from_ptr(properties.properties.device_name.as_ptr())
-                .to_string_lossy()
-                .into_owned()
-        };
-        info!("Selected Physical Device: {:?}", physical_device_name);
+            let physical_device_name = unsafe {
+                std::ffi::CStr::from_ptr(properties.properties.device_name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+
+            info!("Selected Physical Device: {:?}", physical_device_name);
+        }
         (physical_device, queue_family_indices)
     }
     fn create_surface(window: &sdl3::video::Window, instance: &ash::Instance) -> vk::SurfaceKHR {
@@ -532,13 +513,15 @@ impl<'a> BakaRender<'a> {
         } else {
             panic!("Required extension VK_KHR_swapchain is not supported");
         }
-        //VK_EXT_hdr_metadata 是设备扩展;scRGB 原则上不需要,但是不给元数据合成器会限制最大亮度到80nits
-        let hdr_metadata_supported = Self::has_extension(&device_extensions, vk::EXT_HDR_METADATA_NAME);
-        if hdr_metadata_supported {
+        //VK_EXT_hdr_metadata 是设备扩展;scRGB 原则上不需要,但是不给元数据kwin会限制最大亮度到80nits
+        if Self::has_extension(&device_extensions, vk::EXT_HDR_METADATA_NAME) {
             extensions.push(vk::EXT_HDR_METADATA_NAME);
             render_features.insert(RenderFeatures::HDRMetadata);
         }
-
+        if Self::has_extension(&device_extensions, vk::EXT_SHADER_OBJECT_NAME) {
+            extensions.push(vk::EXT_SHADER_OBJECT_NAME);
+            render_features.insert(RenderFeatures::ShaderObjectExtension);
+        }
         let extension_ptrs: Vec<*const i8> = extensions.iter().map(|s| s.as_ptr()).collect();
         let priorities = [1.0f32];
         let queue_create_infos = vec![
@@ -548,20 +531,23 @@ impl<'a> BakaRender<'a> {
         ];
 
         let mut features11 = vk::PhysicalDeviceVulkan11Features::default()
-        // .shader_draw_parameters(true)
+        // .shader_draw_parameters(true)//可以让着色器知道当前是第几个顶点
         ;
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
-        let mut features_dynamic_state =
-            vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut features11)
             .push_next(&mut features12)
-            .push_next(&mut features13)
-            .push_next(&mut features_dynamic_state);
+            .push_next(&mut features13);
+        //上面是必须的features,下面是可选的
+        let mut features_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default() //
+            .shader_object(true);
+        if render_features.contains(RenderFeatures::ShaderObjectExtension) {
+            features2 = features2.push_next(&mut features_shader_object);
+        }
 
         let device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_infos)
@@ -578,15 +564,26 @@ impl<'a> BakaRender<'a> {
         surface_loader: &ash::khr::surface::Instance,
         surface: &vk::SurfaceKHR,
         render_features: &mut RenderFeatures,
+        window: &sdl3::video::Window,
     ) -> vk::SurfaceFormatKHR {
         let _span = tracing::info_span!("get swapchain formats").entered();
+        /*
+        关闭hdr时,仍然可以使用scrgb和hdr10pq,但是windows会截断大于1的亮度.kwin会正常色调映射.
+
+         */
+        let hdr_supported = window
+            .properties()
+            .expect("Failed to get window properties")
+            .get(sdl3::properties::names::WINDOW_HDR_ENABLED_BOOLEAN.value, false)
+            .expect("Failed to get window properties");
+
         let formats = unsafe {
             surface_loader
                 .get_physical_device_surface_formats(physical_device, *surface)
                 .unwrap()
         };
         //EXTENDED_SRGB_LINEAR 依赖 VK_EXT_swapchain_colorspace,未启用时不去查询
-        if render_features.contains(RenderFeatures::ColorSpace) {
+        if render_features.contains(RenderFeatures::ColorSpace) && hdr_supported {
             let swapchain_format = formats.iter().find(|f| {
                 f.format == vk::Format::R16G16B16A16_SFLOAT && f.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
             });
@@ -599,10 +596,8 @@ impl<'a> BakaRender<'a> {
             //这是非线性的格式,因为人眼对颜色的感知是非线性的
             f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
         });
-        if swapchain_format.is_some() {
-            return *swapchain_format.unwrap();
-        }
-        panic!("Required swapchain format is not supported");
+
+        return *swapchain_format.expect("Required swapchain format is not supported");
     }
     fn get_swapchain_extent(window: &sdl3::video::Window, swapchain_capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Extent2D {
         let _span = tracing::info_span!("get swapchain extent").entered();
@@ -737,125 +732,6 @@ impl<'a> BakaRender<'a> {
             })
             .collect();
         swapchain_image_views
-    }
-    fn create_descriptor_set_layout(vulkan_device: &ash::Device) -> vk::DescriptorSetLayout {
-        let ubo_layout_binding = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX)]; //绑定在顶点着色器阶段
-        let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&ubo_layout_binding);
-        unsafe {
-            vulkan_device
-                .create_descriptor_set_layout(&layout_info, None)
-                .expect("Failed to create descriptor set layout")
-        }
-    }
-    fn create_graphics_pipeline(
-        vulkan_device: &ash::Device,
-        swapchain_extent: vk::Extent2D,
-        swapchain_format: &vk::SurfaceFormatKHR,
-        pipeline_layout: &vk::PipelineLayout,
-        pipeline_cache: &vk::PipelineCache,
-    ) -> vk::Pipeline {
-        let _span = tracing::info_span!("create_graphics_pipeline").entered();
-        let shader_module = unsafe {
-            vulkan_device
-                .create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(bytemuck::cast_slice(
-                        &std::fs::read("shaders/shader.spv").expect("Failed to read shader file"),
-                    )),
-                    None,
-                )
-                .unwrap()
-        };
-        let vert_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(shader_module)
-            .name(c"vertMain");
-        let frag_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(shader_module)
-            .name(c"fragMain");
-        let shader_stages = [vert_shader_stage_info, frag_shader_stage_info];
-
-        // 更改视口和裁切不需要重建管线(调整窗口大小)
-        let dynamic_state_info = vk::PipelineDynamicStateCreateInfo::default()
-            .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
-
-        let binding_descriptions = [Vertex::get_binding_description()];
-        let attribute_descriptions = Vertex::get_attribute_descriptions();
-        let vertex_input_info = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&binding_descriptions)
-            .vertex_attribute_descriptions(&attribute_descriptions);
-
-        let input_assembly_info = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST) // 每3个顶点组成三角形，不复用
-            .primitive_restart_enable(false); //复用顶点的格式需要这个
-
-        let viewport = vk::Viewport::default()
-            .x(0.0)
-            .y(0.0)
-            .width(swapchain_extent.width as f32)
-            .height(swapchain_extent.height as f32)
-            .min_depth(0.0)
-            .max_depth(1.0);
-        let scissor = vk::Rect2D::default()
-            .offset(vk::Offset2D { x: 0, y: 0 })
-            .extent(swapchain_extent);
-        let viewports = [viewport];
-        let scissors = [scissor];
-        let viewport_state_info = vk::PipelineViewportStateCreateInfo::default()
-            .viewports(&viewports)
-            .scissors(&scissors);
-
-        //光栅化
-        let rasterizer_info = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(false) //如果启用，超出近平面和远平面的部分会被夹紧到近平面和远平面上，而不是被丢弃。
-            .rasterizer_discard_enable(false) //如果启用，所有的图元都会被丢弃，光栅化阶段会被跳过。
-            .polygon_mode(vk::PolygonMode::FILL) //填充三角形
-            .line_width(1.0)
-            .cull_mode(vk::CullModeFlags::BACK) //剔除背面
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-            .depth_bias_enable(false); //深度偏移,解决Z-fighting
-
-        //TODO 多重采样
-        let multisampling_info = vk::PipelineMultisampleStateCreateInfo::default()
-            .sample_shading_enable(false)
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-
-        //颜色混合
-        let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(
-                vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A,
-            )
-            .blend_enable(false);
-        let color_blend_attachments = [color_blend_attachment];
-        let color_blend_info = vk::PipelineColorBlendStateCreateInfo::default()
-            .logic_op_enable(false) //如果启用，使用逻辑位运算而不是混合
-            .attachments(&color_blend_attachments);
-
-        //动态渲染
-        let mut pipeline_rendering_create_info =
-            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(std::slice::from_ref(&swapchain_format.format));
-
-        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&shader_stages)
-            .vertex_input_state(&vertex_input_info)
-            .input_assembly_state(&input_assembly_info)
-            .viewport_state(&viewport_state_info)
-            .rasterization_state(&rasterizer_info)
-            .multisample_state(&multisampling_info)
-            .color_blend_state(&color_blend_info)
-            .dynamic_state(&dynamic_state_info)
-            .layout(*pipeline_layout)
-            .push_next(&mut pipeline_rendering_create_info);
-        info!("Creating graphics pipeline");
-        unsafe {
-            vulkan_device
-                .create_graphics_pipelines(*pipeline_cache, &[pipeline_info], None)
-                .expect("Failed to create graphics pipeline")[0]
-        }
     }
     fn transition_image_layout(
         &self,
@@ -1115,11 +991,15 @@ impl<'a> BakaRender<'a> {
         instance: &ash::Instance,
         vulkan_device: &ash::Device,
         physical_device: vk::PhysicalDevice,
-    ) -> (Vec<vk::Buffer>, Vec<vk::DeviceMemory>, Vec<*mut UniformBufferObject>) {
-        let mut uniform_buffers = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
-        let mut uniform_buffers_memory = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
-        let mut uniform_buffers_mapped = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
-        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+    ) -> (
+        [vk::Buffer; MAX_FRAMES_IN_FLIGHT],
+        [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
+        [*mut UniformBufferObject; MAX_FRAMES_IN_FLIGHT],
+    ) {
+        let mut uniform_buffers = [vk::Buffer::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut uniform_buffers_memory = [vk::DeviceMemory::null(); MAX_FRAMES_IN_FLIGHT];
+        let mut uniform_buffers_mapped = [std::ptr::null_mut(); MAX_FRAMES_IN_FLIGHT];
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
             let buffer_size = std::mem::size_of::<UniformBufferObject>() as vk::DeviceSize;
             let (buffer, buffer_memory) = Self::create_buffer(
                 instance,
@@ -1130,14 +1010,13 @@ impl<'a> BakaRender<'a> {
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             )
             .expect("Failed to create uniform buffer");
-            uniform_buffers.push(buffer);
-            uniform_buffers_memory.push(buffer_memory);
-            let mapped = unsafe {
+            uniform_buffers[i] = buffer;
+            uniform_buffers_memory[i] = buffer_memory;
+            uniform_buffers_mapped[i] = unsafe {
                 vulkan_device
                     .map_memory(buffer_memory, 0, buffer_size, vk::MemoryMapFlags::empty())
                     .expect("Failed to map uniform buffer memory")
             } as *mut UniformBufferObject;
-            uniform_buffers_mapped.push(mapped);
         }
         (uniform_buffers, uniform_buffers_memory, uniform_buffers_mapped)
     }
@@ -1156,34 +1035,43 @@ impl<'a> BakaRender<'a> {
         }
     }
     fn create_descriptor_sets(
-        descriptor_set_layouts: &vk::DescriptorSetLayout,
+        descriptor_set_layouts: &[vk::DescriptorSetLayout],
         descriptor_pool: &vk::DescriptorPool,
         vulkan_device: &ash::Device,
-        uniform_buffers: &Vec<vk::Buffer>,
-    ) -> Vec<vk::DescriptorSet> {
-        let layouts = vec![*descriptor_set_layouts; MAX_FRAMES_IN_FLIGHT];
+        uniform_buffers: &[vk::Buffer; MAX_FRAMES_IN_FLIGHT],
+    ) -> [Box<[vk::DescriptorSet]>; MAX_FRAMES_IN_FLIGHT] {
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(*descriptor_pool)
-            .set_layouts(&layouts); //根据layouts的数量分配描述符集
-        let descriptor_sets = unsafe {
+            .set_layouts(descriptor_set_layouts); //根据layouts的数量分配描述符集
+        let descriptor_sets: [Box<[vk::DescriptorSet]>; MAX_FRAMES_IN_FLIGHT] = std::array::from_fn(|_| unsafe {
             vulkan_device
                 .allocate_descriptor_sets(&alloc_info)
                 .expect("Failed to allocate descriptor sets")
-        };
-        for i in 0..MAX_FRAMES_IN_FLIGHT {
-            let buffer_info = vk::DescriptorBufferInfo::default()
-                .buffer(uniform_buffers[i])
-                .offset(0)
-                .range(std::mem::size_of::<UniformBufferObject>() as vk::DeviceSize);
-            let descriptor_write = vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_sets[i])
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(std::slice::from_ref(&buffer_info));
-            unsafe {
-                vulkan_device.update_descriptor_sets(&[descriptor_write], &[]);
-            }
+                .into_boxed_slice()
+        });
+        let buffer_info = uniform_buffers
+            .iter()
+            .map(|i| {
+                vk::DescriptorBufferInfo::default()
+                    .buffer(*i)
+                    .offset(0)
+                    .range(std::mem::size_of::<UniformBufferObject>() as vk::DeviceSize)
+            })
+            .collect::<Box<[_]>>();
+
+        let descriptor_writes = (0..MAX_FRAMES_IN_FLIGHT)
+            .map(|f| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(descriptor_sets[f][0])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(std::slice::from_ref(&buffer_info[f]))
+            })
+            .collect::<Box<[_]>>();
+        unsafe {
+            vulkan_device.update_descriptor_sets(&descriptor_writes, &[]);
         }
+
         descriptor_sets
     }
     fn create_texture_image(&self, image_path: &str) {
@@ -1210,12 +1098,14 @@ impl<'a> BakaRender<'a> {
         )
         .expect("Failed to create staging buffer");
     }
-    fn record_command_buffer(&self, image_index: usize) {
+    fn record_command_buffer(&mut self, image_index: usize) {
         let _span = tracing::info_span!("vulkan record_command_buffer").entered();
         let image = self.swapchain_images[image_index];
+        let device = &self.vulkan_device;
+        let command_buffer = self.command_buffers[self.frame_index];
         unsafe {
-            self.vulkan_device
-                .begin_command_buffer(self.command_buffers[self.frame_index], &vk::CommandBufferBeginInfo::default())
+            device
+                .begin_command_buffer(command_buffer, &vk::CommandBufferBeginInfo::default())
                 .expect("Failed to begin recording command buffer");
         }
 
@@ -1248,17 +1138,23 @@ impl<'a> BakaRender<'a> {
             })
             .layer_count(1)
             .color_attachments(&attachment_infos);
-
         unsafe {
-            self.vulkan_device
-                .cmd_begin_rendering(self.command_buffers[self.frame_index], &rendering_info);
-            self.vulkan_device.cmd_bind_pipeline(
-                self.command_buffers[self.frame_index],
-                vk::PipelineBindPoint::GRAPHICS,
-                self.graphics_pipeline,
-            );
-            self.vulkan_device.cmd_set_viewport(
-                self.command_buffers[self.frame_index],
+            device.cmd_begin_rendering(command_buffer, &rendering_info);
+            let pipelinekey = PipelineKey {
+                vertex: "vertMain",
+                fragment: "fragMain",
+                descriptor_set_layouts: PipelineDescriptorSet::Mesh,
+                color_formats: Box::new([self.swapchain_format.format]),
+            };
+            self.shader_backend
+                .bind_shader(&self.vulkan_device, command_buffer, Some(pipelinekey));
+            // self.vulkan_device.cmd_bind_pipeline(
+            //     self.command_buffers[self.frame_index],
+            //     vk::PipelineBindPoint::GRAPHICS,
+            //     self.graphics_pipeline,
+            // );
+            device.cmd_set_viewport(
+                command_buffer,
                 0,
                 &[vk::Viewport::default()
                     .x(0.0)
@@ -1268,38 +1164,39 @@ impl<'a> BakaRender<'a> {
                     .min_depth(0.0)
                     .max_depth(1.0)],
             );
-            self.vulkan_device.cmd_set_scissor(
-                self.command_buffers[self.frame_index],
+            device.cmd_set_scissor(
+                command_buffer,
                 0,
                 &[vk::Rect2D::default()
                     .offset(vk::Offset2D { x: 0, y: 0 })
                     .extent(self.swapchain_extent)],
             );
-            self.vulkan_device
-                .cmd_bind_vertex_buffers(self.command_buffers[self.frame_index], 0, &[self.vertex_buffer], &[0]);
-            self.vulkan_device.cmd_bind_index_buffer(
-                self.command_buffers[self.frame_index],
-                self.index_buffer,
-                0,
-                vk::IndexType::UINT16,
-            );
-            self.vulkan_device.cmd_bind_descriptor_sets(
-                self.command_buffers[self.frame_index],
+            device.cmd_set_primitive_topology(command_buffer, vk::PrimitiveTopology::TRIANGLE_LIST); // 每3个顶点组成三角形，不复用
+            device.cmd_set_primitive_restart_enable(command_buffer, false); //复用顶点的格式需要这个
+            device.cmd_set_rasterizer_discard_enable(command_buffer, false); //如果启用，所有的图元都会被丢弃，光栅化阶段会被跳过.
+            device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::BACK);
+            device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE);//逆时针为正面
+            device.cmd_set_depth_bias_enable(command_buffer, false);//深度偏移,解决Z-fighting
+
+            device.cmd_bind_vertex_buffers(command_buffer, 0, &[self.vertex_buffer], &[0]);
+            device.cmd_bind_index_buffer(command_buffer, self.index_buffer, 0, vk::IndexType::UINT16);
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline_layout,
+                self.shader_backend.get_pipeline_layout(PipelineDescriptorSet::Mesh),
                 0,
-                &[self.descriptor_sets[self.frame_index]],
+                &self.descriptor_sets[self.frame_index],
                 &[],
             );
-            self.vulkan_device.cmd_draw_indexed(
-                self.command_buffers[self.frame_index], //
+            device.cmd_draw_indexed(
+                command_buffer, //
                 INDICES.len() as u32,
                 1,
                 0,
                 0,
                 0,
             );
-            self.vulkan_device.cmd_end_rendering(self.command_buffers[self.frame_index]);
+            device.cmd_end_rendering(command_buffer);
         }
         //再把格式换回去用于呈现
         self.transition_image_layout(
@@ -1312,8 +1209,8 @@ impl<'a> BakaRender<'a> {
             vk::PipelineStageFlags2::NONE,
         );
         unsafe {
-            self.vulkan_device
-                .end_command_buffer(self.command_buffers[self.frame_index])
+            device
+                .end_command_buffer(command_buffer)
                 .expect("Failed to end command buffer")
         };
     }
@@ -1459,6 +1356,7 @@ impl<'a> BakaRender<'a> {
             &self.surface_loader,
             &self.vulkan_surface,
             &mut self.render_features,
+            self.window,
         );
         if self.swapchain_format != swapchain_format {
             info!("Swapchain format changed to {swapchain_format:?}");
@@ -1486,7 +1384,7 @@ impl<'a> BakaRender<'a> {
             &self.swapchain_extent,
             &self.swapchain_present_mode,
         );
-        // Self::set_hdr_metadata(&self.hdr_metadata_loader, self.swapchain);
+        Self::set_hdr_metadata(&self.hdr_metadata_loader, self.swapchain);
         self.swapchain_images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain).unwrap() };
         self.swapchain_image_views =
             Self::create_swapchain_image_views(&self.vulkan_device, &self.swapchain_format, &self.swapchain_images);
@@ -1506,12 +1404,5 @@ impl<'a> BakaRender<'a> {
             self.render_finished_semaphores.push(render_finished_semaphore);
         }
         self.framebuffer_resized = false;
-    }
-}
-impl<'a> Drop for BakaRender<'a> {
-    fn drop(&mut self) {
-        unsafe { self.vulkan_device.device_wait_idle().unwrap() };
-        let cache_data = unsafe { self.vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
-        std::fs::write(PIPELINE_CACHE_PATH, cache_data).ok();
     }
 }

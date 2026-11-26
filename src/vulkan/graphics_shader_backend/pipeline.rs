@@ -1,0 +1,180 @@
+use ash::vk;
+use std::collections::HashMap;
+use std::ffi::CString;
+
+use crate::vulkan::render::RenderFeatures;
+
+use super::super::Vertex;
+use super::GraphicsShaderBackend;
+use super::PIPELINE_CACHE_PATH;
+use super::PipelineDescriptorSet;
+use super::PipelineLayoutsManager;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+
+pub struct PipelineKey {
+    pub vertex: &'static str,
+    pub fragment: &'static str,
+    pub descriptor_set_layouts: PipelineDescriptorSet,
+    pub color_formats: Box<[vk::Format]>, //运行时长度的数组不能clone,所以要box
+}
+pub struct PipelineBackend {
+    pipeline_cache: vk::PipelineCache,
+    shader_module: vk::ShaderModule,
+    pipeline_layouts_manager: PipelineLayoutsManager,
+    pipelines: HashMap<PipelineKey, vk::Pipeline>, //这里不要使用多维数组,因为占用内存很大
+}
+
+impl PipelineBackend {
+    pub fn new(vulkan_device: &ash::Device) -> Self {
+        let pipeline_cache = unsafe {
+            vulkan_device
+                .create_pipeline_cache(
+                    &vk::PipelineCacheCreateInfo::default().initial_data(&std::fs::read(PIPELINE_CACHE_PATH).unwrap_or_default()),
+                    None,
+                )
+                .expect("Failed to create pipeline cache")
+        };
+        let shader_module = unsafe {
+            vulkan_device
+                .create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(bytemuck::cast_slice(
+                        &std::fs::read("shaders/shader.spv").expect("Failed to read shader file"),
+                    )),
+                    None,
+                )
+                .unwrap()
+        };
+        let pipeline_layouts_manager = PipelineLayoutsManager::new(vulkan_device);
+        PipelineBackend {
+            pipeline_cache,
+            shader_module,
+            pipeline_layouts_manager,
+            pipelines: HashMap::new(),
+        }
+    }
+
+    //main着色器调用这个显示"编译着色器"界面,其他管线尽量提前编译
+    pub fn get_or_create_pipeline(&mut self, vulkan_device: &ash::Device, key: PipelineKey) -> vk::Pipeline {
+        let key = PipelineKey {
+            vertex: key.vertex,
+            fragment: key.fragment,
+            descriptor_set_layouts: key.descriptor_set_layouts,
+            color_formats: key.color_formats,
+        };
+        if let Some(pipeline) = self.pipelines.get(&key) {
+            *pipeline
+        } else {
+            let pipeline = self.create_pipeline(vulkan_device, &key);
+            self.pipelines.insert(key, pipeline);
+            pipeline
+        }
+    }
+    pub fn create_pipeline(&self, vulkan_device: &ash::Device, key: &PipelineKey) -> vk::Pipeline {
+        let _span = tracing::info_span!("create_pipeline").entered();
+
+        let vertex_c_string = CString::new(key.vertex).unwrap();
+        let fragment_c_string = CString::new(key.fragment).unwrap();
+        let vert_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(self.shader_module)
+            .name(vertex_c_string.as_c_str());
+        let frag_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(self.shader_module)
+            .name(fragment_c_string.as_c_str());
+        let shader_stages = [vert_shader_stage_info, frag_shader_stage_info];
+
+        let binding_descriptions = [Vertex::get_binding_description()];
+        let attribute_descriptions = Vertex::get_attribute_descriptions();
+        let vertex_input_info = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&binding_descriptions)
+            .vertex_attribute_descriptions(&attribute_descriptions);
+
+        // viewport/scissor 是动态状态，这里只声明数量；pViewports/pScissors 保持 NULL
+        let viewport_state_info = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1) // 用动态 viewport 时 count 必须是 1
+            .scissor_count(1);
+        let rasterizer_info = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(false)//如果启用，超出近平面和远平面的部分会被夹紧到近平面和远平面上，而不是被丢弃。
+            .polygon_mode(vk::PolygonMode::FILL)//填充三角形,而不是只绘制边框或点
+            .line_width(1.0)//其他长度的线宽需要feature
+
+            ;
+        //TODO 多重采样
+        let multisampling_info = vk::PipelineMultisampleStateCreateInfo::default()
+            .sample_shading_enable(false)
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+
+        //颜色混合
+        let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(
+                vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A,
+            )
+            .blend_enable(false);
+        let color_blend_attachments = [color_blend_attachment];
+        let color_blend_info = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(false) //如果启用，使用逻辑位运算而不是混合
+            .attachments(&color_blend_attachments);
+        let mut pipeline_rendering_create_info =
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&key.color_formats);
+
+        let dynamic_state_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::PRIMITIVE_TOPOLOGY,
+            vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+            vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
+            vk::DynamicState::CULL_MODE,
+            vk::DynamicState::FRONT_FACE,
+            vk::DynamicState::DEPTH_BIAS_ENABLE,
+        ]);
+
+        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&shader_stages)
+            .vertex_input_state(&vertex_input_info)
+            .viewport_state(&viewport_state_info)
+            .rasterization_state(&rasterizer_info)
+            .multisample_state(&multisampling_info)
+            .color_blend_state(&color_blend_info)
+            .dynamic_state(&dynamic_state_info)
+            .layout(self.pipeline_layouts_manager.get_pipeline_layout(key.descriptor_set_layouts))
+            .push_next(&mut pipeline_rendering_create_info);
+        //这里应该创建管线,并返回管线句柄
+        unsafe {
+            vulkan_device
+                .create_graphics_pipelines(self.pipeline_cache, &[pipeline_info], None)
+                .expect("Failed to create graphics pipeline")[0]
+        }
+    }
+}
+impl<'a> GraphicsShaderBackend for PipelineBackend {
+    fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSet) -> Box<[vk::DescriptorSetLayout]> {
+        self.pipeline_layouts_manager.get_descriptor_set_layouts(id)
+    }
+    fn get_pipeline_layout(&self, id: PipelineDescriptorSet) -> vk::PipelineLayout {
+        self.pipeline_layouts_manager.get_pipeline_layout(id)
+    }
+    fn bind_shader(
+        &mut self,
+        vulkan_device: &ash::Device,
+        command_buffer: vk::CommandBuffer,
+        shader_key: Option<self::PipelineKey>,
+    ) {
+        if shader_key.is_none() {
+            panic!("Shader key is required");
+        }
+        let shader_key = shader_key.unwrap();
+        unsafe {
+            vulkan_device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.get_or_create_pipeline(vulkan_device, shader_key),
+            )
+        };
+    }
+    fn draw(&mut self, cmd: vk::CommandBuffer) {
+        unimplemented!()
+    }
+}
+struct ShaderObjectBackend {}

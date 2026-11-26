@@ -3,8 +3,8 @@ use std::{collections::VecDeque, fs::File, sync::OnceLock, time};
 use ash::vk::{self};
 use sdl3::{event::Event, messagebox, video::Window};
 use tracing::info;
-mod r_vulkan;
-use r_vulkan::BakaRender;
+mod vulkan;
+use vulkan::render::BakaRender;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 /// 保存主窗口的地址，供 panic 钩子作为弹窗的父窗口使用。
