@@ -92,9 +92,10 @@ impl PipelineBackend {
             .vertex_attribute_descriptions(&attribute_descriptions);
 
         // viewport/scissor 是动态状态，这里只声明数量；pViewports/pScissors 保持 NULL
-        let viewport_state_info = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1) // 用动态 viewport 时 count 必须是 1
-            .scissor_count(1);
+        // let viewport_state_info = vk::PipelineViewportStateCreateInfo::default()
+            // .viewport_count(1) 
+            // .scissor_count(1)
+            ;
         let rasterizer_info = vk::PipelineRasterizationStateCreateInfo::default()
             .depth_clamp_enable(false)//如果启用，超出近平面和远平面的部分会被夹紧到近平面和远平面上，而不是被丢弃。
             .polygon_mode(vk::PolygonMode::FILL)//填充三角形,而不是只绘制边框或点
@@ -120,20 +121,22 @@ impl PipelineBackend {
             vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&key.color_formats);
 
         let dynamic_state_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
+            // vk::DynamicState::VIEWPORT,
+            vk::DynamicState::VIEWPORT_WITH_COUNT,
+            // vk::DynamicState::SCISSOR,
+            vk::DynamicState::SCISSOR_WITH_COUNT,
             vk::DynamicState::PRIMITIVE_TOPOLOGY,
             vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
             vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
             vk::DynamicState::CULL_MODE,
             vk::DynamicState::FRONT_FACE,
-            vk::DynamicState::DEPTH_BIAS_ENABLE,
+            // vk::DynamicState::DEPTH_BIAS_ENABLE,
         ]);
 
         let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&shader_stages)
             .vertex_input_state(&vertex_input_info)
-            .viewport_state(&viewport_state_info)
+            // .viewport_state(&viewport_state_info)
             .rasterization_state(&rasterizer_info)
             .multisample_state(&multisampling_info)
             .color_blend_state(&color_blend_info)

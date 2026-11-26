@@ -1153,30 +1153,36 @@ impl<'a> BakaRender<'a> {
             //     vk::PipelineBindPoint::GRAPHICS,
             //     self.graphics_pipeline,
             // );
-            device.cmd_set_viewport(
-                command_buffer,
-                0,
-                &[vk::Viewport::default()
+            device.cmd_set_viewport_with_count(command_buffer, &[vk::Viewport::default()
                     .x(0.0)
                     .y(0.0)
                     .width(self.swapchain_extent.width as f32)
                     .height(self.swapchain_extent.height as f32)
                     .min_depth(0.0)
-                    .max_depth(1.0)],
-            );
-            device.cmd_set_scissor(
+                    .max_depth(1.0)]);
+            // device.cmd_set_viewport(
+            //     command_buffer,
+            //     0,
+            //     &[vk::Viewport::default()
+            //         .x(0.0)
+            //         .y(0.0)
+            //         .width(self.swapchain_extent.width as f32)
+            //         .height(self.swapchain_extent.height as f32)
+            //         .min_depth(0.0)
+            //         .max_depth(1.0)],
+            // );
+            device.cmd_set_scissor_with_count(
                 command_buffer,
-                0,
                 &[vk::Rect2D::default()
                     .offset(vk::Offset2D { x: 0, y: 0 })
-                    .extent(self.swapchain_extent)],
+                    .extent(self.swapchain_extent)]
             );
             device.cmd_set_primitive_topology(command_buffer, vk::PrimitiveTopology::TRIANGLE_LIST); // 每3个顶点组成三角形，不复用
             device.cmd_set_primitive_restart_enable(command_buffer, false); //复用顶点的格式需要这个
             device.cmd_set_rasterizer_discard_enable(command_buffer, false); //如果启用，所有的图元都会被丢弃，光栅化阶段会被跳过.
             device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::BACK);
             device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE);//逆时针为正面
-            device.cmd_set_depth_bias_enable(command_buffer, false);//深度偏移,解决Z-fighting
+            // device.cmd_set_depth_bias_enable(command_buffer, false);//深度偏移,解决Z-fighting
 
             device.cmd_bind_vertex_buffers(command_buffer, 0, &[self.vertex_buffer], &[0]);
             device.cmd_bind_index_buffer(command_buffer, self.index_buffer, 0, vk::IndexType::UINT16);
