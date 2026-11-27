@@ -4,6 +4,7 @@ use glam::{Mat4, Vec2, Vec3, camera::rh};
 use half::{f16, vec::HalfFloatVecExt};
 use image::DynamicImage;
 use sdl3::{VideoSubsystem, properties::Getter};
+use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicUsize, Ordering};
 use std::{ffi::CString, mem::offset_of, time};
 
 use tracing::info;
@@ -60,11 +61,11 @@ struct UniformBufferObject {
     _mvp: Mat4,
 }
 
-pub struct BakaRender<'a> {
-    window: &'a sdl3::video::Window,
-    pub render_features: RenderFeatures,
+pub struct BakaRender {
+    window: Box<sdl3::video::Window>,
+    render_features: RenderFeatures,
     frame_index: usize, //并行帧的index,不是交换链图像
-    pub framebuffer_resized: bool,
+    swapchain_needs_recreate: bool,
     _vulkan_entry: ash::Entry, //https://docs.rs/ash/latest/ash/struct.Entry.html#safety 这个变量必须保活
     vulkan_instance: ash::Instance,
     vulkan_physical_device: ash::vk::PhysicalDevice,
@@ -101,7 +102,7 @@ pub struct BakaRender<'a> {
     render_finished_semaphores: Vec<vk::Semaphore>,
     in_flight_fences: Vec<vk::Fence>,
 }
-impl<'a> BakaRender<'a> {
+impl BakaRender {
     fn has_extension(extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
         extensions.iter().any(|ext| {
             let ext_name = unsafe { std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) };
@@ -111,7 +112,8 @@ impl<'a> BakaRender<'a> {
 
     pub fn new(video_subsystem: &VideoSubsystem) -> Self {
         let _span = tracing::info_span!("render init").entered();
-        let window = Box::leak(Box::new(
+        let window = Box::new(
+            //用于报错弹窗的全局常量需要固定的指针,但是构造rust结构体是一次move,栈上变量move可能会移动
             video_subsystem
                 .window("baka_render", 800, 600)
                 .position_centered()
@@ -119,9 +121,11 @@ impl<'a> BakaRender<'a> {
                 .vulkan()
                 .build()
                 .unwrap(),
-        ));
+        );
         //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
-        crate::WINDOW.set(window as *const sdl3::video::Window as usize).unwrap();
+        crate::WINDOW
+            .set(window.as_ref() as *const sdl3::video::Window as usize)
+            .unwrap();
         //禁用屏幕保护程序
         video_subsystem.disable_screen_saver().unwrap();
         let displays = video_subsystem.displays().expect("Failed to get displays");
@@ -136,9 +140,9 @@ impl<'a> BakaRender<'a> {
 
         let mut render_features = RenderFeatures::empty();
         let _vulkan_entry = unsafe { ash::Entry::load().unwrap() };
-        let vulkan_instance = Self::create_vulkan_instance(window, &_vulkan_entry, &mut render_features);
+        let vulkan_instance = Self::create_vulkan_instance(&window, &_vulkan_entry, &mut render_features);
         let surface_loader = ash::khr::surface::Instance::new(&_vulkan_entry, &vulkan_instance);
-        let vulkan_surface = Self::create_surface(window, &vulkan_instance);
+        let vulkan_surface = Self::create_surface(&window, &vulkan_instance);
 
         let (vulkan_physical_device, queue_family_index) =
             Self::pick_physical_device(&vulkan_instance, &surface_loader, &vulkan_surface, &mut render_features);
@@ -167,10 +171,10 @@ impl<'a> BakaRender<'a> {
             &surface_loader,
             &vulkan_surface,
             &mut render_features,
-            window,
+            &window,
         );
         info!("swapchain format: {swapchain_format:?}");
-        let swapchain_extent = Self::get_swapchain_extent(window, &swapchain_capabilities);
+        let swapchain_extent = Self::get_swapchain_extent(&window, &swapchain_capabilities);
         info!("swapchain extent: {swapchain_extent:?}");
         let swapchain_present_mode =
             Self::choose_swapchain_present_mode(vulkan_physical_device, &surface_loader, &vulkan_surface);
@@ -242,7 +246,7 @@ impl<'a> BakaRender<'a> {
             window,
             render_features,
             frame_index: 0,
-            framebuffer_resized: false,
+            swapchain_needs_recreate: false,
             _vulkan_entry,
             vulkan_instance,
             vulkan_physical_device,
@@ -280,7 +284,7 @@ impl<'a> BakaRender<'a> {
     }
     pub fn wait_idle(&self) {
         unsafe {
-            self.vulkan_device.device_wait_idle().expect("Failed to wait device idle");
+            self.vulkan_device.device_wait_idle().expect("Failed to wait for device idle");
         }
     }
     fn create_vulkan_instance(
@@ -306,7 +310,7 @@ impl<'a> BakaRender<'a> {
         for extension in &sdl_extensions {
             let c_extension = CString::new(extension.clone()).unwrap();
             if !Self::has_extension(&available_extensions, c_extension.as_c_str()) {
-                panic!("SDL required Vulkan extension {} not found", c_extension.to_str().unwrap());
+                panic!("SDL-required Vulkan extension {} not found", c_extension.to_str().unwrap());
             }
             c_extensions.push(c_extension);
         }
@@ -359,7 +363,7 @@ impl<'a> BakaRender<'a> {
                 let api_version = properties.properties.api_version;
                 if api_version < VK_API_VERSION {
                     info!(
-                        "Physical device {} API version {}.{}.{} is too low; Vulkan 1.3 or higher is required",
+                        "Physical device {} has API version {}.{}.{}, which is too low; Vulkan 1.3 or higher is required",
                         unsafe {
                             std::ffi::CStr::from_ptr(properties.properties.device_name.as_ptr())
                                 .to_str()
@@ -592,6 +596,7 @@ impl<'a> BakaRender<'a> {
                 return *swapchain_format.unwrap();
             }
         }
+        render_features.remove(RenderFeatures::ColorSpaceSCRGB);
         let swapchain_format = formats.iter().find(|f| {
             //这是非线性的格式,因为人眼对颜色的感知是非线性的
             f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
@@ -1153,13 +1158,16 @@ impl<'a> BakaRender<'a> {
             //     vk::PipelineBindPoint::GRAPHICS,
             //     self.graphics_pipeline,
             // );
-            device.cmd_set_viewport_with_count(command_buffer, &[vk::Viewport::default()
+            device.cmd_set_viewport_with_count(
+                command_buffer,
+                &[vk::Viewport::default()
                     .x(0.0)
                     .y(0.0)
                     .width(self.swapchain_extent.width as f32)
                     .height(self.swapchain_extent.height as f32)
                     .min_depth(0.0)
-                    .max_depth(1.0)]);
+                    .max_depth(1.0)],
+            );
             // device.cmd_set_viewport(
             //     command_buffer,
             //     0,
@@ -1175,13 +1183,13 @@ impl<'a> BakaRender<'a> {
                 command_buffer,
                 &[vk::Rect2D::default()
                     .offset(vk::Offset2D { x: 0, y: 0 })
-                    .extent(self.swapchain_extent)]
+                    .extent(self.swapchain_extent)],
             );
             device.cmd_set_primitive_topology(command_buffer, vk::PrimitiveTopology::TRIANGLE_LIST); // 每3个顶点组成三角形，不复用
             device.cmd_set_primitive_restart_enable(command_buffer, false); //复用顶点的格式需要这个
             device.cmd_set_rasterizer_discard_enable(command_buffer, false); //如果启用，所有的图元都会被丢弃，光栅化阶段会被跳过.
             device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::BACK);
-            device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE);//逆时针为正面
+            device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE); //逆时针为正面
             // device.cmd_set_depth_bias_enable(command_buffer, false);//深度偏移,解决Z-fighting
 
             device.cmd_bind_vertex_buffers(command_buffer, 0, &[self.vertex_buffer], &[0]);
@@ -1268,7 +1276,7 @@ impl<'a> BakaRender<'a> {
             Ok((index, false)) => index as usize,
             Ok((index, true)) => {
                 info!("acquire_next_image: suboptimal swapchain, recreating...");
-                self.framebuffer_resized = true; //不要在这里直接重建
+                self.swapchain_needs_recreate = true; //不要在这里直接重建
                 index as usize
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -1329,12 +1337,16 @@ impl<'a> BakaRender<'a> {
         }
         self.frame_index = (self.frame_index + 1) % MAX_FRAMES_IN_FLIGHT;
 
-        if self.framebuffer_resized {
+        if self.swapchain_needs_recreate {
             self.recreate_swapchain();
         }
     }
     pub fn recreate_swapchain(&mut self) {
         let _span = tracing::info_span!("vulkan recreate_swapchain").entered();
+        if !self.should_render() {
+            self.swapchain_needs_recreate = true;
+            return;
+        }
         let mut swapchain_capabilities = unsafe {
             self.surface_loader
                 .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
@@ -1362,15 +1374,14 @@ impl<'a> BakaRender<'a> {
             &self.surface_loader,
             &self.vulkan_surface,
             &mut self.render_features,
-            self.window,
+            &self.window,
         );
         if self.swapchain_format != swapchain_format {
             info!("Swapchain format changed to {swapchain_format:?}");
-            //TODO 重建管线/或者上VK_EXT_shader_object
         }
         self.swapchain_format = swapchain_format;
 
-        let swapchain_extent = Self::get_swapchain_extent(self.window, &swapchain_capabilities);
+        let swapchain_extent = Self::get_swapchain_extent(&self.window, &swapchain_capabilities);
         if self.swapchain_extent != swapchain_extent {
             info!("Swapchain extent changed to {swapchain_extent:?}");
         }
@@ -1409,6 +1420,34 @@ impl<'a> BakaRender<'a> {
             };
             self.render_finished_semaphores.push(render_finished_semaphore);
         }
-        self.framebuffer_resized = false;
+        self.swapchain_needs_recreate = false;
+    }
+    pub fn window_moved(&mut self) {
+        static DISPLAY_ID: AtomicI64 = AtomicI64::new(-1); //display_id是u32,所以i32不够
+        let display_id = self.window.get_display().unwrap().to_ll();
+        let old_display_id = DISPLAY_ID.swap(display_id.0 as i64, Ordering::SeqCst);
+        if old_display_id != display_id.0 as i64 {
+            info!("Window moved to a new display: {display_id:?}");
+            self.swapchain_needs_recreate = true;
+        }
+    }
+    pub fn request_swapchain_recreate(&mut self) {
+        self.swapchain_needs_recreate = true;
+    }
+    pub fn get_render_features(&self) -> &RenderFeatures {
+        &self.render_features
+    }
+    pub fn should_render(&self) -> bool {
+        // let flags = sdl3::video::WindowFlags::from(self.window.window_flags());
+        // if flags.contains(sdl3::video::WindowFlags::MINIMIZED) {
+        //     return false;
+        // }
+        let swapchain_capabilities = unsafe {
+            self.surface_loader
+                .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
+                .unwrap()
+        };
+        let (width, height) = self.window.size_in_pixels();
+        width > 0 && height > 0
     }
 }
