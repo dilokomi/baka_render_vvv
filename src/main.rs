@@ -4,8 +4,8 @@ use ash::vk::{self};
 use sdl3::{event::Event, messagebox, video::Window};
 use tracing::info;
 mod vulkan;
-use vulkan::render::BakaRender;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use vulkan::render::BakaRender;
 
 /// 保存主窗口的地址，供 panic 钩子作为弹窗的父窗口使用。
 static WINDOW: OnceLock<usize> = OnceLock::new();
@@ -42,24 +42,28 @@ fn main() {
         let mut deadline = time::Instant::now();
         info!("Starting main loop");
         'running: loop {
-            let image_index = match render.acquire_next_image() {
+            if !render.should_render() {
+                if let Some(event) = event_pump.wait_event_timeout(time::Duration::from_millis(100)) {
+                    if !handle_event(event, &mut render) {
+                        break 'running;
+                    }
+                }
+                continue;
+            }
+            //acquire是垂直同步的阻塞点,前置以降低输入延迟
+            let image_index_result = render.acquire_next_image();
+
+            for event in event_pump.poll_iter() {
+                if !handle_event(event, &mut render) {
+                    break 'running;
+                }
+            }
+            let image_index = match image_index_result {
                 Ok(index) => index,
+
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => continue 'running,
                 Err(e) => panic!("Failed to acquire next image: {e:?}"),
             };
-            for event in event_pump.poll_iter() {
-                match event {
-                    Event::Window { win_event, .. } => match win_event {
-                        sdl3::event::WindowEvent::Resized(width, height) => {
-                            info!("Window resized to {}x{}", width, height);
-                            render.framebuffer_resized = true;
-                        }
-                        _ => {}
-                    },
-                    Event::Quit { .. } => break 'running,
-                    _ => {}
-                }
-            }
             render.draw_frame(image_index);
             let frame_end = time::Instant::now();
             frames_time_queue.push_back(frame_end);
@@ -97,4 +101,22 @@ fn main() {
         }
         render.wait_idle();
     }
+}
+
+fn handle_event(event: Event, render: &mut BakaRender) -> bool {
+    match event {
+        Event::Window { win_event, .. } => match win_event {
+            sdl3::event::WindowEvent::Resized(width, height) => {
+                info!("Window resized to {}x{}", width, height);
+                render.request_swapchain_recreate();
+            }
+            sdl3::event::WindowEvent::Moved(_, _) => {
+                render.window_moved(); //不知道为什么sdl3::event::WindowEvent::DisplayChanged用不了
+            }
+            _ => {}
+        },
+        Event::Quit { .. } => return false,
+        _ => {}
+    }
+    true
 }

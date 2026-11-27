@@ -2,8 +2,6 @@ use ash::vk;
 use std::collections::HashMap;
 use std::ffi::CString;
 
-use crate::vulkan::render::RenderFeatures;
-
 use super::super::Vertex;
 use super::GraphicsShaderBackend;
 use super::PIPELINE_CACHE_PATH;
@@ -95,7 +93,7 @@ impl PipelineBackend {
         // let viewport_state_info = vk::PipelineViewportStateCreateInfo::default()
             // .viewport_count(1) 
             // .scissor_count(1)
-            ;
+            // ;
         let rasterizer_info = vk::PipelineRasterizationStateCreateInfo::default()
             .depth_clamp_enable(false)//如果启用，超出近平面和远平面的部分会被夹紧到近平面和远平面上，而不是被丢弃。
             .polygon_mode(vk::PolygonMode::FILL)//填充三角形,而不是只绘制边框或点
