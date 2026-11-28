@@ -1,1 +1,3 @@
-slangc ./shaders/shader.slang -O3 -target spirv -profile spirv_1_4 -emit-spirv-directly -fvk-use-entrypoint-name -entry vertMain -entry fragMain -entry fragMainSdr -o ./shaders/shader.spv
+slangc ./shaders/shader.slang \
+    -O3 -target spirv -profile spirv_1_6 -fvk-use-entrypoint-name \
+    -o ./shaders/shader.spv
