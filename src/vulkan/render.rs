@@ -598,7 +598,7 @@ impl BakaRender {
         }
         render_features.remove(RenderFeatures::ColorSpaceSCRGB);
         let swapchain_format = formats.iter().find(|f| {
-            //这是非线性的格式,因为人眼对颜色的感知是非线性的
+            //srgb是非线性的格式,因为人眼对颜色的感知是非线性的.B8G8R8A8_SRGB驱动会自动进行伽马校正,所以需要传入线性数据
             f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
         });
 
