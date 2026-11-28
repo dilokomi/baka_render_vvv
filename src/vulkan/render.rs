@@ -16,6 +16,7 @@ use super::{INDICES, VERTEXS};
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
+
 bitflags! {
     #[derive(Debug)]
     pub struct RenderFeatures: u64 {
@@ -1145,9 +1146,15 @@ impl BakaRender {
             .color_attachments(&attachment_infos);
         unsafe {
             device.cmd_begin_rendering(command_buffer, &rendering_info);
+            
+            let fragment_entry = if self.render_features.contains(RenderFeatures::ColorSpaceSCRGB) {
+                "fragMain"
+            } else {
+                "fragMainSdr"
+            };
             let pipelinekey = PipelineKey {
                 vertex: "vertMain",
-                fragment: "fragMain",
+                fragment: fragment_entry,
                 descriptor_set_layouts: PipelineDescriptorSet::Mesh,
                 color_formats: Box::new([self.swapchain_format.format]),
             };
