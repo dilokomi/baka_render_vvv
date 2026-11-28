@@ -33,15 +33,14 @@ float4 fragMain(VertexOutput inVert) : SV_Target
 //Khronos PBR Neutral 色调映射
 //输入输出都是线性 Rec.709,输出落在 [0,1].
 //0.76 以下不做高光压缩(只减去 4% 的菲涅耳偏移,暗部用二次曲线过渡到 0),
-//1.0 会映射到约 0.87,把剩下的亮度空间留给高光;
-//高光压缩时向白色去饱和,避免出现色相偏移.
+//1.0 会映射到约 0.87,把剩下的亮度空间留给高光.
 //https://github.com/KhronosGroup/ToneMapping/tree/main/PBR_Neutral
 float3 toneMapPbrNeutral(float3 color) {
     //f16 渲染目标的亮度上限,同时防止 Inf/NaN 进入后面的除法
     color = clamp(color, 0.0, 65504.0);
 
     const float startCompression = 0.8 - 0.04;
-    const float desaturation = 0.15;
+    const float desaturation = 0.01; //去饱和, Khronos 默认0.15
 
     float x = min(color.r, min(color.g, color.b));
     //减去介电材质正对相机时 4% 的菲涅耳反射(F90 = 0.04),让基色在渲染结果中被精确复现
