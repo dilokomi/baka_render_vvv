@@ -1440,7 +1440,7 @@ impl BakaRender {
         let flags = sdl3::video::WindowFlags::from(self.window.window_flags());
         if flags.intersects(
             sdl3::video::WindowFlags::MINIMIZED //SDL 的 Wayland 后端注释明确写了不处理 xdg-shell 的 minimize 事件
-            | sdl3::video::WindowFlags::OCCLUDED | sdl3::video::WindowFlags::HIDDEN,
+            | sdl3::video::WindowFlags::OCCLUDED,
         ) {
             return false;
         }
