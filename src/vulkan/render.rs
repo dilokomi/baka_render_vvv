@@ -1347,19 +1347,14 @@ impl BakaRender {
             self.swapchain_needs_recreate = true;
             return;
         }
-        let mut swapchain_capabilities = unsafe {
+        let swapchain_capabilities = unsafe {
             self.surface_loader
                 .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
                 .unwrap()
         };
-        //窗口最小化时等待
-        while (swapchain_capabilities.current_extent.width == 0) || (swapchain_capabilities.current_extent.height == 0) {
-            swapchain_capabilities = unsafe {
-                self.surface_loader
-                    .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
-                    .unwrap()
-            };
-            unsafe { sdl3::sys::events::SDL_WaitEvent(std::ptr::null_mut()) };
+        if swapchain_capabilities.current_extent.width == 0 || swapchain_capabilities.current_extent.height == 0 {
+            self.swapchain_needs_recreate = true;
+            return;
         }
         unsafe { self.vulkan_device.device_wait_idle().unwrap() };
         for image_view in &self.swapchain_image_views {
@@ -1424,9 +1419,13 @@ impl BakaRender {
     }
     pub fn window_moved(&mut self) {
         static DISPLAY_ID: AtomicI64 = AtomicI64::new(-1); //display_id是u32,所以i32不够
-        let display_id = self.window.get_display().unwrap().to_ll();
+        let display = match self.window.get_display() {
+            Ok(display) => display,
+            Err(_) => return,
+        };
+        let display_id = display.to_ll();
         let old_display_id = DISPLAY_ID.swap(display_id.0 as i64, Ordering::SeqCst);
-        if old_display_id != display_id.0 as i64 {
+        if old_display_id != display_id.0 as i64 && old_display_id != -1 {
             info!("Window moved to a new display: {display_id:?}");
             self.swapchain_needs_recreate = true;
         }
@@ -1438,15 +1437,13 @@ impl BakaRender {
         &self.render_features
     }
     pub fn should_render(&self) -> bool {
-        // let flags = sdl3::video::WindowFlags::from(self.window.window_flags());
-        // if flags.contains(sdl3::video::WindowFlags::MINIMIZED) {
-        //     return false;
-        // }
-        let swapchain_capabilities = unsafe {
-            self.surface_loader
-                .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
-                .unwrap()
-        };
+        let flags = sdl3::video::WindowFlags::from(self.window.window_flags());
+        if flags.intersects(
+            sdl3::video::WindowFlags::MINIMIZED //SDL 的 Wayland 后端注释明确写了不处理 xdg-shell 的 minimize 事件
+            | sdl3::video::WindowFlags::OCCLUDED | sdl3::video::WindowFlags::HIDDEN,
+        ) {
+            return false;
+        }
         let (width, height) = self.window.size_in_pixels();
         width > 0 && height > 0
     }
