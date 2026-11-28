@@ -39,8 +39,8 @@ float3 toneMapPbrNeutral(float3 color) {
     //f16 渲染目标的亮度上限,同时防止 Inf/NaN 进入后面的除法
     color = clamp(color, 0.0, 65504.0);
 
-    const float startCompression = 0.8 - 0.04;
-    const float desaturation = 0.01; //去饱和, Khronos 默认0.15
+    static const float startCompression = 0.8 - 0.04;
+    static const float desaturation = 0.01; //去饱和, Khronos 默认0.15
 
     float x = min(color.r, min(color.g, color.b));
     //减去介电材质正对相机时 4% 的菲涅耳反射(F90 = 0.04),让基色在渲染结果中被精确复现
