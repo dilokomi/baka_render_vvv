@@ -1,6 +1,7 @@
 use ash::vk;
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::fs;
 
 use super::super::Vertex;
 use super::GraphicsShaderBackend;
@@ -18,6 +19,7 @@ pub struct PipelineKey {
 }
 pub struct PipelineBackend {
     pipeline_cache: vk::PipelineCache,
+    old_pipeline_cache_size: u64,
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
     pipelines: HashMap<PipelineKey, vk::Pipeline>, //这里不要使用多维数组,因为占用内存很大
@@ -33,6 +35,7 @@ impl PipelineBackend {
                 )
                 .expect("Failed to create pipeline cache")
         };
+        let old_pipeline_cache_size = unsafe { vulkan_device.get_pipeline_cache_data(pipeline_cache).unwrap() }.len() as u64;
         let shader_module = unsafe {
             vulkan_device
                 .create_shader_module(
@@ -46,6 +49,7 @@ impl PipelineBackend {
         let pipeline_layouts_manager = PipelineLayoutsManager::new(vulkan_device);
         PipelineBackend {
             pipeline_cache,
+            old_pipeline_cache_size,
             shader_module,
             pipeline_layouts_manager,
             pipelines: HashMap::new(),
@@ -64,11 +68,10 @@ impl PipelineBackend {
             *pipeline
         } else {
             let pipeline = self.create_pipeline(vulkan_device, &key);
-            self.pipelines.insert(key, pipeline);
             pipeline
         }
     }
-    pub fn create_pipeline(&self, vulkan_device: &ash::Device, key: &PipelineKey) -> vk::Pipeline {
+    pub fn create_pipeline(&mut self, vulkan_device: &ash::Device, key: &PipelineKey) -> vk::Pipeline {
         let _span = tracing::info_span!("create_pipeline").entered();
 
         let vertex_c_string = CString::new(key.vertex).unwrap();
@@ -91,9 +94,9 @@ impl PipelineBackend {
 
         // viewport/scissor 是动态状态，这里只声明数量；pViewports/pScissors 保持 NULL
         // let viewport_state_info = vk::PipelineViewportStateCreateInfo::default()
-            // .viewport_count(1) 
-            // .scissor_count(1)
-            // ;
+        // .viewport_count(1)
+        // .scissor_count(1)
+        // ;
         let rasterizer_info = vk::PipelineRasterizationStateCreateInfo::default()
             .depth_clamp_enable(false)//如果启用，超出近平面和远平面的部分会被夹紧到近平面和远平面上，而不是被丢弃。
             .polygon_mode(vk::PolygonMode::FILL)//填充三角形,而不是只绘制边框或点
@@ -141,13 +144,24 @@ impl PipelineBackend {
             .dynamic_state(&dynamic_state_info)
             .layout(self.pipeline_layouts_manager.get_pipeline_layout(key.descriptor_set_layouts))
             .push_next(&mut pipeline_rendering_create_info);
-        //这里应该创建管线,并返回管线句柄
-        unsafe {
+        let pipeline = unsafe {
             vulkan_device
                 .create_graphics_pipelines(self.pipeline_cache, &[pipeline_info], None)
-                .expect("Failed to create graphics pipeline")[0]
+                .expect("Failed to create graphics pipeline")
+        }[0];
+
+        self.pipelines.insert(key.clone(), pipeline);
+        self.write_pipeline_cache(vulkan_device);
+        pipeline
+    }
+    fn write_pipeline_cache(&mut self, vulkan_device: &ash::Device) {
+        let cache_data = unsafe { vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
+        if (cache_data.len() as u64).abs_diff(self.old_pipeline_cache_size) > 4 * 1024 * 1024 {
+            fs::write(PIPELINE_CACHE_PATH, &cache_data).expect("Failed to write pipeline cache");
+            self.old_pipeline_cache_size = cache_data.len() as u64;
         }
     }
+
 }
 impl<'a> GraphicsShaderBackend for PipelineBackend {
     fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSet) -> Box<[vk::DescriptorSetLayout]> {
