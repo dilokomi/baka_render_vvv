@@ -91,12 +91,15 @@ impl PipelineBackend {
         let vertex_input_info = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&binding_descriptions)
             .vertex_attribute_descriptions(&attribute_descriptions);
-
-        // viewport/scissor 是动态状态，这里只声明数量；pViewports/pScissors 保持 NULL
-        // let viewport_state_info = vk::PipelineViewportStateCreateInfo::default()
+        let input_assembly_info = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST)//虽然是动态状态但是还是需要指定,因为只允许动态同一种拓扑类别
+            // .primitive_restart_enable(false)
+            ; 
+        // 不用eds3的话仍然需要传入一个空结构体
+        let viewport_state_info = vk::PipelineViewportStateCreateInfo::default()
         // .viewport_count(1)
         // .scissor_count(1)
-        // ;
+        ;
         let rasterizer_info = vk::PipelineRasterizationStateCreateInfo::default()
             .depth_clamp_enable(false)//如果启用，超出近平面和远平面的部分会被夹紧到近平面和远平面上，而不是被丢弃。
             .polygon_mode(vk::PolygonMode::FILL)//填充三角形,而不是只绘制边框或点
@@ -137,7 +140,8 @@ impl PipelineBackend {
         let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&shader_stages)
             .vertex_input_state(&vertex_input_info)
-            // .viewport_state(&viewport_state_info)
+            .input_assembly_state(&input_assembly_info)
+            .viewport_state(&viewport_state_info)
             .rasterization_state(&rasterizer_info)
             .multisample_state(&multisampling_info)
             .color_blend_state(&color_blend_info)
