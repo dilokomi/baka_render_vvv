@@ -16,15 +16,13 @@ use super::{INDICES, VERTEXS};
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
-
 bitflags! {
     #[derive(Debug)]
     pub struct RenderFeatures: u64 {
         const ColorSpace            = 1<<0;
         const HDRMetadata           = 1<<1;
         const ColorSpaceSCRGB       = 1<<2;
-        const ShaderObjectExtension = 1<<3;
-        const ShaderObject          = 1<<4;//如果ShaderObject是支持的,ShaderObjectExtension必然支持,只需要检查这一处
+        const ShaderObject          = 1<<4;
     }
 }
 pub struct Vertex {
@@ -398,9 +396,7 @@ impl BakaRender {
                     // .shader_draw_parameters(true)
                     ;
                     let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
-                    let mut supported13 = vk::PhysicalDeviceVulkan13Features::default()
-                        .dynamic_rendering(true)
-                        .synchronization2(true);
+                    let mut supported13 = vk::PhysicalDeviceVulkan13Features::default();
 
                     let mut supported2 = vk::PhysicalDeviceFeatures2::default()
                         .push_next(&mut supported11)
@@ -423,13 +419,20 @@ impl BakaRender {
             })
             .expect("failed to find a suitable GPU!");
         {
-            let mut supported_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default() //
-                .shader_object(true);
+            let available_extensions = unsafe {
+                vulkan_instance
+                    .enumerate_device_extension_properties(physical_device)
+                    .expect("failed to enumerate device extension properties")
+            };
+            let mut supported_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
             let mut supported2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported_shader_object);
             unsafe {
                 vulkan_instance.get_physical_device_features2(physical_device, &mut supported2);
             }
-            if supported_shader_object.shader_object == vk::TRUE {
+            //extension和feature都要支持
+            if Self::has_extension(&available_extensions, vk::EXT_SHADER_OBJECT_NAME)
+                && supported_shader_object.shader_object == vk::TRUE
+            {
                 render_features.insert(RenderFeatures::ShaderObject);
             }
         }
@@ -525,7 +528,6 @@ impl BakaRender {
         }
         if Self::has_extension(&device_extensions, vk::EXT_SHADER_OBJECT_NAME) {
             extensions.push(vk::EXT_SHADER_OBJECT_NAME);
-            render_features.insert(RenderFeatures::ShaderObjectExtension);
         }
         let extension_ptrs: Vec<*const i8> = extensions.iter().map(|s| s.as_ptr()).collect();
         let priorities = [1.0f32];
@@ -550,7 +552,8 @@ impl BakaRender {
         //上面是必须的features,下面是可选的
         let mut features_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default() //
             .shader_object(true);
-        if render_features.contains(RenderFeatures::ShaderObjectExtension) {
+        
+        if render_features.contains(RenderFeatures::ShaderObject) {
             features2 = features2.push_next(&mut features_shader_object);
         }
 
@@ -1146,7 +1149,7 @@ impl BakaRender {
             .color_attachments(&attachment_infos);
         unsafe {
             device.cmd_begin_rendering(command_buffer, &rendering_info);
-            
+
             let fragment_entry = if self.render_features.contains(RenderFeatures::ColorSpaceSCRGB) {
                 "fragMain"
             } else {
