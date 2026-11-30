@@ -9,13 +9,13 @@ pub enum DescriptorSetLayoutId {
 }
 #[repr(usize)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount,EnumIter)]
-pub enum PipelineDescriptorSet {
+pub enum PipelineDescriptorSetId {
     Mesh,
 }
 
 pub struct PipelineLayoutsManager {
     descriptor_set_layouts: [vk::DescriptorSetLayout;DescriptorSetLayoutId::COUNT],
-    pipeline_layouts: [vk::PipelineLayout;PipelineDescriptorSet::COUNT],
+    pipeline_layouts: [vk::PipelineLayout;PipelineDescriptorSetId::COUNT],
 }
 
 impl PipelineLayoutsManager {
@@ -33,8 +33,8 @@ impl PipelineLayoutsManager {
                 .expect("Failed to create descriptor set layout")
         };
         let descriptor_set_layouts = [camera_layout];
-        let mut iter = PipelineDescriptorSet::iter();
-        let pipeline_layouts: [vk::PipelineLayout; PipelineDescriptorSet::COUNT] = std::array::from_fn(|i| {
+        let mut iter = PipelineDescriptorSetId::iter();
+        let pipeline_layouts: [vk::PipelineLayout; PipelineDescriptorSetId::COUNT] = std::array::from_fn(|_| {
             let id = iter.next().unwrap();
             unsafe {
                 vulkan_device
@@ -51,17 +51,17 @@ impl PipelineLayoutsManager {
             pipeline_layouts,
         }
     }
-    fn _get_descriptor_set_layouts(descriptor_set_layouts: &[vk::DescriptorSetLayout], id: PipelineDescriptorSet) -> Box<[vk::DescriptorSetLayout]> {
+    fn _get_descriptor_set_layouts(descriptor_set_layouts: &[vk::DescriptorSetLayout], id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]> {
         const MESH: &[DescriptorSetLayoutId] = &[DescriptorSetLayoutId::Camera];
         let id_vec = match id {
-            PipelineDescriptorSet::Mesh => MESH,
+            PipelineDescriptorSetId::Mesh => MESH,
         };
         id_vec.iter().map(|i| descriptor_set_layouts[*i as usize]).collect()
     }
-    pub fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSet) -> Box<[vk::DescriptorSetLayout]>{
+    pub fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]>{
         Self::_get_descriptor_set_layouts(&self.descriptor_set_layouts, id)
     }
-    pub fn get_pipeline_layout(&self, id: PipelineDescriptorSet) -> vk::PipelineLayout {
+    pub fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.pipeline_layouts[id as usize]
     }
 }

@@ -4,14 +4,14 @@ use glam::{Mat4, Vec2, Vec3, camera::rh};
 use half::{f16, vec::HalfFloatVecExt};
 use image::DynamicImage;
 use sdl3::{VideoSubsystem, properties::Getter};
-use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::{ffi::CString, mem::offset_of, time};
 
 use tracing::info;
 
-use crate::vulkan::graphics_shader_backend::choose_backend;
+use crate::vulkan::graphics_shader_backend::{FragmentShader, VertexShader, choose_backend};
 
-use super::graphics_shader_backend::{GraphicsShaderBackend, PipelineDescriptorSet, PipelineKey};
+use super::graphics_shader_backend::{GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey};
 use super::{INDICES, VERTEXS};
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
@@ -70,7 +70,7 @@ pub struct BakaRender {
     vulkan_physical_device: ash::vk::PhysicalDevice,
     surface_loader: ash::khr::surface::Instance,
     vulkan_surface: ash::vk::SurfaceKHR,
-    queue_family_index: u32,
+    // queue_family_index: u32,
     vulkan_device: ash::Device,
     hdr_metadata_loader: Option<ash::ext::hdr_metadata::Device>,
     queue: vk::Queue, //可能存在渲染和呈现并不是同一个队列族,但是等遇到了再写适配(
@@ -205,25 +205,25 @@ impl BakaRender {
                 )
                 .expect("Failed to create command pool")
         };
-        let (vertex_buffer, vertex_buffer_memory) = Self::create_vertex_buffer(
+        let (vertex_buffer, _vertex_buffer_memory) = Self::create_vertex_buffer(
             &vulkan_instance,
             &vulkan_device,
             vulkan_physical_device,
             &command_pool,
             &queue,
         );
-        let (index_buffer, index_buffer_memory) = Self::create_index_buffer(
+        let (index_buffer, _index_buffer_memory) = Self::create_index_buffer(
             &vulkan_instance,
             &vulkan_device,
             vulkan_physical_device,
             &command_pool,
             &queue,
         );
-        let (uniform_buffers, uniform_buffers_memory, uniform_buffers_mapped) =
+        let (uniform_buffers, _uniform_buffers_memory, uniform_buffers_mapped) =
             Self::create_uniform_buffers(&vulkan_instance, &vulkan_device, vulkan_physical_device);
         let descriptor_pool = Self::create_descriptor_pool(&vulkan_device);
         let descriptor_sets = Self::create_descriptor_sets(
-            &shader_backend.get_descriptor_set_layouts(PipelineDescriptorSet::Mesh),
+            &shader_backend.get_descriptor_set_layouts(PipelineDescriptorSetId::Mesh),
             &descriptor_pool,
             &vulkan_device,
             &uniform_buffers,
@@ -251,7 +251,7 @@ impl BakaRender {
             vulkan_physical_device,
             surface_loader,
             vulkan_surface,
-            queue_family_index,
+            // queue_family_index,
             vulkan_device,
             hdr_metadata_loader,
             queue,
@@ -552,7 +552,7 @@ impl BakaRender {
         //上面是必须的features,下面是可选的
         let mut features_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default() //
             .shader_object(true);
-        
+
         if render_features.contains(RenderFeatures::ShaderObject) {
             features2 = features2.push_next(&mut features_shader_object);
         }
@@ -827,7 +827,7 @@ impl BakaRender {
         }
         panic!("Failed to find suitable memory type");
     }
-    fn create_buffer(
+    fn _create_buffer(
         instance: &ash::Instance,
         vulkan_device: &ash::Device,
         physical_device: vk::PhysicalDevice,
@@ -852,6 +852,19 @@ impl BakaRender {
         let buffer_memory = unsafe { vulkan_device.allocate_memory(&alloc_info, None)? };
         unsafe { vulkan_device.bind_buffer_memory(buffer, buffer_memory, 0)? };
         Ok((buffer, buffer_memory))
+    }
+    fn create_buffer(&self,
+        size: vk::DeviceSize,
+        usage: vk::BufferUsageFlags,
+        properties: vk::MemoryPropertyFlags,)-> Result<(vk::Buffer, vk::DeviceMemory), vk::Result>{
+        Self::_create_buffer(
+            &self.vulkan_instance,
+            &self.vulkan_device,
+            self.vulkan_physical_device,
+            size,
+            usage,
+            properties,
+        )
     }
     fn copy_buffer(
         vulkan_device: &ash::Device,
@@ -906,7 +919,7 @@ impl BakaRender {
         submit_queue: &vk::Queue,
     ) -> (vk::Buffer, vk::DeviceMemory) {
         let buffer_size = (std::mem::size_of::<Vertex>() * VERTEXS.len()) as vk::DeviceSize;
-        let (staging_buffer, staging_buffer_memory) = Self::create_buffer(
+        let (staging_buffer, staging_buffer_memory) = Self::_create_buffer(
             instance,
             vulkan_device,
             physical_device,
@@ -924,7 +937,7 @@ impl BakaRender {
             data.copy_from_nonoverlapping(VERTEXS.as_ptr(), VERTEXS.len());
             vulkan_device.unmap_memory(staging_buffer_memory);
         }
-        let (vertex_buffer, vertex_buffer_memory) = Self::create_buffer(
+        let (vertex_buffer, vertex_buffer_memory) = Self::_create_buffer(
             instance,
             vulkan_device,
             physical_device,
@@ -955,7 +968,7 @@ impl BakaRender {
         submit_queue: &vk::Queue,
     ) -> (vk::Buffer, vk::DeviceMemory) {
         let buffer_size = (std::mem::size_of::<u16>() * INDICES.len()) as vk::DeviceSize;
-        let (staging_buffer, staging_buffer_memory) = Self::create_buffer(
+        let (staging_buffer, staging_buffer_memory) = Self::_create_buffer(
             instance,
             vulkan_device,
             physical_device,
@@ -973,7 +986,7 @@ impl BakaRender {
             data.copy_from_nonoverlapping(INDICES.as_ptr(), INDICES.len());
             vulkan_device.unmap_memory(staging_buffer_memory);
         }
-        let (index_buffer, index_buffer_memory) = Self::create_buffer(
+        let (index_buffer, index_buffer_memory) = Self::_create_buffer(
             instance,
             vulkan_device,
             physical_device,
@@ -1010,7 +1023,7 @@ impl BakaRender {
         let mut uniform_buffers_mapped = [std::ptr::null_mut(); MAX_FRAMES_IN_FLIGHT];
         for i in 0..MAX_FRAMES_IN_FLIGHT {
             let buffer_size = std::mem::size_of::<UniformBufferObject>() as vk::DeviceSize;
-            let (buffer, buffer_memory) = Self::create_buffer(
+            let (buffer, buffer_memory) = Self::_create_buffer(
                 instance,
                 vulkan_device,
                 physical_device,
@@ -1086,7 +1099,7 @@ impl BakaRender {
     fn create_texture_image(&self, image_path: &str) {
         let image = image::open(image_path).unwrap_or_default();
         //大于f16的格式会被缩限到f16
-        let (image_format, u8vec, f16vec) = match image {
+        let (_image_format, u8vec, f16vec) = match image {
             DynamicImage::ImageRgb16(_)
             | DynamicImage::ImageRgba16(_)
             | DynamicImage::ImageRgb32F(_)
@@ -1097,10 +1110,7 @@ impl BakaRender {
             ),
             _ => (vk::Format::R8G8B8A8_SRGB, image.to_rgba8().into_raw(), vec![]),
         };
-        let (staging_buffer, staging_buffer_memory) = Self::create_buffer(
-            &self.vulkan_instance,
-            &self.vulkan_device,
-            self.vulkan_physical_device,
+        let (_staging_buffer, _staging_buffer_memory) = self.create_buffer(
             (u8vec.len() * std::mem::size_of::<u8>() + f16vec.len() * std::mem::size_of::<f16>()) as vk::DeviceSize,
             vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
@@ -1150,15 +1160,15 @@ impl BakaRender {
         unsafe {
             device.cmd_begin_rendering(command_buffer, &rendering_info);
 
-            let fragment_entry = if self.render_features.contains(RenderFeatures::ColorSpaceSCRGB) {
-                "fragMain"
+            let fragment = if self.render_features.contains(RenderFeatures::ColorSpaceSCRGB) {
+                FragmentShader::fragMain
             } else {
-                "fragMainSdr"
+                FragmentShader::fragMainSdr
             };
             let pipelinekey = PipelineKey {
-                vertex: "vertMain",
-                fragment: fragment_entry,
-                descriptor_set_layouts: PipelineDescriptorSet::Mesh,
+                vertex: VertexShader::vertMain,
+                fragment,
+                descriptor_set_layouts: PipelineDescriptorSetId::Mesh,
                 color_formats: Box::new([self.swapchain_format.format]),
             };
             self.shader_backend
@@ -1207,7 +1217,7 @@ impl BakaRender {
             device.cmd_bind_descriptor_sets(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.shader_backend.get_pipeline_layout(PipelineDescriptorSet::Mesh),
+                self.shader_backend.get_pipeline_layout(PipelineDescriptorSetId::Mesh),
                 0,
                 &self.descriptor_sets[self.frame_index],
                 &[],
@@ -1351,7 +1361,7 @@ impl BakaRender {
             self.recreate_swapchain();
         }
     }
-    pub fn recreate_swapchain(&mut self) {
+    fn recreate_swapchain(&mut self) {
         let _span = tracing::info_span!("vulkan recreate_swapchain").entered();
         if !self.should_render() {
             self.swapchain_needs_recreate = true;
@@ -1443,7 +1453,7 @@ impl BakaRender {
     pub fn request_swapchain_recreate(&mut self) {
         self.swapchain_needs_recreate = true;
     }
-    pub fn get_render_features(&self) -> &RenderFeatures {
+    pub fn _get_render_features(&self) -> &RenderFeatures {
         &self.render_features
     }
     pub fn should_render(&self) -> bool {
