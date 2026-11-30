@@ -4,12 +4,12 @@ use std::ffi::CString;
 use std::fs;
 
 use super::super::Vertex;
+use super::FragmentShader;
 use super::GraphicsShaderBackend;
 use super::PIPELINE_CACHE_PATH;
 use super::PipelineDescriptorSetId;
 use super::PipelineLayoutsManager;
 use super::VertexShader;
-use super::FragmentShader;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 
@@ -21,7 +21,8 @@ pub struct PipelineKey {
 }
 pub struct PipelineBackend {
     pipeline_cache: vk::PipelineCache,
-    old_pipeline_cache_size: u64,
+    old_pipeline_cache_size: u64, //有效数据大小而不是文件大小,因为管线缓存文件可能会过时
+    old_pipelines_size: usize,
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
     pipelines: HashMap<PipelineKey, vk::Pipeline>, //这里不要使用多维数组,因为占用内存很大
@@ -38,6 +39,7 @@ impl PipelineBackend {
                 .expect("Failed to create pipeline cache")
         };
         let old_pipeline_cache_size = unsafe { vulkan_device.get_pipeline_cache_data(pipeline_cache).unwrap() }.len() as u64;
+        let old_pipelines_size = 0;
         let shader_module = unsafe {
             vulkan_device
                 .create_shader_module(
@@ -52,6 +54,7 @@ impl PipelineBackend {
         PipelineBackend {
             pipeline_cache,
             old_pipeline_cache_size,
+            old_pipelines_size,
             shader_module,
             pipeline_layouts_manager,
             pipelines: HashMap::new(),
@@ -96,7 +99,7 @@ impl PipelineBackend {
         let input_assembly_info = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST)//虽然是动态状态但是还是需要指定,因为只允许动态同一种拓扑类别
             // .primitive_restart_enable(false)
-            ; 
+            ;
         // 不用eds3的话仍然需要传入一个空结构体
         let viewport_state_info = vk::PipelineViewportStateCreateInfo::default()
         // .viewport_count(1)
@@ -157,17 +160,19 @@ impl PipelineBackend {
         }[0];
 
         self.pipelines.insert(key.clone(), pipeline);
-        self.write_pipeline_cache(vulkan_device);
+        self.try_write_pipeline_cache(vulkan_device);
         pipeline
     }
-    fn write_pipeline_cache(&mut self, vulkan_device: &ash::Device) {
-        let cache_data = unsafe { vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
-        if (cache_data.len() as u64).abs_diff(self.old_pipeline_cache_size) > 4 * 1024 * 1024 {
-            fs::write(PIPELINE_CACHE_PATH, &cache_data).expect("Failed to write pipeline cache");
-            self.old_pipeline_cache_size = cache_data.len() as u64;
+    fn try_write_pipeline_cache(&mut self, vulkan_device: &ash::Device) {
+        if self.pipelines.len() - self.old_pipelines_size > 16 {
+            let cache_data = unsafe { vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
+            if (cache_data.len() as u64).abs_diff(self.old_pipeline_cache_size) > 4 * 1024 * 1024 {
+                fs::write(PIPELINE_CACHE_PATH, &cache_data).expect("Failed to write pipeline cache");
+                self.old_pipeline_cache_size = cache_data.len() as u64;
+                self.old_pipelines_size = self.pipelines.len();
+            }
         }
     }
-
 }
 impl<'a> GraphicsShaderBackend for PipelineBackend {
     fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]> {
