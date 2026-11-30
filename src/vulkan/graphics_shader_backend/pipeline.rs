@@ -2,6 +2,10 @@ use ash::vk;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
+use tokio::task;
+
+use crate::vulkan::graphics_shader_backend::pipeline;
+use crate::vulkan::graphics_shader_backend::pipeline_layouts_manager;
 
 use super::super::Vertex;
 use super::FragmentShader;
@@ -72,22 +76,27 @@ impl PipelineBackend {
         if let Some(pipeline) = self.pipelines.get(&key) {
             *pipeline
         } else {
-            let pipeline = self.create_pipeline(vulkan_device, &key);
-            pipeline
+            task::block_in_place(|| tokio::runtime::Handle::current().block_on(self.create_pipeline(vulkan_device, &key)))
         }
     }
-    pub fn create_pipeline(&mut self, vulkan_device: &ash::Device, key: &PipelineKey) -> vk::Pipeline {
+    pub async fn create_pipeline(
+        vulkan_device: &ash::Device,
+        pipeline_cache: vk::PipelineCache,
+        shader_module: vk::ShaderModule,
+        pipeline_layout: vk::PipelineLayout,
+        key: &PipelineKey,
+    ) -> vk::Pipeline {
         let _span = tracing::info_span!("create_pipeline").entered();
 
         let vertex_c_string = CString::new(<&'static str>::from(key.vertex)).unwrap();
         let fragment_c_string = CString::new(<&'static str>::from(key.fragment)).unwrap();
         let vert_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
-            .module(self.shader_module)
+            .module(shader_module)
             .name(vertex_c_string.as_c_str());
         let frag_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(self.shader_module)
+            .module(shader_module)
             .name(fragment_c_string.as_c_str());
         let shader_stages = [vert_shader_stage_info, frag_shader_stage_info];
 
@@ -151,16 +160,13 @@ impl PipelineBackend {
             .multisample_state(&multisampling_info)
             .color_blend_state(&color_blend_info)
             .dynamic_state(&dynamic_state_info)
-            .layout(self.pipeline_layouts_manager.get_pipeline_layout(key.descriptor_set_layouts))
+            .layout(pipeline_layout)
             .push_next(&mut pipeline_rendering_create_info);
         let pipeline = unsafe {
             vulkan_device
-                .create_graphics_pipelines(self.pipeline_cache, &[pipeline_info], None)
+                .create_graphics_pipelines(pipeline_cache, &[pipeline_info], None)
                 .expect("Failed to create graphics pipeline")
         }[0];
-
-        self.pipelines.insert(key.clone(), pipeline);
-        self.try_write_pipeline_cache(vulkan_device);
         pipeline
     }
     fn try_write_pipeline_cache(&mut self, vulkan_device: &ash::Device) {

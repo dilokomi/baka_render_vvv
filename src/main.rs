@@ -10,8 +10,8 @@ use vulkan::render::BakaRender;
 /// 保存主窗口的地址，供 panic 钩子作为弹窗的父窗口使用。
 static WINDOW: OnceLock<usize> = OnceLock::new();
 static PANIC_MESSAGE: OnceLock<String> = OnceLock::new();
-
-fn main() {
+#[tokio::main]
+async fn main() {
     let file = File::create("app.log").unwrap();
     let (file_out, _guard) = tracing_appender::non_blocking(file);
     let stdout_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stdout);
