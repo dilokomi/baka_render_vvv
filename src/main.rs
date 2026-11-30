@@ -111,8 +111,12 @@ fn handle_event(event: Event, render: &mut BakaRender) -> bool {
                 render.request_swapchain_recreate();
             }
             sdl3::event::WindowEvent::Moved(_, _) => {
-                render.window_moved(); //不知道为什么sdl3::event::WindowEvent::DisplayChanged用不了
+                render.window_moved();
             }
+            // //TODO: 等https://github.com/vhspace/sdl3-rs/pull/535 合并发版才能用
+            // sdl3::event::WindowEvent::DisplayChanged(id) => {
+            //     render.request_swapchain_recreate();
+            // }
             _ => {}
         },
         Event::Quit { .. } => return false,

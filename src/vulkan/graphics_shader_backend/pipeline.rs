@@ -6,15 +6,17 @@ use std::fs;
 use super::super::Vertex;
 use super::GraphicsShaderBackend;
 use super::PIPELINE_CACHE_PATH;
-use super::PipelineDescriptorSet;
+use super::PipelineDescriptorSetId;
 use super::PipelineLayoutsManager;
+use super::VertexShader;
+use super::FragmentShader;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 
 pub struct PipelineKey {
-    pub vertex: &'static str,
-    pub fragment: &'static str,
-    pub descriptor_set_layouts: PipelineDescriptorSet,
+    pub vertex: VertexShader,
+    pub fragment: FragmentShader,
+    pub descriptor_set_layouts: PipelineDescriptorSetId,
     pub color_formats: Box<[vk::Format]>, //运行时长度的数组不能clone,所以要box
 }
 pub struct PipelineBackend {
@@ -74,8 +76,8 @@ impl PipelineBackend {
     pub fn create_pipeline(&mut self, vulkan_device: &ash::Device, key: &PipelineKey) -> vk::Pipeline {
         let _span = tracing::info_span!("create_pipeline").entered();
 
-        let vertex_c_string = CString::new(key.vertex).unwrap();
-        let fragment_c_string = CString::new(key.fragment).unwrap();
+        let vertex_c_string = CString::new(<&'static str>::from(key.vertex)).unwrap();
+        let fragment_c_string = CString::new(<&'static str>::from(key.fragment)).unwrap();
         let vert_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(self.shader_module)
@@ -168,10 +170,10 @@ impl PipelineBackend {
 
 }
 impl<'a> GraphicsShaderBackend for PipelineBackend {
-    fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSet) -> Box<[vk::DescriptorSetLayout]> {
+    fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]> {
         self.pipeline_layouts_manager.get_descriptor_set_layouts(id)
     }
-    fn get_pipeline_layout(&self, id: PipelineDescriptorSet) -> vk::PipelineLayout {
+    fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.pipeline_layouts_manager.get_pipeline_layout(id)
     }
     fn bind_shader(
@@ -191,9 +193,6 @@ impl<'a> GraphicsShaderBackend for PipelineBackend {
                 self.get_or_create_pipeline(vulkan_device, shader_key),
             )
         };
-    }
-    fn draw(&mut self, cmd: vk::CommandBuffer) {
-        unimplemented!()
     }
 }
 struct ShaderObjectBackend {}
