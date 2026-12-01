@@ -32,6 +32,8 @@ pub trait GraphicsShaderBackend {
         shader_key: Option<pipeline::PipelineKey>,
     );
 
+    ///销毁后端持有的所有Vulkan对象,必须在`destroy_device`之前调用
+    fn destroy(&mut self, vulkan_device: &ash::Device);
 }
 
 pub fn choose_backend(vulkan_device: &ash::Device, _render_features: &RenderFeatures) -> Box<dyn GraphicsShaderBackend> {
