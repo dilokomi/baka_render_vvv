@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ash::vk;
 use strum::{EnumCount, IntoEnumIterator};
 use strum_macros::{EnumCount, EnumIter};
@@ -14,12 +16,13 @@ pub enum PipelineDescriptorSetId {
 }
 
 pub struct PipelineLayoutsManager {
+    vulkan_device: Arc<ash::Device>,
     descriptor_set_layouts: [vk::DescriptorSetLayout;DescriptorSetLayoutId::COUNT],
     pipeline_layouts: [vk::PipelineLayout;PipelineDescriptorSetId::COUNT],
 }
 
 impl PipelineLayoutsManager {
-    pub fn new(vulkan_device: & ash::Device) -> Self {
+    pub fn new(vulkan_device: Arc<ash::Device>) -> Self {
         let camera_layout = unsafe {
             vulkan_device
                 .create_descriptor_set_layout(
@@ -47,6 +50,7 @@ impl PipelineLayoutsManager {
             }
         });
         PipelineLayoutsManager {
+            vulkan_device,
             descriptor_set_layouts,
             pipeline_layouts,
         }
@@ -64,14 +68,13 @@ impl PipelineLayoutsManager {
     pub fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.pipeline_layouts[id as usize]
     }
-    pub fn destroy(&self, vulkan_device: &ash::Device) {
+    pub fn destroy(&self) {
         unsafe {
-            //pipeline layout引用了descriptor set layout,所以先销毁pipeline layout
             for pipeline_layout in self.pipeline_layouts {
-                vulkan_device.destroy_pipeline_layout(pipeline_layout, None);
+                self.vulkan_device.destroy_pipeline_layout(pipeline_layout, None);
             }
             for descriptor_set_layout in self.descriptor_set_layouts {
-                vulkan_device.destroy_descriptor_set_layout(descriptor_set_layout, None);
+                self.vulkan_device.destroy_descriptor_set_layout(descriptor_set_layout, None);
             }
         }
     }

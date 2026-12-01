@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ash::vk;
 
 mod pipeline;
@@ -26,16 +28,13 @@ pub trait GraphicsShaderBackend {
     fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout;
     fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]>;
     fn bind_shader(
-        &mut self,
-        vulkan_device: &ash::Device,
+        &self,
         command_buffer: vk::CommandBuffer,
-        shader_key: Option<pipeline::PipelineKey>,
+        shader_key: pipeline::PipelineKey,
     );
-
-    ///销毁后端持有的所有Vulkan对象,必须在`destroy_device`之前调用
-    fn destroy(&mut self, vulkan_device: &ash::Device);
+    fn destroy(&self);//drop没办法控制销毁顺序
 }
 
-pub fn choose_backend(vulkan_device: &ash::Device, _render_features: &RenderFeatures) -> Box<dyn GraphicsShaderBackend> {
+pub fn choose_backend(vulkan_device: Arc<ash::Device> , _render_features: &RenderFeatures) -> Box<dyn GraphicsShaderBackend> {
     return Box::new(PipelineBackend::new(vulkan_device));
 }
