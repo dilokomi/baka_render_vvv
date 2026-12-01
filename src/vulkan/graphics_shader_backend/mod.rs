@@ -31,7 +31,10 @@ pub trait GraphicsShaderBackend {
         &self,
         command_buffer: vk::CommandBuffer,
         shader_key: pipeline::PipelineKey,
+        frame_index: usize
     );
+    
+    fn release_frame(&self, frame_index: usize);
     fn destroy(&self);//drop没办法控制销毁顺序
 }
 

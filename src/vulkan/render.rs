@@ -15,7 +15,7 @@ use crate::vulkan::graphics_shader_backend::{FragmentShader, VertexShader, choos
 use super::graphics_shader_backend::{GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey};
 use super::{INDICES, VERTEXS};
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
-const MAX_FRAMES_IN_FLIGHT: usize = 2;
+pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
 bitflags! {
     #[derive(Debug)]
@@ -1173,7 +1173,7 @@ impl BakaRender {
                 color_formats: Box::new([self.swapchain_format.format]),
             };
             self.shader_backend
-                .bind_shader( command_buffer, pipelinekey);
+                .bind_shader( command_buffer, pipelinekey, self.frame_index);
             // self.vulkan_device.cmd_bind_pipeline(
             //     self.command_buffers[self.frame_index],
             //     vk::PipelineBindPoint::GRAPHICS,
@@ -1283,7 +1283,7 @@ impl BakaRender {
                 .wait_for_fences(&[self.in_flight_fences[self.frame_index]], true, u64::MAX)
                 .expect("Failed to wait for draw-frame fence");
         };
-
+        self.shader_backend.release_frame(self.frame_index);
         let acquire_next_image = unsafe {
             self.swapchain_loader.acquire_next_image2(
                 &vk::AcquireNextImageInfoKHR::default()

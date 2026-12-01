@@ -1,13 +1,17 @@
 use ash::vk;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::AtomicUsize;
 use tokio::task;
 
 use super::super::Vertex;
+use super::super::render::MAX_FRAMES_IN_FLIGHT;
 use super::FragmentShader;
 use super::GraphicsShaderBackend;
 use super::PIPELINE_CACHE_PATH;
@@ -15,6 +19,15 @@ use super::PipelineDescriptorSetId;
 use super::PipelineLayoutsManager;
 use super::VertexShader;
 
+pub struct Pipeline {
+    pub handle: vk::Pipeline,
+    device: Arc<ash::Device>,
+}
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_pipeline(self.handle, None) };
+    }
+}
 #[derive(Clone, PartialEq, Eq, Hash)]
 
 pub struct PipelineKey {
@@ -30,7 +43,10 @@ pub struct PipelineBackend {
     old_pipelines_size: AtomicUsize,
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
-    pipelines:RwLock<HashMap<PipelineKey, vk::Pipeline>>, //这里不要使用多维数组,因为占用内存很大
+    pipelines: RwLock<HashMap<PipelineKey, Arc<Pipeline>>>,
+    retained: [Mutex<Vec<Arc<Pipeline>>>; MAX_FRAMES_IN_FLIGHT], //优化链接的管线可以替换掉fast链接的管线,存在这里避免释放.
+    compiling: Mutex<HashSet<PipelineKey>>,                      //正在编译的管线集合,编译完成后要移出
+    compile_cv: Condvar,
 }
 
 impl PipelineBackend {
@@ -43,7 +59,8 @@ impl PipelineBackend {
                 )
                 .expect("Failed to create pipeline cache")
         };
-        let old_pipeline_cache_size = AtomicUsize::new(unsafe { vulkan_device.get_pipeline_cache_data(pipeline_cache).unwrap() }.len());
+        let old_pipeline_cache_size =
+            AtomicUsize::new(unsafe { vulkan_device.get_pipeline_cache_data(pipeline_cache).unwrap() }.len());
         let old_pipelines_size = AtomicUsize::new(0);
         let shader_module = unsafe {
             vulkan_device
@@ -64,32 +81,54 @@ impl PipelineBackend {
             shader_module,
             pipeline_layouts_manager,
             pipelines: RwLock::new(HashMap::new()),
+            retained: Default::default(),
+            compiling: Mutex::new(HashSet::new()),
+            compile_cv: Condvar::new(),
         }
     }
 
     //管线尽量提前编译
-    pub fn get_or_create_pipeline(&self, key: PipelineKey) -> vk::Pipeline {
+    pub fn get_or_create_pipeline(&self, key: PipelineKey) -> Arc<Pipeline> {
         if let Some(pipeline) = self.pipelines.read().unwrap().get(&key) {
-            *pipeline
-        } else {
-            let pipeline = Self::create_pipeline(
-                self.vulkan_device.clone(),
-                self.pipeline_cache,
-                self.shader_module,
-                self.pipeline_layouts_manager.get_pipeline_layout(key.descriptor_set_layouts),
-                &key,
-            );
-            self.pipelines.write().unwrap().insert(key, pipeline);
-            pipeline
+            return pipeline.clone();
         }
+        {
+            let mut compiling = self.compiling.lock().unwrap();
+            //这一行添加key
+            if !compiling.insert(key.clone()) {
+                while compiling.contains(&key) {
+                    compiling = self.compile_cv.wait(compiling).unwrap();
+                }
+            }
+        }
+        if let Some(pipeline) = self.pipelines.read().unwrap().get(&key) {
+            self.compiling.lock().unwrap().remove(&key);
+            self.compile_cv.notify_all();
+            return Arc::clone(pipeline);
+        }
+        let pipeline = Self::_create_pipeline(
+            self.vulkan_device.clone(),
+            self.pipeline_cache,
+            self.shader_module,
+            self.pipeline_layouts_manager.get_pipeline_layout(key.descriptor_set_layouts),
+            &key,
+        );
+
+        self.pipelines.write().unwrap().insert(key.clone(), pipeline.clone());
+        self.compiling.lock().unwrap().remove(&key);
+        self.compile_cv.notify_all();
+        self.try_write_pipeline_cache();
+        pipeline
     }
-    pub fn create_pipeline(
+    pub fn create_all_pipelines() {}
+    pub async fn async_create_pipeline() {}
+    fn _create_pipeline(
         vulkan_device: Arc<ash::Device>,
         pipeline_cache: vk::PipelineCache,
         shader_module: vk::ShaderModule,
         pipeline_layout: vk::PipelineLayout,
         key: &PipelineKey,
-    ) -> vk::Pipeline {
+    ) -> Arc<Pipeline> {
         let _span = tracing::info_span!("create_pipeline").entered();
 
         let vertex_c_string = CString::new(<&'static str>::from(key.vertex)).unwrap();
@@ -171,49 +210,57 @@ impl PipelineBackend {
                 .create_graphics_pipelines(pipeline_cache, &[pipeline_info], None)
                 .expect("Failed to create graphics pipeline")
         }[0];
-        pipeline
+        Arc::new(Pipeline {
+            handle: pipeline,
+            device: vulkan_device,
+        })
     }
-    fn try_write_pipeline_cache(&self, vulkan_device: &ash::Device) {
+    fn try_write_pipeline_cache(&self) {
         let pipelines_len = self.pipelines.read().unwrap().len();
         let old_pipelines_size = self.old_pipelines_size.load(std::sync::atomic::Ordering::Relaxed);
+        let old_pipelines_cache_size = self.old_pipeline_cache_size.load(std::sync::atomic::Ordering::Relaxed);
         if pipelines_len - old_pipelines_size > 16 {
-            let cache_data = unsafe { vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
-            if (cache_data.len()).abs_diff(old_pipelines_size) > 4 * 1024 * 1024 {
+            let cache_data = unsafe { self.vulkan_device.get_pipeline_cache_data(self.pipeline_cache).unwrap() };
+            if (cache_data.len()).abs_diff(old_pipelines_cache_size) > 4 * 1024 * 1024 {
                 fs::write(PIPELINE_CACHE_PATH, &cache_data).expect("Failed to write pipeline cache");
-                self.old_pipeline_cache_size.store(cache_data.len(), std::sync::atomic::Ordering::Relaxed);
-                self.old_pipelines_size.store(pipelines_len, std::sync::atomic::Ordering::Relaxed);
+                self.old_pipeline_cache_size
+                    .store(cache_data.len(), std::sync::atomic::Ordering::Relaxed);
+                self.old_pipelines_size
+                    .store(pipelines_len, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
 }
-impl<'a> GraphicsShaderBackend for PipelineBackend {
+impl GraphicsShaderBackend for PipelineBackend {
     fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]> {
         self.pipeline_layouts_manager.get_descriptor_set_layouts(id)
     }
     fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.pipeline_layouts_manager.get_pipeline_layout(id)
     }
-    fn bind_shader(&self, command_buffer: vk::CommandBuffer, shader_key: self::PipelineKey) {
+    fn bind_shader(&self, command_buffer: vk::CommandBuffer, shader_key: self::PipelineKey, frame_index: usize) {
+        let pipeline = self.get_or_create_pipeline(shader_key);
         unsafe {
-            self.vulkan_device.cmd_bind_pipeline(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.get_or_create_pipeline(shader_key),
-            )
+            self.vulkan_device
+                .cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.handle)
         };
+        self.retained[frame_index].lock().unwrap().push(pipeline);
+    }
+
+    fn release_frame(&self, frame_index: usize) {
+        let mut retained = self.retained[frame_index].lock().unwrap();
+        retained.clear();
     }
     fn destroy(&self) {
         unsafe {
             //先销毁管线,再销毁它们引用的pipeline layout
-            for (_, pipeline) in self.pipelines.write().unwrap().drain() {
-                self.vulkan_device.destroy_pipeline(pipeline, None);
-            }
+            self.pipelines.write().unwrap().clear();
+            self.retained.iter().for_each(|mutex| mutex.lock().unwrap().clear());
             self.pipeline_layouts_manager.destroy();
             self.vulkan_device.destroy_shader_module(self.shader_module, None);
             self.vulkan_device.destroy_pipeline_cache(self.pipeline_cache, None);
         }
     }
 }
-
 
 struct ShaderObjectBackend {}
