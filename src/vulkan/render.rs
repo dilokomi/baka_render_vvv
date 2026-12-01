@@ -4,6 +4,7 @@ use glam::{Mat4, Vec2, Vec3, camera::rh};
 use half::{f16, vec::HalfFloatVecExt};
 use image::DynamicImage;
 use sdl3::{VideoSubsystem, properties::Getter};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::{ffi::CString, mem::offset_of, time};
 
@@ -71,7 +72,7 @@ pub struct BakaRender {
     surface_loader: ash::khr::surface::Instance,
     vulkan_surface: ash::vk::SurfaceKHR,
     // queue_family_index: u32,
-    vulkan_device: ash::Device,
+    vulkan_device: Arc<ash::Device>,
     hdr_metadata_loader: Option<ash::ext::hdr_metadata::Device>,
     queue: vk::Queue, //可能存在渲染和呈现并不是同一个队列族,但是等遇到了再写适配(
     // present_queue: vk::Queue,
@@ -146,12 +147,12 @@ impl BakaRender {
         let (vulkan_physical_device, queue_family_index) =
             Self::pick_physical_device(&vulkan_instance, &surface_loader, &vulkan_surface, &mut render_features);
 
-        let vulkan_device = Self::create_logical_device(
+        let vulkan_device = Arc::new(Self::create_logical_device(
             &vulkan_instance,
             vulkan_physical_device,
             queue_family_index,
             &mut render_features,
-        );
+        ));
         let hdr_metadata_loader = render_features
             .contains(RenderFeatures::HDRMetadata)
             .then(|| ash::ext::hdr_metadata::Device::new(&vulkan_instance, &vulkan_device));
@@ -193,7 +194,7 @@ impl BakaRender {
                 .expect("Failed to get swapchain images")
         };
         let swapchain_image_views = Self::create_swapchain_image_views(&vulkan_device, &swapchain_format, &swapchain_images);
-        let shader_backend = choose_backend(&vulkan_device, &render_features);
+        let shader_backend = choose_backend(vulkan_device.clone(), &render_features);
 
         let command_pool = unsafe {
             vulkan_device
@@ -1172,7 +1173,7 @@ impl BakaRender {
                 color_formats: Box::new([self.swapchain_format.format]),
             };
             self.shader_backend
-                .bind_shader(&self.vulkan_device, command_buffer, Some(pipelinekey));
+                .bind_shader( command_buffer, pipelinekey);
             // self.vulkan_device.cmd_bind_pipeline(
             //     self.command_buffers[self.frame_index],
             //     vk::PipelineBindPoint::GRAPHICS,
@@ -1490,7 +1491,7 @@ impl Drop for BakaRender {
             self.vulkan_device.destroy_descriptor_pool(self.descriptor_pool, None);
 
             //管线、pipeline layout、descriptor set layout、shader module、管线缓存
-            self.shader_backend.destroy(&self.vulkan_device);
+            self.shader_backend.destroy();
 
             //缓冲区:映射过的内存要先解除映射才能释放
             for i in 0..MAX_FRAMES_IN_FLIGHT {
