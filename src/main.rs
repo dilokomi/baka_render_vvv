@@ -1,5 +1,5 @@
 use std::{collections::VecDeque, fs::File, sync::OnceLock, time};
-
+use std::sync::atomic::AtomicBool;
 use ash::vk::{self};
 use sdl3::{event::Event, messagebox, video::Window};
 use tracing::info;
@@ -9,7 +9,7 @@ use vulkan::render::BakaRender;
 
 /// 保存主窗口的地址，供 panic 钩子作为弹窗的父窗口使用。
 static WINDOW: OnceLock<usize> = OnceLock::new();
-static PANIC_MESSAGE: OnceLock<String> = OnceLock::new();
+static PANICKED: AtomicBool = AtomicBool::new(false);//标记是否已经发生过 panic,防止多次弹窗
 #[tokio::main]
 async fn main() {
     let file = File::create("app.log").unwrap();
@@ -18,14 +18,19 @@ async fn main() {
     let file_layer = tracing_subscriber::fmt::layer().with_writer(file_out);
     tracing_subscriber::registry().with(stdout_layer).with(file_layer).init();
     std::panic::set_hook(Box::new(|e| {
+        let msg = format!("panic at {e}\nbacktrace:\n{}", std::backtrace::Backtrace::force_capture());
         //自定义钩子会顶掉默认的 panic 打印，所以这里要自己把原因写出来
-        tracing::error!("panic at {e}");
-        if PANIC_MESSAGE.set(e.to_string()).is_ok() {
+        eprintln!("{msg}");    
+        //因为后面是std::process::abort(),non_blocking日志会导致可能没来得及写盘
+        let _ = std::fs::OpenOptions::new().append(true).open("app.log")
+        .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+        if !PANICKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             //只在第一次panic时显示弹窗
             //窗口还没创建时是 `None`，此时弹窗退化成没有父窗口。
             let window = WINDOW.get().map(|addr| unsafe { &*(*addr as *const Window) });
             let _ = messagebox::show_simple_message_box(messagebox::MessageBoxFlag::ERROR, "error", &e.to_string(), window);
         }
+        std::process::abort();//线程panic默认不会终止整个进程
     }));
     let sdl_context = sdl3::init().unwrap();
     let video_subsystem = sdl_context.video().unwrap();

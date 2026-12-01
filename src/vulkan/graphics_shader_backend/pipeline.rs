@@ -76,7 +76,15 @@ impl PipelineBackend {
         if let Some(pipeline) = self.pipelines.get(&key) {
             *pipeline
         } else {
-            task::block_in_place(|| tokio::runtime::Handle::current().block_on(self.create_pipeline(vulkan_device, &key)))
+            task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(Self::create_pipeline(
+                    vulkan_device,
+                    self.pipeline_cache,
+                    self.shader_module,
+                    self.pipeline_layouts_manager.get_pipeline_layout(key.descriptor_set_layouts),
+                    &key,
+                ))
+            })
         }
     }
     pub async fn create_pipeline(

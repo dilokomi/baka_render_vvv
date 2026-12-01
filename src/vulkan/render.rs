@@ -1468,3 +1468,25 @@ impl BakaRender {
         width > 0 && height > 0
     }
 }
+impl Drop for BakaRender {
+    fn drop(&mut self) {
+        for render_finished_semaphore in &self.render_finished_semaphores {
+            unsafe { self.vulkan_device.destroy_semaphore(*render_finished_semaphore, None) };
+        }
+        for present_complete_semaphore in &self.present_complete_semaphores {
+            unsafe { self.vulkan_device.destroy_semaphore(*present_complete_semaphore, None) };
+        }
+        for in_flight_fence in &self.in_flight_fences {
+            unsafe { self.vulkan_device.destroy_fence(*in_flight_fence, None) };
+        }
+        for image_view in &self.swapchain_image_views {
+            unsafe { self.vulkan_device.destroy_image_view(*image_view, None) };
+        }
+
+        unsafe {
+            self.surface_loader.destroy_surface(self.vulkan_surface, None);
+            self.vulkan_device.destroy_device(None);
+            self.vulkan_instance.destroy_instance(None);
+        }
+    }
+}
