@@ -64,4 +64,15 @@ impl PipelineLayoutsManager {
     pub fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.pipeline_layouts[id as usize]
     }
+    pub fn destroy(&self, vulkan_device: &ash::Device) {
+        unsafe {
+            //pipeline layout引用了descriptor set layout,所以先销毁pipeline layout
+            for pipeline_layout in self.pipeline_layouts {
+                vulkan_device.destroy_pipeline_layout(pipeline_layout, None);
+            }
+            for descriptor_set_layout in self.descriptor_set_layouts {
+                vulkan_device.destroy_descriptor_set_layout(descriptor_set_layout, None);
+            }
+        }
+    }
 }

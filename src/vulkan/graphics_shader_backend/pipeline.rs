@@ -65,18 +65,12 @@ impl PipelineBackend {
         }
     }
 
-    //main着色器调用这个显示"编译着色器"界面,其他管线尽量提前编译
+    //管线尽量提前编译
     pub fn get_or_create_pipeline(&mut self, vulkan_device: &ash::Device, key: PipelineKey) -> vk::Pipeline {
-        let key = PipelineKey {
-            vertex: key.vertex,
-            fragment: key.fragment,
-            descriptor_set_layouts: key.descriptor_set_layouts,
-            color_formats: key.color_formats,
-        };
         if let Some(pipeline) = self.pipelines.get(&key) {
             *pipeline
         } else {
-            task::block_in_place(|| {
+            let pipeline = task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(Self::create_pipeline(
                     vulkan_device,
                     self.pipeline_cache,
@@ -84,7 +78,9 @@ impl PipelineBackend {
                     self.pipeline_layouts_manager.get_pipeline_layout(key.descriptor_set_layouts),
                     &key,
                 ))
-            })
+            });
+            self.pipelines.insert(key, pipeline);
+            pipeline
         }
     }
     pub async fn create_pipeline(
@@ -212,6 +208,17 @@ impl<'a> GraphicsShaderBackend for PipelineBackend {
                 self.get_or_create_pipeline(vulkan_device, shader_key),
             )
         };
+    }
+    fn destroy(&mut self, vulkan_device: &ash::Device) {
+        unsafe {
+            //先销毁管线,再销毁它们引用的pipeline layout
+            for (_, pipeline) in self.pipelines.drain() {
+                vulkan_device.destroy_pipeline(pipeline, None);
+            }
+            self.pipeline_layouts_manager.destroy(vulkan_device);
+            vulkan_device.destroy_shader_module(self.shader_module, None);
+            vulkan_device.destroy_pipeline_cache(self.pipeline_cache, None);
+        }
     }
 }
 struct ShaderObjectBackend {}

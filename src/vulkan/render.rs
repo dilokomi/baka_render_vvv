@@ -85,16 +85,16 @@ pub struct BakaRender {
     // descriptor_set_layout: vk::DescriptorSetLayout,
     shader_backend: Box<dyn GraphicsShaderBackend>,
 
-    // command_pool: vk::CommandPool,
+    command_pool: vk::CommandPool,
     vertex_buffer: vk::Buffer,
-    // vertex_buffer_memory: vk::DeviceMemory,
+    vertex_buffer_memory: vk::DeviceMemory,
     index_buffer: vk::Buffer,
-    // index_buffer_memory: vk::DeviceMemory,
-    // uniform_buffers: Vec<vk::Buffer>,
-    // uniform_buffers_memory: Vec<vk::DeviceMemory>,
+    index_buffer_memory: vk::DeviceMemory,
+    uniform_buffers: [vk::Buffer; MAX_FRAMES_IN_FLIGHT],
+    uniform_buffers_memory: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
     uniform_buffers_mapped: [*mut UniformBufferObject; MAX_FRAMES_IN_FLIGHT], //保留mapped不需要每一帧都map
     command_buffers: Vec<vk::CommandBuffer>,
-    // descriptor_pool: vk::DescriptorPool,
+    descriptor_pool: vk::DescriptorPool,
     descriptor_sets: [Box<[vk::DescriptorSet]>; MAX_FRAMES_IN_FLIGHT],
 
     present_complete_semaphores: Vec<vk::Semaphore>,
@@ -205,21 +205,21 @@ impl BakaRender {
                 )
                 .expect("Failed to create command pool")
         };
-        let (vertex_buffer, _vertex_buffer_memory) = Self::create_vertex_buffer(
+        let (vertex_buffer, vertex_buffer_memory) = Self::create_vertex_buffer(
             &vulkan_instance,
             &vulkan_device,
             vulkan_physical_device,
             &command_pool,
             &queue,
         );
-        let (index_buffer, _index_buffer_memory) = Self::create_index_buffer(
+        let (index_buffer, index_buffer_memory) = Self::create_index_buffer(
             &vulkan_instance,
             &vulkan_device,
             vulkan_physical_device,
             &command_pool,
             &queue,
         );
-        let (uniform_buffers, _uniform_buffers_memory, uniform_buffers_mapped) =
+        let (uniform_buffers, uniform_buffers_memory, uniform_buffers_mapped) =
             Self::create_uniform_buffers(&vulkan_instance, &vulkan_device, vulkan_physical_device);
         let descriptor_pool = Self::create_descriptor_pool(&vulkan_device);
         let descriptor_sets = Self::create_descriptor_sets(
@@ -265,15 +265,15 @@ impl BakaRender {
             swapchain_image_views,
             // descriptor_set_layout,
             shader_backend,
-            // command_pool,
+            command_pool,
             vertex_buffer,
-            // vertex_buffer_memory,
+            vertex_buffer_memory,
             index_buffer,
-            // index_buffer_memory,
-            // uniform_buffers,
-            // uniform_buffers_memory,
+            index_buffer_memory,
+            uniform_buffers,
+            uniform_buffers_memory,
             uniform_buffers_mapped,
-            // descriptor_pool,
+            descriptor_pool,
             descriptor_sets,
             command_buffers,
             present_complete_semaphores,
@@ -1470,20 +1470,49 @@ impl BakaRender {
 }
 impl Drop for BakaRender {
     fn drop(&mut self) {
-        for render_finished_semaphore in &self.render_finished_semaphores {
-            unsafe { self.vulkan_device.destroy_semaphore(*render_finished_semaphore, None) };
-        }
-        for present_complete_semaphore in &self.present_complete_semaphores {
-            unsafe { self.vulkan_device.destroy_semaphore(*present_complete_semaphore, None) };
-        }
-        for in_flight_fence in &self.in_flight_fences {
-            unsafe { self.vulkan_device.destroy_fence(*in_flight_fence, None) };
-        }
-        for image_view in &self.swapchain_image_views {
-            unsafe { self.vulkan_device.destroy_image_view(*image_view, None) };
-        }
-
+        let _span = tracing::info_span!("vulkan destroy").entered();
         unsafe {
+            let _ = self.vulkan_device.device_wait_idle();
+
+            //同步对象
+            for fence in &self.in_flight_fences {
+                self.vulkan_device.destroy_fence(*fence, None);
+            }
+            for semaphore in &self.present_complete_semaphores {
+                self.vulkan_device.destroy_semaphore(*semaphore, None);
+            }
+            for semaphore in &self.render_finished_semaphores {
+                self.vulkan_device.destroy_semaphore(*semaphore, None);
+            }
+
+            //descriptor set是从池里分配的,销毁池会一并释放它们,
+            //所以必须在销毁descriptor set layout之前
+            self.vulkan_device.destroy_descriptor_pool(self.descriptor_pool, None);
+
+            //管线、pipeline layout、descriptor set layout、shader module、管线缓存
+            self.shader_backend.destroy(&self.vulkan_device);
+
+            //缓冲区:映射过的内存要先解除映射才能释放
+            for i in 0..MAX_FRAMES_IN_FLIGHT {
+                self.vulkan_device.unmap_memory(self.uniform_buffers_memory[i]);
+                self.vulkan_device.destroy_buffer(self.uniform_buffers[i], None);
+                self.vulkan_device.free_memory(self.uniform_buffers_memory[i], None);
+            }
+            self.vulkan_device.destroy_buffer(self.vertex_buffer, None);
+            self.vulkan_device.free_memory(self.vertex_buffer_memory, None);
+            self.vulkan_device.destroy_buffer(self.index_buffer, None);
+            self.vulkan_device.free_memory(self.index_buffer_memory, None);
+
+            //命令池会一并释放从它分配的命令缓冲区
+            self.vulkan_device.destroy_command_pool(self.command_pool, None);
+
+            //交换链图像由交换链自身持有,只有image view需要手动销毁
+            for image_view in self.swapchain_image_views.drain(..) {
+                self.vulkan_device.destroy_image_view(image_view, None);
+            }
+            self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+
+            //surface必须在窗口销毁之前销毁
             self.surface_loader.destroy_surface(self.vulkan_surface, None);
             self.vulkan_device.destroy_device(None);
             self.vulkan_instance.destroy_instance(None);
