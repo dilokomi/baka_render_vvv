@@ -282,7 +282,7 @@ impl PipelineStore {
 /// 唯一的调度任务：优先队列 -> 全量 key 迭代；并发由 prewarm_slots 限制。
 async fn run_dispatcher(
     store: Arc<PipelineStore>,
-    mut priority_rx: mpsc::Receiver<PipelineKey>,
+    mut priority_rx: mpsc::UnboundedReceiver<PipelineKey>,
 ) {
     let mut keys = PipelineStore::all_pipeline_keys();
 
@@ -341,13 +341,17 @@ async fn run_dispatcher(
     let _all = prewarm_slots.acquire_many(concurrency as u32).await;
     let flush_store = Arc::clone(&store);
     let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
+
+    priority_rx.close();
+
 }
 
 pub struct PipelineBackend {
     store: Arc<PipelineStore>,
     dispatcher: Mutex<task::JoinHandle<()>>,
     /// 高优先级任务队列：GPL 创建完 fast link 后把优化 link 的 key 从这里送进调度任务
-    priority_tx: mpsc::Sender<PipelineKey>,
+    /// 用无界通道，避免第一帧需要大量管线时把任务丢掉
+    priority_tx: mpsc::UnboundedSender<PipelineKey>,
     retained: [Mutex<Vec<Arc<Pipeline>>>; MAX_FRAMES_IN_FLIGHT], //优化链接的管线可以替换掉fast链接的管线,存在这里避免释放
 }
 
@@ -398,11 +402,11 @@ impl PipelineBackend {
 
     /// GPL：fast link 创建完成后把优化链接的 key 送进调度任务
     fn enqueue_priority(&self, key: PipelineKey) {
-        let _ = self.priority_tx.try_send(key);
+        let _ = self.priority_tx.send(key);
     }
 
     pub fn new(vulkan_device: Arc<ash::Device>) -> Self {
-        let (priority_tx, priority_rx) = mpsc::channel(64);
+        let (priority_tx, priority_rx) = mpsc::unbounded_channel();
 
         let store = Arc::new(PipelineStore::new(vulkan_device));
         let dispatcher = task::spawn(run_dispatcher(Arc::clone(&store), priority_rx));
