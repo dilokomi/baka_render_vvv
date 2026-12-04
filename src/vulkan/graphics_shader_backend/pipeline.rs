@@ -31,7 +31,7 @@ pub enum PipelineMapSlot {
     /// None = 正在进行第一次编译
     /// Some = 已有fast link管线,优化link正在进行
     Compiling(Option<Arc<Pipeline>>),
-    /// fast link 可用，且当前没有优化任务在跑
+    /// fast link 可用，且当前没有优化任务在跑,这个状态的持续时间应当非常短.
     FastLink(Arc<Pipeline>),
     /// 传统管线，或 GPL 的优化链接结果
     OptimizationLink(Arc<Pipeline>),
@@ -66,15 +66,12 @@ pub struct PipelineStore {
     pipelines: Mutex<HashMap<PipelineKey, PipelineMapSlot>>,
     compile_cv: Condvar,
 
-    /// 高优先级任务,使用Graphics pipeline libraries时创建完成fast link就把优化link加入队列
-    priority_tx: mpsc::Sender<PipelineKey>,
-
     /// 置位后不再分配新的编译任务，销毁前由 destroy() 设置
     shutting_down: AtomicBool,
 }
 
 impl PipelineStore {
-    fn new(vulkan_device: Arc<ash::Device>, priority_tx: mpsc::Sender<PipelineKey>) -> Self {
+    fn new(vulkan_device: Arc<ash::Device>) -> Self {
         let pipeline_cache = unsafe {
             vulkan_device
                 .create_pipeline_cache(
@@ -108,51 +105,8 @@ impl PipelineStore {
             pipeline_layouts_manager,
             pipelines: Mutex::new(HashMap::new()),
             compile_cv: Condvar::new(),
-            priority_tx,
             shutting_down: AtomicBool::new(false),
         }
-    }
-
-    //管线尽量提前编译
-    fn get_or_create_pipeline(&self, key: PipelineKey) -> Arc<Pipeline> {
-        {
-            let mut slots = self.pipelines.lock().unwrap();
-            let mut busy = false;//这个变量表示当前位置正在第一次编译
-            match slots.entry(key.clone()) {
-                Entry::Occupied(e) => match e.get().usable() {
-                    Some(pipeline) => return Arc::clone(pipeline),
-                    None => busy = true,
-                },
-                Entry::Vacant(v) => {
-                    v.insert(PipelineMapSlot::Compiling(None));
-                }
-            };
-
-            if busy {
-                
-                loop {
-                    slots = self.compile_cv.wait(slots).unwrap(); //这里会释放锁并等待通知
-                    match slots.get(&key) {
-                        Some(slot) => {
-                            if let Some(pipeline) = slot.usable() {
-                                return Arc::clone(pipeline);
-                            }
-                            //还是 Compiling，继续等
-                        }
-                        None => unreachable!("PipelineMapSlot不应该被移除"),
-                    }
-                }
-            }
-        }
-
-        let pipeline = Self::_create_pipeline(
-            &self.vulkan_device,
-            &self.pipeline_cache,
-            self.shader_module,
-            self.pipeline_layouts_manager.get_pipeline_layout(key.descriptor_set_layouts),
-            &key,
-        );
-        self.publish_new(&key, pipeline)
     }
 
     /// 调度任务路径：已经在编译或已可用就跳过，不等待
@@ -179,15 +133,9 @@ impl PipelineStore {
         {
             let mut slots = self.pipelines.lock().unwrap();
             slots.insert(key.clone(), PipelineMapSlot::OptimizationLink(Arc::clone(&pipeline)));
-            //GPL阶段: 这里插FastLink, 然后self.enqueue_priority(key.clone())
         }
         self.compile_cv.notify_all();
         pipeline
-    }
-
-    
-    fn enqueue_priority(&self, key: PipelineKey) {
-        let _ = self.priority_tx.try_send(key);
     }
 
     fn _create_pipeline(
@@ -398,19 +346,71 @@ async fn run_dispatcher(
 pub struct PipelineBackend {
     store: Arc<PipelineStore>,
     dispatcher: Mutex<task::JoinHandle<()>>,
+    /// 高优先级任务队列：GPL 创建完 fast link 后把优化 link 的 key 从这里送进调度任务
+    priority_tx: mpsc::Sender<PipelineKey>,
     retained: [Mutex<Vec<Arc<Pipeline>>>; MAX_FRAMES_IN_FLIGHT], //优化链接的管线可以替换掉fast链接的管线,存在这里避免释放
 }
 
 impl PipelineBackend {
+    /// 帧路径：没有就当场编，别人在编就等
+    fn get_or_create_pipeline(&self, key: PipelineKey) -> Arc<Pipeline> {
+        {
+            let mut slots = self.store.pipelines.lock().unwrap();
+            let mut busy = false; //这个变量表示当前位置正在第一次编译
+            match slots.entry(key.clone()) {
+                Entry::Occupied(e) => match e.get().usable() {
+                    Some(pipeline) => return Arc::clone(pipeline),
+                    None => busy = true,
+                },
+                Entry::Vacant(v) => {
+                    v.insert(PipelineMapSlot::Compiling(None));
+                }
+            };
+
+            if busy {
+                loop {
+                    slots = self.store.compile_cv.wait(slots).unwrap(); //这里会释放锁并等待通知
+                    match slots.get(&key) {
+                        Some(slot) => {
+                            if let Some(pipeline) = slot.usable() {
+                                return Arc::clone(pipeline);
+                            }
+                            //还是 Compiling，继续等
+                        }
+                        None => unreachable!("PipelineMapSlot不应该被移除"),
+                    }
+                }
+            }
+        }
+
+        let pipeline = PipelineStore::_create_pipeline(
+            &self.store.vulkan_device,
+            &self.store.pipeline_cache,
+            self.store.shader_module,
+            self.store
+                .pipeline_layouts_manager
+                .get_pipeline_layout(key.descriptor_set_layouts),
+            &key,
+        );
+
+        self.store.publish_new(&key, pipeline)
+    }
+
+    /// GPL：fast link 创建完成后把优化链接的 key 送进调度任务
+    fn enqueue_priority(&self, key: PipelineKey) {
+        let _ = self.priority_tx.try_send(key);
+    }
+
     pub fn new(vulkan_device: Arc<ash::Device>) -> Self {
         let (priority_tx, priority_rx) = mpsc::channel(64);
 
-        let store = Arc::new(PipelineStore::new(vulkan_device, priority_tx));
+        let store = Arc::new(PipelineStore::new(vulkan_device));
         let dispatcher = task::spawn(run_dispatcher(Arc::clone(&store), priority_rx));
 
         Self {
             store,
             dispatcher: Mutex::new(dispatcher),
+            priority_tx,
             retained: Default::default(),
         }
     }
@@ -424,7 +424,7 @@ impl GraphicsShaderBackend for PipelineBackend {
         self.store.pipeline_layouts_manager.get_pipeline_layout(id)
     }
     fn bind_shader(&self, command_buffer: vk::CommandBuffer, shader_key: PipelineKey, frame_index: usize) {
-        let pipeline = self.store.get_or_create_pipeline(shader_key);
+        let pipeline = self.get_or_create_pipeline(shader_key);
         unsafe {
             self.store
                 .vulkan_device
