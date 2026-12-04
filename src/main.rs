@@ -116,13 +116,12 @@ async fn main() {
 
             deadline += expected_frame_time;
 
-            //落后超过 0.001s 才重新对齐；小幅超时留给后续帧的 sleep 扣回来
-            if frame_end > deadline + time::Duration::from_millis(1) {
+            if deadline < frame_end {
                 deadline = frame_end;
             }
 
             if deadline > frame_end {
-                spin_sleep::sleep_until(deadline);
+                spin_sleep::sleep(deadline - frame_end);
             }
         }
         render.wait_idle();
