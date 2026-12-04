@@ -41,9 +41,10 @@ async fn main() {
         let _span = tracing::info_span!("main loop").entered();
         let mut event_pump = sdl_context.event_pump().unwrap();
         let expected_frame_time = time::Duration::from_secs_f64(1.0 / 1000.0); //期望的帧间隔
-        let fps_sample_window_interval = time::Duration::from_secs(1); //FPS 采样窗口
-        let mut frames_time_queue = VecDeque::new(); //滑动窗口
-        let mut last_fps_report = time::Instant::now(); // 上次输出时刻
+        let fps_sample_window_interval = time::Duration::from_secs(2); //滑动统计窗口
+        let mut frames_window: VecDeque<(time::Instant, time::Duration)> = VecDeque::new(); //(帧结束时刻, 帧间隔)
+        let mut last_fps_report = time::Instant::now(); //输出周期
+        let mut last_frame_end = time::Instant::now(); //上一帧结束时刻,第一帧的间隔会偏大
         let mut deadline = time::Instant::now();
         info!("Starting main loop");
         'running: loop {
@@ -70,34 +71,53 @@ async fn main() {
                 Err(e) => panic!("Failed to acquire next image: {e:?}"),
             };
             render.draw_frame(image_index);
+
+
             let frame_end = time::Instant::now();
-            frames_time_queue.push_back(frame_end);
-            while let Some(&front) = frames_time_queue.front() {
-                if frame_end - front >= fps_sample_window_interval {
-                    frames_time_queue.pop_front();
+
+            //帧间隔：相邻两次 frame_end 之差（含 sleep），第一帧的间隔会偏大
+            let interval = frame_end - last_frame_end;
+            last_frame_end = frame_end;
+
+            frames_window.push_back((frame_end, interval));
+
+            //按时间戳淘汰，窗口之外的样本不进统计
+            while let Some(&(ts, _)) = frames_window.front() {
+                if frame_end - ts >= fps_sample_window_interval {
+                    frames_window.pop_front();
                 } else {
                     break;
                 }
             }
 
             if frame_end - last_fps_report >= time::Duration::from_secs(1) {
-                let fps = if frames_time_queue.len() >= 2 {
-                    let front = frames_time_queue.front().copied().unwrap();
+                let frames = frames_window.len() as u32;//time::Duration不能除以usize
+                let total: time::Duration = frames_window.iter().map(|&(_, interval)| interval).sum();
+                let max_interval = frames_window
+                    .iter()
+                    .map(|&(_, interval)| interval)
+                    .max()
+                    .unwrap_or_default();
 
-                    (frames_time_queue.len() - 1) //n个采样数据存在n-1个时间间隔
-                    as f64
-                        / (frame_end - front).as_secs_f64()
+                let (fps, avg_interval) = if frames > 0 && total > time::Duration::ZERO {
+                    (frames as f64 / total.as_secs_f64(), total / frames)
                 } else {
-                    1.0 / (frame_end - last_fps_report).as_secs_f64()
+                    (0.0, time::Duration::ZERO)
                 };
-                info!("FPS: {:.2}", fps);
+
+                info!(
+                    "FPS: {:.2}, Avg Interval: {:.3} ms, Max Interval: {:.3} ms",
+                    fps,
+                    avg_interval.as_secs_f64() * 1000.0,
+                    max_interval.as_secs_f64() * 1000.0,
+                );
                 last_fps_report = frame_end;
             }
 
             deadline += expected_frame_time;
 
-            //落后超过 0.1s 才重新对齐；小幅超时留给后续帧的 sleep 扣回来
-            if frame_end > deadline + time::Duration::from_millis(100) {
+            //落后超过 0.001s 才重新对齐；小幅超时留给后续帧的 sleep 扣回来
+            if frame_end > deadline + time::Duration::from_millis(1) {
                 deadline = frame_end;
             }
 
