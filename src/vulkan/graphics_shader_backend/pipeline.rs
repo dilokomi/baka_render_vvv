@@ -1,14 +1,13 @@
 use ash::vk;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use strum::IntoEnumIterator;
 use tokio::sync::{mpsc, Semaphore};
-use tokio_util::sync::CancellationToken;
 use tokio::task;
 
 use super::super::render::MAX_FRAMES_IN_FLIGHT;
@@ -70,6 +69,8 @@ pub struct PipelineStore {
     /// 高优先级任务,使用Graphics pipeline libraries时创建完成fast link就把优化link加入队列
     priority_tx: mpsc::Sender<PipelineKey>,
 
+    /// 置位后不再分配新的编译任务，销毁前由 destroy() 设置
+    shutting_down: AtomicBool,
 }
 
 impl PipelineStore {
@@ -108,6 +109,7 @@ impl PipelineStore {
             pipelines: Mutex::new(HashMap::new()),
             compile_cv: Condvar::new(),
             priority_tx,
+            shutting_down: AtomicBool::new(false),
         }
     }
 
@@ -184,7 +186,6 @@ impl PipelineStore {
     }
 
     
-    #[allow(dead_code)] //GPL 阶段使用
     fn enqueue_priority(&self, key: PipelineKey) {
         let _ = self.priority_tx.try_send(key);
     }
@@ -334,10 +335,7 @@ impl PipelineStore {
 async fn run_dispatcher(
     store: Arc<PipelineStore>,
     mut priority_rx: mpsc::Receiver<PipelineKey>,
-    shutdown: CancellationToken,
-    done_tx: std_mpsc::Sender<()>,
 ) {
-    let mut priority: VecDeque<PipelineKey> = VecDeque::new();
     let mut keys = PipelineStore::all_pipeline_keys();
 
     //cpu 核心数与并发上限只在调度任务启动时算一次
@@ -351,35 +349,27 @@ async fn run_dispatcher(
 
     //每创建多少条管线落一次盘
     let cache_flush_interval = cores * 8;
+    //上次落盘时的表长度,flush_cache()避免device.get_pipeline_cache_data频繁device.get_pipeline_cache_data()
+    let mut flushed_len = 0usize;
 
     loop {
-        if shutdown.is_cancelled() {
+        if store.shutting_down.load(Ordering::Acquire) {
             break;
         }
 
-        while let Ok(key) = priority_rx.try_recv() {
-            priority.push_back(key);
-        }
-
-        let key = priority.pop_front().or_else(|| keys.next());
-
-        let Some(key) = key else {
-            //排空: 落最后一段
-            let flush_store = Arc::clone(&store);
-            let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
-
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => break,
-                msg = priority_rx.recv() => match msg {
-                    Some(key) => priority.push_back(key),
-                    None => break,
-                },
-            }
-            continue;
+        //优先队列里有就直接拿，没有就从全量迭代里取
+        let key = match priority_rx.try_recv() {
+            Ok(key) => Some(key),
+            Err(mpsc::error::TryRecvError::Empty) => keys.next(),
+            Err(mpsc::error::TryRecvError::Disconnected) => break,
         };
 
-        //并发上限仍然由信号量控制
+        //keys 消耗完，调度任务结束
+        let Some(key) = key else {
+            break;
+        };
+
+        //并发上限由信号量控制
         let Ok(permit) = Arc::clone(&prewarm_slots).acquire_owned().await else {
             break;
         };
@@ -390,11 +380,12 @@ async fn run_dispatcher(
             task_store.create_blocking(key);
         });
 
-        //判断放在spawn_blocking之后: 表长度到整除点就落盘
+        //表长度到整除点就落盘
         let len = store.pipelines.lock().unwrap().len();
-        if len != 0 && len % cache_flush_interval == 0 {
+        if len != 0 && len % cache_flush_interval == 0 && len != flushed_len {
             let flush_store = Arc::clone(&store);
             let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
+            flushed_len = len;
         }
     }
 
@@ -402,36 +393,24 @@ async fn run_dispatcher(
     let _all = prewarm_slots.acquire_many(concurrency as u32).await;
     let flush_store = Arc::clone(&store);
     let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
-
-    let _ = done_tx.send(());
 }
 
 pub struct PipelineBackend {
     store: Arc<PipelineStore>,
-    shutdown: CancellationToken,
-    dispatcher_done: Mutex<Option<std_mpsc::Receiver<()>>>,
+    dispatcher: Mutex<task::JoinHandle<()>>,
     retained: [Mutex<Vec<Arc<Pipeline>>>; MAX_FRAMES_IN_FLIGHT], //优化链接的管线可以替换掉fast链接的管线,存在这里避免释放
 }
 
 impl PipelineBackend {
     pub fn new(vulkan_device: Arc<ash::Device>) -> Self {
         let (priority_tx, priority_rx) = mpsc::channel(64);
-        let (done_tx, done_rx) = std_mpsc::channel();
-
-        let shutdown = CancellationToken::new();
 
         let store = Arc::new(PipelineStore::new(vulkan_device, priority_tx));
-        task::spawn(run_dispatcher(
-            Arc::clone(&store),
-            priority_rx,
-            shutdown.clone(),
-            done_tx,
-        ));
+        let dispatcher = task::spawn(run_dispatcher(Arc::clone(&store), priority_rx));
 
         Self {
             store,
-            shutdown,
-            dispatcher_done: Mutex::new(Some(done_rx)),
+            dispatcher: Mutex::new(dispatcher),
             retained: Default::default(),
         }
     }
@@ -460,11 +439,15 @@ impl GraphicsShaderBackend for PipelineBackend {
     }
 
     fn destroy(&self) {
-        self.shutdown.cancel();
+        //1. 置关闭标志：调度任务下一轮就退出，不再分配新的编译任务
+        self.store.shutting_down.store(true, Ordering::SeqCst);
 
         //2. 阻塞等待调度任务退出(它内部会等所有在飞编译结束)
-        if let Some(done) = self.dispatcher_done.lock().unwrap().take() {
-            let _ = done.recv();
+        let mut dispatcher = self.dispatcher.lock().unwrap();
+        if !dispatcher.is_finished() {
+            tokio::task::block_in_place(|| {
+                let _ = tokio::runtime::Handle::current().block_on(&mut *dispatcher);
+            });
         }
 
         //3. 释放每帧保活的引用
