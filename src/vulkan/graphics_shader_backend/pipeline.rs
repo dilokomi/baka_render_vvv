@@ -407,7 +407,7 @@ impl PipelineBackend {
 }
 
 impl GraphicsShaderBackend for PipelineBackend {
-    fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]> {
+    fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
         self.store.pipeline_layouts_manager.get_descriptor_set_layouts(id)
     }
     fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
