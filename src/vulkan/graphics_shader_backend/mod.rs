@@ -8,7 +8,6 @@ use strum_macros::{EnumCount, EnumIter, IntoStaticStr};
 mod pipeline_layouts_manager;
 
 use super::render::RenderFeatures;
-pub use pipeline::PipelineKey;
 pub use pipeline_layouts_manager::descriptor_pool_requirements;
 pub use pipeline_layouts_manager::PipelineDescriptorSetId;
 pub use pipeline_layouts_manager::PipelineLayoutsManager;
@@ -25,10 +24,31 @@ pub enum FragmentShader {
     fragMain,
     fragMainSdr,
 }
+#[derive(Clone, PartialEq, Eq, Hash, EnumCount, IntoStaticStr, EnumIter)]
+pub enum ColorFormatsId{
+    HDRSwapchain,
+    SDRSwapchain,
+}
+impl ColorFormatsId {
+    pub fn get_formats(&self) -> &[vk::Format] {
+        match self {
+            ColorFormatsId::HDRSwapchain => &[vk::Format::R16G16B16A16_SFLOAT],
+            ColorFormatsId::SDRSwapchain => &[vk::Format::B8G8R8A8_SRGB],
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct PipelineKey {
+    pub vertex: VertexShader,
+    pub fragment: FragmentShader,
+    pub descriptor_set_layouts: PipelineDescriptorSetId,
+    pub color_formats: ColorFormatsId,
+}
+
 pub trait GraphicsShaderBackend {
     fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout;
     fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]>;
-    fn bind_shader(&self, command_buffer: vk::CommandBuffer, shader_key: pipeline::PipelineKey, frame_index: usize);
+    fn bind_shader(&self, command_buffer: vk::CommandBuffer, shader_key: PipelineKey, frame_index: usize);
 
     fn release_frame(&self, frame_index: usize);
     fn destroy(&self); //drop没办法控制销毁顺序
