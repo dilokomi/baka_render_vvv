@@ -12,7 +12,9 @@ use tracing::info;
 
 use crate::vulkan::graphics_shader_backend::{FragmentShader, VertexShader, choose_backend};
 
-use super::graphics_shader_backend::{GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey, descriptor_pool_requirements};
+use super::graphics_shader_backend::{
+    ColorFormatsId, GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey, descriptor_pool_requirements,
+};
 use super::{INDICES, VERTEXS};
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
@@ -1172,11 +1174,16 @@ impl BakaRender {
             } else {
                 FragmentShader::fragMainSdr
             };
+            let color_formats = if self.swapchain_format.format == vk::Format::R16G16B16A16_SFLOAT {
+                ColorFormatsId::HDRSwapchain
+            } else {
+                ColorFormatsId::SDRSwapchain
+            };
             let pipelinekey = PipelineKey {
                 vertex: VertexShader::vertMain,
                 fragment,
                 descriptor_set_layouts: PipelineDescriptorSetId::Mesh,
-                color_formats: Box::new([self.swapchain_format.format]),
+                color_formats,
             };
             self.shader_backend.bind_shader(command_buffer, pipelinekey, self.frame_index);
             // self.vulkan_device.cmd_bind_pipeline(

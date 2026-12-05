@@ -1,20 +1,20 @@
 use ash::vk;
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::CString;
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use strum::IntoEnumIterator;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task;
 
-use super::super::render::MAX_FRAMES_IN_FLIGHT;
 use super::super::Vertex;
+use super::super::render::MAX_FRAMES_IN_FLIGHT;
 use super::{
-    FragmentShader, GraphicsShaderBackend, PipelineDescriptorSetId, PipelineLayoutsManager, VertexShader,
-    PIPELINE_CACHE_PATH,
+    ColorFormatsId, FragmentShader, GraphicsShaderBackend, PIPELINE_CACHE_PATH, PipelineDescriptorSetId, PipelineKey,
+    PipelineLayoutsManager, VertexShader,
 };
 
 pub struct Pipeline {
@@ -40,26 +40,16 @@ impl PipelineMapSlot {
     pub fn usable(&self) -> Option<&Arc<Pipeline>> {
         match self {
             PipelineMapSlot::Compiling(pipeline) => pipeline.as_ref(),
-            PipelineMapSlot::FastLink(pipeline) | PipelineMapSlot::OptimizationLink(pipeline) => {
-                Some(pipeline)
-            }
+            PipelineMapSlot::FastLink(pipeline) | PipelineMapSlot::OptimizationLink(pipeline) => Some(pipeline),
         }
     }
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct PipelineKey {
-    pub vertex: VertexShader,
-    pub fragment: FragmentShader,
-    pub descriptor_set_layouts: PipelineDescriptorSetId,
-    pub color_formats: Box<[vk::Format]>, //运行时长度的数组不能clone,所以要box
 }
 
 //多个任务需要共享的编译状态
 pub struct PipelineStore {
     vulkan_device: Arc<ash::Device>,
     pipeline_cache: RwLock<vk::PipelineCache>,
-    old_pipeline_cache_size: AtomicUsize,//这里要用有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
+    old_pipeline_cache_size: AtomicUsize, //这里要用有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
 
@@ -75,14 +65,16 @@ impl PipelineStore {
         let pipeline_cache = unsafe {
             vulkan_device
                 .create_pipeline_cache(
-                    &vk::PipelineCacheCreateInfo::default()
-                        .initial_data(&fs::read(PIPELINE_CACHE_PATH).unwrap_or_default()),
+                    &vk::PipelineCacheCreateInfo::default().initial_data(&fs::read(PIPELINE_CACHE_PATH).unwrap_or_default()),
                     None,
                 )
                 .expect("Failed to create pipeline cache")
         };
-        let old_pipeline_cache_size =
-            AtomicUsize::new(unsafe { vulkan_device.get_pipeline_cache_data(pipeline_cache) }.unwrap().len());
+        let old_pipeline_cache_size = AtomicUsize::new(
+            unsafe { vulkan_device.get_pipeline_cache_data(pipeline_cache) }
+                .unwrap()
+                .len(),
+        );
 
         let shader_module = unsafe {
             vulkan_device
@@ -170,9 +162,9 @@ impl PipelineStore {
         // 不用eds3的话仍然需要传入一个空结构体
         let viewport_state_info = vk::PipelineViewportStateCreateInfo::default();
         let rasterizer_info = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(false)//如果启用，超出近平面和远平面的部分会被夹紧到近平面和远平面上，而不是被丢弃。
-            .polygon_mode(vk::PolygonMode::FILL)//填充三角形,而不是只绘制边框或点
-            .line_width(1.0);//其他长度的线宽需要feature
+            .depth_clamp_enable(false) //如果启用，超出近平面和远平面的部分会被夹紧到近平面和远平面上，而不是被丢弃。
+            .polygon_mode(vk::PolygonMode::FILL) //填充三角形,而不是只绘制边框或点
+            .line_width(1.0); //其他长度的线宽需要feature
         //TODO 多重采样
         let multisampling_info = vk::PipelineMultisampleStateCreateInfo::default()
             .sample_shading_enable(false)
@@ -189,7 +181,7 @@ impl PipelineStore {
             .logic_op_enable(false) //如果启用，使用逻辑位运算而不是混合
             .attachments(&color_blend_attachments);
         let mut pipeline_rendering_create_info =
-            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&key.color_formats);
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&key.color_formats.get_formats());
 
         let dynamic_state_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[
             vk::DynamicState::VIEWPORT_WITH_COUNT,
@@ -247,15 +239,15 @@ impl PipelineStore {
 
     fn all_pipeline_keys() -> impl Iterator<Item = PipelineKey> {
         //如果用上了其他格式要添加到这里
-        const COLOR_FORMATS: [vk::Format; 2] = [vk::Format::R16G16B16A16_SFLOAT, vk::Format::B8G8R8A8_SRGB];
+
         VertexShader::iter().flat_map(|vertex| {
             FragmentShader::iter().flat_map(move |fragment| {
                 PipelineDescriptorSetId::iter().flat_map(move |layout| {
-                    COLOR_FORMATS.into_iter().map(move |format| PipelineKey {
+                    ColorFormatsId::iter().map(move |format| PipelineKey {
                         vertex,
                         fragment,
                         descriptor_set_layouts: layout,
-                        color_formats: Box::new([format]),
+                        color_formats: format,
                     })
                 })
             })
@@ -280,16 +272,11 @@ impl PipelineStore {
 }
 
 /// 唯一的调度任务：优先队列 -> 全量 key 迭代；并发由 prewarm_slots 限制。
-async fn run_dispatcher(
-    store: Arc<PipelineStore>,
-    mut priority_rx: mpsc::UnboundedReceiver<PipelineKey>,
-) {
+async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::UnboundedReceiver<PipelineKey>) {
     let mut keys = PipelineStore::all_pipeline_keys();
 
     //cpu 核心数与并发上限只在调度任务启动时算一次
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let concurrency = cores.max(2) - 1; //给渲染线程留一个核
 
     //同时在编译的管线数量上限
@@ -343,7 +330,6 @@ async fn run_dispatcher(
     let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
 
     priority_rx.close();
-
 }
 
 pub struct PipelineBackend {
