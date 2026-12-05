@@ -352,7 +352,7 @@ impl BakaRender {
             panic!("failed to find GPUs with Vulkan support!");
         }
         let mut properties = vk::PhysicalDeviceProperties2::default();
-        physical_devices.sort_by_key(|e| {
+        physical_devices.sort_by_cached_key(|e| {
             unsafe { vulkan_instance.get_physical_device_properties2(*e, &mut properties) };
             std::cmp::Reverse(properties.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
         }); //优先选择独立显卡

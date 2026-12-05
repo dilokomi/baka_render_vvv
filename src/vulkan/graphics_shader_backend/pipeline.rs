@@ -59,7 +59,7 @@ pub struct PipelineKey {
 pub struct PipelineStore {
     vulkan_device: Arc<ash::Device>,
     pipeline_cache: RwLock<vk::PipelineCache>,
-    old_pipeline_cache_size: AtomicUsize,
+    old_pipeline_cache_size: AtomicUsize,//这里要用有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
 
