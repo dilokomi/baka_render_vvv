@@ -12,7 +12,7 @@ use tracing::info;
 
 use crate::vulkan::graphics_shader_backend::{FragmentShader, VertexShader, choose_backend};
 
-use super::graphics_shader_backend::{GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey};
+use super::graphics_shader_backend::{GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey, descriptor_pool_requirements};
 use super::{INDICES, VERTEXS};
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
@@ -1047,12 +1047,10 @@ impl BakaRender {
         (uniform_buffers, uniform_buffers_memory, uniform_buffers_mapped)
     }
     fn create_descriptor_pool(vulkan_device: &ash::Device) -> vk::DescriptorPool {
-        let pool_sizes = [vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(MAX_FRAMES_IN_FLIGHT as u32)];
+        let (max_sets, pool_sizes) = descriptor_pool_requirements();
         let descriptor_pool_create_info = vk::DescriptorPoolCreateInfo::default()
             .pool_sizes(&pool_sizes)
-            .max_sets(MAX_FRAMES_IN_FLIGHT as u32)
+            .max_sets(max_sets)
             .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET); //允许单独释放描述符集，如果没有此标志，则必须一起释放所有描述符集
         unsafe {
             vulkan_device

@@ -9,6 +9,7 @@ mod pipeline_layouts_manager;
 
 use super::render::RenderFeatures;
 pub use pipeline::PipelineKey;
+pub use pipeline_layouts_manager::descriptor_pool_requirements;
 pub use pipeline_layouts_manager::PipelineDescriptorSetId;
 pub use pipeline_layouts_manager::PipelineLayoutsManager;
 const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
