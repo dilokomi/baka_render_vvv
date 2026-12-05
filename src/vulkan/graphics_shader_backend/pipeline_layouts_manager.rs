@@ -4,38 +4,95 @@ use ash::vk;
 use strum::{EnumCount, IntoEnumIterator};
 use strum_macros::{EnumCount, EnumIter};
 
+use crate::vulkan::render::MAX_FRAMES_IN_FLIGHT;
+
 #[repr(usize)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount, EnumIter)]
 pub enum DescriptorSetLayoutId {
     Camera,
 }
+
+impl DescriptorSetLayoutId {
+    fn bindings(self) -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
+        match self {
+            Self::Camera => vec![
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+            ],
+        }
+    }
+}
 #[repr(usize)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount,EnumIter)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount, EnumIter)]
 pub enum PipelineDescriptorSetId {
     Mesh,
 }
 
+impl PipelineDescriptorSetId {
+    fn layout_ids(self) -> &'static [DescriptorSetLayoutId] {
+        match self {
+            Self::Mesh => &[DescriptorSetLayoutId::Camera],
+        }
+    }
+}
+
+pub fn descriptor_pool_requirements() -> (u32, Vec<vk::DescriptorPoolSize>) {
+    requirements_for_layouts(PipelineDescriptorSetId::iter().flat_map(|id| id.layout_ids().iter().copied()))
+}
+
+pub fn requirements_for_layouts(layouts: impl IntoIterator<Item = DescriptorSetLayoutId>) -> (u32, Vec<vk::DescriptorPoolSize>) {
+    let mut max_sets = 0u32;
+    let mut bindings = Vec::new();
+    for layout in layouts {
+        max_sets += MAX_FRAMES_IN_FLIGHT as u32;
+        bindings.extend(layout.bindings());
+    }
+    let pool_sizes = descriptor_pool_sizes(bindings);
+    (max_sets, pool_sizes)
+}
+
+fn descriptor_pool_sizes(
+    bindings: impl IntoIterator<Item = vk::DescriptorSetLayoutBinding<'static>>,
+) -> Vec<vk::DescriptorPoolSize> {
+    let mut pool_sizes: Vec<vk::DescriptorPoolSize> = Vec::new();
+    for binding in bindings {
+        let count = binding.descriptor_count * MAX_FRAMES_IN_FLIGHT as u32;
+        if count == 0 {
+            continue;
+        }
+        if let Some(size) = pool_sizes.iter_mut().find(|size| size.ty == binding.descriptor_type) {
+            size.descriptor_count += count;
+        } else {
+            pool_sizes.push(
+                vk::DescriptorPoolSize::default()
+                    .ty(binding.descriptor_type)
+                    .descriptor_count(count),
+            );
+        }
+    }
+    pool_sizes
+}
+
 pub struct PipelineLayoutsManager {
     vulkan_device: Arc<ash::Device>,
-    descriptor_set_layouts: [vk::DescriptorSetLayout;DescriptorSetLayoutId::COUNT],
-    pipeline_layouts: [vk::PipelineLayout;PipelineDescriptorSetId::COUNT],
+    descriptor_set_layouts: [vk::DescriptorSetLayout; DescriptorSetLayoutId::COUNT],
+    pipeline_layouts: [vk::PipelineLayout; PipelineDescriptorSetId::COUNT],
 }
 
 impl PipelineLayoutsManager {
     pub fn new(vulkan_device: Arc<ash::Device>) -> Self {
-        let camera_layout = unsafe {
-            vulkan_device
-                .create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[vk::DescriptorSetLayoutBinding::default()
-                        .binding(0)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                        .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::VERTEX)]),
-                    None,
-                )
-                .expect("Failed to create descriptor set layout")
-        };
-        let descriptor_set_layouts = [camera_layout];
+        let mut layout_iter = DescriptorSetLayoutId::iter();
+        let descriptor_set_layouts = std::array::from_fn(|_| {
+            let bindings = layout_iter.next().unwrap().bindings();
+            unsafe {
+                vulkan_device
+                    .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)
+                    .expect("Failed to create descriptor set layout")
+            }
+        });
         let mut iter = PipelineDescriptorSetId::iter();
         let pipeline_layouts: [vk::PipelineLayout; PipelineDescriptorSetId::COUNT] = std::array::from_fn(|_| {
             let id = iter.next().unwrap();
@@ -55,14 +112,13 @@ impl PipelineLayoutsManager {
             pipeline_layouts,
         }
     }
-    fn _get_descriptor_set_layouts(descriptor_set_layouts: &[vk::DescriptorSetLayout], id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]> {
-        const MESH: &[DescriptorSetLayoutId] = &[DescriptorSetLayoutId::Camera];
-        let id_vec = match id {
-            PipelineDescriptorSetId::Mesh => MESH,
-        };
-        id_vec.iter().map(|i| descriptor_set_layouts[*i as usize]).collect()
+    fn _get_descriptor_set_layouts(
+        descriptor_set_layouts: &[vk::DescriptorSetLayout],
+        id: PipelineDescriptorSetId,
+    ) -> Box<[vk::DescriptorSetLayout]> {
+        id.layout_ids().iter().map(|i| descriptor_set_layouts[*i as usize]).collect()
     }
-    pub fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]>{
+    pub fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]> {
         Self::_get_descriptor_set_layouts(&self.descriptor_set_layouts, id)
     }
     pub fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
