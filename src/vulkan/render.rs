@@ -227,7 +227,7 @@ impl BakaRender {
             Self::create_uniform_buffers(&vulkan_instance, &vulkan_device, vulkan_physical_device);
         let descriptor_pool = Self::create_descriptor_pool(&vulkan_device);
         let descriptor_sets = Self::create_descriptor_sets(
-            &shader_backend.get_descriptor_set_layouts(PipelineDescriptorSetId::Mesh),
+            shader_backend.get_descriptor_set_layouts(PipelineDescriptorSetId::Mesh),
             &descriptor_pool,
             &vulkan_device,
             &uniform_buffers,
@@ -1075,15 +1075,12 @@ impl BakaRender {
                 .expect("Failed to allocate descriptor sets")
                 .into_boxed_slice()
         });
-        let buffer_info = uniform_buffers
-            .iter()
-            .map(|i| {
-                vk::DescriptorBufferInfo::default()
-                    .buffer(*i)
-                    .offset(0)
-                    .range(std::mem::size_of::<UniformBufferObject>() as vk::DeviceSize)
-            })
-            .collect::<Box<[_]>>();
+        let buffer_info: [vk::DescriptorBufferInfo; MAX_FRAMES_IN_FLIGHT] = std::array::from_fn(|frame| {
+            vk::DescriptorBufferInfo::default()
+                .buffer(uniform_buffers[frame])
+                .offset(0)
+                .range(std::mem::size_of::<UniformBufferObject>() as vk::DeviceSize)
+        });
 
         let descriptor_writes = descriptor_sets
             .iter()
@@ -1097,7 +1094,7 @@ impl BakaRender {
                         .buffer_info(std::slice::from_ref(info))
                 })
             })
-            .collect::<Box<[_]>>();
+            .collect::<Vec<_>>();
         unsafe {
             vulkan_device.update_descriptor_sets(&descriptor_writes, &[]);
         }

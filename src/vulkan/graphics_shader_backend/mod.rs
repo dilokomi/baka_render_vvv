@@ -47,7 +47,7 @@ pub struct PipelineKey {
 
 pub trait GraphicsShaderBackend {
     fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout;
-    fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]>;
+    fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout];
     fn bind_shader(&self, command_buffer: vk::CommandBuffer, shader_key: PipelineKey, frame_index: usize);
 
     fn release_frame(&self, frame_index: usize);

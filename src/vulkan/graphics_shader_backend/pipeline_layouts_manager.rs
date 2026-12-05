@@ -79,13 +79,14 @@ fn descriptor_pool_sizes(
 pub struct PipelineLayoutsManager {
     vulkan_device: Arc<ash::Device>,
     descriptor_set_layouts: [vk::DescriptorSetLayout; DescriptorSetLayoutId::COUNT],
+    pipeline_set_layouts: [Box<[vk::DescriptorSetLayout]>; PipelineDescriptorSetId::COUNT],
     pipeline_layouts: [vk::PipelineLayout; PipelineDescriptorSetId::COUNT],
 }
 
 impl PipelineLayoutsManager {
     pub fn new(vulkan_device: Arc<ash::Device>) -> Self {
         let mut layout_iter = DescriptorSetLayoutId::iter();
-        let descriptor_set_layouts = std::array::from_fn(|_| {
+        let descriptor_set_layouts: [vk::DescriptorSetLayout; DescriptorSetLayoutId::COUNT] = std::array::from_fn(|_| {
             let bindings = layout_iter.next().unwrap().bindings();
             unsafe {
                 vulkan_device
@@ -93,14 +94,19 @@ impl PipelineLayoutsManager {
                     .expect("Failed to create descriptor set layout")
             }
         });
-        let mut iter = PipelineDescriptorSetId::iter();
+
+        let mut id_iter = PipelineDescriptorSetId::iter();
+        let pipeline_set_layouts: [Box<[vk::DescriptorSetLayout]>; PipelineDescriptorSetId::COUNT] = std::array::from_fn(|_| {
+            let id = id_iter.next().unwrap();
+            id.layout_ids().iter().map(|i| descriptor_set_layouts[*i as usize]).collect()
+        });
+        let mut id_iter = PipelineDescriptorSetId::iter();
         let pipeline_layouts: [vk::PipelineLayout; PipelineDescriptorSetId::COUNT] = std::array::from_fn(|_| {
-            let id = iter.next().unwrap();
+            let id = id_iter.next().unwrap();
             unsafe {
                 vulkan_device
                     .create_pipeline_layout(
-                        &vk::PipelineLayoutCreateInfo::default()
-                            .set_layouts(&Self::_get_descriptor_set_layouts(&descriptor_set_layouts, id)),
+                        &vk::PipelineLayoutCreateInfo::default().set_layouts(&pipeline_set_layouts[id as usize]),
                         None,
                     )
                     .expect("Failed to create pipeline layout")
@@ -109,17 +115,12 @@ impl PipelineLayoutsManager {
         PipelineLayoutsManager {
             vulkan_device,
             descriptor_set_layouts,
+            pipeline_set_layouts,
             pipeline_layouts,
         }
     }
-    fn _get_descriptor_set_layouts(
-        descriptor_set_layouts: &[vk::DescriptorSetLayout],
-        id: PipelineDescriptorSetId,
-    ) -> Box<[vk::DescriptorSetLayout]> {
-        id.layout_ids().iter().map(|i| descriptor_set_layouts[*i as usize]).collect()
-    }
-    pub fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> Box<[vk::DescriptorSetLayout]> {
-        Self::_get_descriptor_set_layouts(&self.descriptor_set_layouts, id)
+    pub fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
+        &self.pipeline_set_layouts[id as usize]
     }
     pub fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.pipeline_layouts[id as usize]
