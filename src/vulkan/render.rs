@@ -26,6 +26,7 @@ bitflags! {
         const ShaderObject          = 1<<4;
     }
 }
+#[repr(C)]
 pub struct Vertex {
     pub pos: Vec2,
     pub color: Vec3,
@@ -854,10 +855,12 @@ impl BakaRender {
         unsafe { vulkan_device.bind_buffer_memory(buffer, buffer_memory, 0)? };
         Ok((buffer, buffer_memory))
     }
-    fn create_buffer(&self,
+    fn create_buffer(
+        &self,
         size: vk::DeviceSize,
         usage: vk::BufferUsageFlags,
-        properties: vk::MemoryPropertyFlags,)-> Result<(vk::Buffer, vk::DeviceMemory), vk::Result>{
+        properties: vk::MemoryPropertyFlags,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory), vk::Result> {
         Self::_create_buffer(
             &self.vulkan_instance,
             &self.vulkan_device,
@@ -1082,13 +1085,17 @@ impl BakaRender {
             })
             .collect::<Box<[_]>>();
 
-        let descriptor_writes = (0..MAX_FRAMES_IN_FLIGHT)
-            .map(|f| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(descriptor_sets[f][0])
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(std::slice::from_ref(&buffer_info[f]))
+        let descriptor_writes = descriptor_sets
+            .iter()
+            .zip(buffer_info.iter())
+            .flat_map(|(sets, info)| {
+                sets.iter().map(move |&set| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(std::slice::from_ref(info))
+                })
             })
             .collect::<Box<[_]>>();
         unsafe {
@@ -1111,12 +1118,13 @@ impl BakaRender {
             ),
             _ => (vk::Format::R8G8B8A8_SRGB, image.to_rgba8().into_raw(), vec![]),
         };
-        let (_staging_buffer, _staging_buffer_memory) = self.create_buffer(
-            (u8vec.len() * std::mem::size_of::<u8>() + f16vec.len() * std::mem::size_of::<f16>()) as vk::DeviceSize,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )
-        .expect("Failed to create staging buffer");
+        let (_staging_buffer, _staging_buffer_memory) = self
+            .create_buffer(
+                (u8vec.len() * std::mem::size_of::<u8>() + f16vec.len() * std::mem::size_of::<f16>()) as vk::DeviceSize,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .expect("Failed to create staging buffer");
     }
     fn record_command_buffer(&mut self, image_index: usize) {
         let _span = tracing::info_span!("vulkan record_command_buffer").entered();
@@ -1172,8 +1180,7 @@ impl BakaRender {
                 descriptor_set_layouts: PipelineDescriptorSetId::Mesh,
                 color_formats: Box::new([self.swapchain_format.format]),
             };
-            self.shader_backend
-                .bind_shader( command_buffer, pipelinekey, self.frame_index);
+            self.shader_backend.bind_shader(command_buffer, pipelinekey, self.frame_index);
             // self.vulkan_device.cmd_bind_pipeline(
             //     self.command_buffers[self.frame_index],
             //     vk::PipelineBindPoint::GRAPHICS,
@@ -1249,7 +1256,7 @@ impl BakaRender {
                 .expect("Failed to end command buffer")
         };
     }
-    fn update_uniform_buffer(&mut self, current_image: usize) {
+    fn update_uniform_buffer(&mut self, frame_index: usize) {
         static TIME: std::sync::OnceLock<time::Instant> = std::sync::OnceLock::new();
         let start_time = TIME.get_or_init(time::Instant::now);
         let current_time = time::Instant::now();
@@ -1272,7 +1279,7 @@ impl BakaRender {
             _mvp: mvp,
         };
         unsafe {
-            self.uniform_buffers_mapped[current_image].copy_from_nonoverlapping(&uniform_buffer_object, 1);
+            self.uniform_buffers_mapped[frame_index].copy_from_nonoverlapping(&uniform_buffer_object, 1);
         }
     }
     pub fn acquire_next_image(&mut self) -> Result<usize, vk::Result> {
