@@ -336,7 +336,6 @@ pub struct PipelineBackend {
     store: Arc<PipelineStore>,
     dispatcher: Mutex<task::JoinHandle<()>>,
     /// 高优先级任务队列：GPL 创建完 fast link 后把优化 link 的 key 从这里送进调度任务
-    /// 用无界通道，避免第一帧需要大量管线时把任务丢掉
     priority_tx: mpsc::UnboundedSender<PipelineKey>,
     retained: [Mutex<Vec<Arc<Pipeline>>>; MAX_FRAMES_IN_FLIGHT], //优化链接的管线可以替换掉fast链接的管线,存在这里避免释放
 }
