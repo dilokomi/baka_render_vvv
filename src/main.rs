@@ -1,15 +1,15 @@
-use std::{collections::VecDeque, fs::File, sync::OnceLock, time};
-use std::sync::atomic::AtomicBool;
 use ash::vk::{self};
 use sdl3::{event::Event, messagebox, video::Window};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::{collections::VecDeque, fs::File, time};
 use tracing::info;
 mod vulkan;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use vulkan::render::BakaRender;
 
 /// 保存主窗口的地址，供 panic 钩子作为弹窗的父窗口使用。
-static WINDOW: OnceLock<usize> = OnceLock::new();
-static PANICKED: AtomicBool = AtomicBool::new(false);//标记是否已经发生过 panic,防止多次弹窗
+static WINDOW: AtomicPtr<Window> = AtomicPtr::new(std::ptr::null_mut());
+static PANICKED: AtomicBool = AtomicBool::new(false); //标记是否已经发生过 panic,防止多次弹窗
 #[tokio::main]
 async fn main() {
     let file = File::create("app.log").unwrap();
@@ -20,17 +20,23 @@ async fn main() {
     std::panic::set_hook(Box::new(|e| {
         let msg = format!("panic at {e}\nbacktrace:\n{}", std::backtrace::Backtrace::force_capture());
         //自定义钩子会顶掉默认的 panic 打印，所以这里要自己把原因写出来
-        eprintln!("{msg}");    
+        eprintln!("{msg}");
         //因为后面是std::process::abort(),non_blocking日志会导致可能没来得及写盘
-        let _ = std::fs::OpenOptions::new().append(true).open("app.log")
-        .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+        let _ = std::fs::OpenOptions::new()
+            .append(true)
+            .open("app.log")
+            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
         if !PANICKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             //只在第一次panic时显示弹窗
-            //窗口还没创建时是 `None`，此时弹窗退化成没有父窗口。
-            let window = WINDOW.get().map(|addr| unsafe { &*(*addr as *const Window) });
+            let window_ptr = WINDOW.load(Ordering::Acquire);
+            let window = if window_ptr.is_null() {
+                None
+            } else {
+                Some(unsafe { &*window_ptr })
+            };
             let _ = messagebox::show_simple_message_box(messagebox::MessageBoxFlag::ERROR, "error", &e.to_string(), window);
         }
-        std::process::abort();//线程panic默认不会终止整个进程
+        std::process::abort(); //线程panic默认不会终止整个进程
     }));
     let sdl_context = sdl3::init().unwrap();
     let video_subsystem = sdl_context.video().unwrap();
@@ -72,7 +78,6 @@ async fn main() {
             };
             render.draw_frame(image_index);
 
-
             let frame_end = time::Instant::now();
 
             //帧间隔：相邻两次 frame_end 之差（含 sleep），第一帧的间隔会偏大
@@ -91,13 +96,9 @@ async fn main() {
             }
 
             if frame_end - last_fps_report >= time::Duration::from_secs(1) {
-                let frames = frames_window.len() as u32;//time::Duration不能除以usize
+                let frames = frames_window.len() as u32; //time::Duration不能除以usize
                 let total: time::Duration = frames_window.iter().map(|&(_, interval)| interval).sum();
-                let max_interval = frames_window
-                    .iter()
-                    .map(|&(_, interval)| interval)
-                    .max()
-                    .unwrap_or_default();
+                let max_interval = frames_window.iter().map(|&(_, interval)| interval).max().unwrap_or_default();
 
                 let (fps, avg_interval) = if frames > 0 && total > time::Duration::ZERO {
                     (frames as f64 / total.as_secs_f64(), total / frames)
