@@ -1312,7 +1312,7 @@ impl BakaRender {
             self.swapchain_loader.acquire_next_image2(
                 &vk::AcquireNextImageInfoKHR::default()
                     .swapchain(self.swapchain)
-                    .timeout(u64::MAX)
+                    .timeout(time::Duration::from_millis(20).as_nanos() as u64)
                     .semaphore(self.present_complete_semaphores[self.frame_index])
                     .device_mask(1),
             )
