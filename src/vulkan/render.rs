@@ -22,10 +22,11 @@ pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
 bitflags! {
     #[derive(Debug)]
     pub struct RenderFeatures: u64 {
-        const ColorSpace            = 1<<0;
-        const HDRMetadata           = 1<<1;
-        const ColorSpaceSCRGB       = 1<<2;
-        const ShaderObject          = 1<<4;
+        const ColorSpace                = 1<<0;
+        const HDRMetadata               = 1<<1;
+        const ColorSpaceSCRGB           = 1<<2;
+        const GraphicsPipelineLibrary   = 1<<3;
+        const ShaderObject              = 1<<4;
     }
 }
 #[repr(C)]
@@ -86,7 +87,6 @@ pub struct BakaRender {
     swapchain: ash::vk::SwapchainKHR,
     swapchain_images: Vec<vk::Image>,
     swapchain_image_views: Vec<vk::ImageView>,
-    // descriptor_set_layout: vk::DescriptorSetLayout,
     shader_backend: Box<dyn GraphicsShaderBackend>,
 
     command_pool: vk::CommandPool,
@@ -126,8 +126,7 @@ impl BakaRender {
                 .unwrap(),
         );
         //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
-        crate::WINDOW
-            .store( &*window as *const _ as *mut _, Ordering::Release);
+        crate::WINDOW.store(&*window as *const _ as *mut _, Ordering::Release);
         //禁用屏幕保护程序
         video_subsystem.disable_screen_saver().unwrap();
         let displays = video_subsystem.displays().expect("Failed to get displays");
@@ -428,7 +427,10 @@ impl BakaRender {
                     .expect("failed to enumerate device extension properties")
             };
             let mut supported_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
-            let mut supported2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported_shader_object);
+            let mut supported_graphics_pipeline_library = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+            let mut supported2 = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut supported_shader_object)
+                .push_next(&mut supported_graphics_pipeline_library);
             unsafe {
                 vulkan_instance.get_physical_device_features2(physical_device, &mut supported2);
             }
@@ -437,6 +439,12 @@ impl BakaRender {
                 && supported_shader_object.shader_object == vk::TRUE
             {
                 render_features.insert(RenderFeatures::ShaderObject);
+            }
+            if Self::has_extension(&available_extensions, vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME)
+                && Self::has_extension(&available_extensions, vk::KHR_PIPELINE_LIBRARY_NAME)//GRAPHICS_PIPELINE_LIBRARY必须要启用PIPELINE_LIBRARY
+                && supported_graphics_pipeline_library.graphics_pipeline_library == vk::TRUE
+            {
+                render_features.insert(RenderFeatures::GraphicsPipelineLibrary);
             }
         }
         {
@@ -529,7 +537,11 @@ impl BakaRender {
             extensions.push(vk::EXT_HDR_METADATA_NAME);
             render_features.insert(RenderFeatures::HDRMetadata);
         }
-        if Self::has_extension(&device_extensions, vk::EXT_SHADER_OBJECT_NAME) {
+        if render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
+            extensions.push(vk::KHR_PIPELINE_LIBRARY_NAME);
+            extensions.push(vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME);
+        }
+        if render_features.contains(RenderFeatures::ShaderObject) {
             extensions.push(vk::EXT_SHADER_OBJECT_NAME);
         }
         let extension_ptrs: Vec<*const i8> = extensions.iter().map(|s| s.as_ptr()).collect();
@@ -555,7 +567,11 @@ impl BakaRender {
         //上面是必须的features,下面是可选的
         let mut features_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default() //
             .shader_object(true);
-
+        let mut features_graphics_pipeline_library =
+            vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
+        if render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
+            features2 = features2.push_next(&mut features_graphics_pipeline_library);
+        }
         if render_features.contains(RenderFeatures::ShaderObject) {
             features2 = features2.push_next(&mut features_shader_object);
         }
