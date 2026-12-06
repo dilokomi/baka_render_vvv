@@ -55,5 +55,5 @@ pub trait GraphicsShaderBackend {
 }
 
 pub fn choose_backend(vulkan_device: Arc<ash::Device>, _render_features: &RenderFeatures) -> Box<dyn GraphicsShaderBackend> {
-    return Box::new(PipelineBackend::new(vulkan_device));
+    Box::new(PipelineBackend::new(vulkan_device))
 }

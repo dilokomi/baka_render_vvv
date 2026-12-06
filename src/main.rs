@@ -55,11 +55,12 @@ async fn main() {
         info!("Starting main loop");
         'running: loop {
             if !render.should_render() {
-                if let Some(event) = event_pump.wait_event_timeout(time::Duration::from_millis(100)) {
-                    if !handle_event(event, &mut render) {
-                        break 'running;
-                    }
+                if let Some(event) = event_pump.wait_event_timeout(time::Duration::from_millis(100))
+                    && !handle_event(event, &mut render)
+                {
+                    break 'running;
                 }
+
                 continue;
             }
             //acquire是垂直同步的阻塞点,前置以降低输入延迟
