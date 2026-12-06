@@ -73,7 +73,7 @@ async fn main() {
             let image_index = match image_index_result {
                 Ok(index) => index,
 
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => continue 'running,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::TIMEOUT) => continue 'running,
                 Err(e) => panic!("Failed to acquire next image: {e:?}"),
             };
             render.draw_frame(image_index);
