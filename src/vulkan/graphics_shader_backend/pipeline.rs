@@ -1,5 +1,4 @@
 use ash::vk;
-use tracing::error;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::CString;
@@ -7,6 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use tracing::{error, warn};
 
 use strum::IntoEnumIterator;
 use tokio::sync::{Semaphore, mpsc};
@@ -50,7 +50,7 @@ impl PipelineMapSlot {
 //多个任务需要共享的编译状态
 pub struct PipelineStore {
     vulkan_device: Arc<ash::Device>,
-    pipeline_cache: RwLock<vk::PipelineCache>,
+    pipeline_cache: RwLock<vk::PipelineCache>,//这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
     old_pipeline_cache_size: AtomicUsize, //这里要用有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
@@ -70,9 +70,12 @@ impl PipelineStore {
                 None,
             ) {
                 Ok(cache) => cache,
-                Err(_) => vulkan_device
-                    .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-                    .expect("Failed to create pipeline cache"),
+                Err(e) => {
+                    warn!("Failed to create pipeline cache with initial data: {}", e);
+                    vulkan_device
+                        .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                        .expect("Failed to create pipeline cache")
+                }
             }
         };
         let old_pipeline_cache_size = AtomicUsize::new(
@@ -186,7 +189,7 @@ impl PipelineStore {
             .logic_op_enable(false) //如果启用，使用逻辑位运算而不是混合
             .attachments(&color_blend_attachments);
         let mut pipeline_rendering_create_info =
-            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&key.color_formats.get_formats());
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(key.color_formats.get_formats());
 
         let dynamic_state_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[
             vk::DynamicState::VIEWPORT_WITH_COUNT,
@@ -227,17 +230,22 @@ impl PipelineStore {
     }
 
     /// 阻塞等待写锁；调用方必须是阻塞线程
+    
     fn flush_cache(&self) {
         let cache_data = {
+            //这里的写锁是为了和创建管线时的读锁互斥,确保获取到的缓存数据是最新的
+            #[allow(clippy::readonly_write_lock)]
             let cache = self.pipeline_cache.write().unwrap();
-            unsafe { self.vulkan_device.get_pipeline_cache_data(*cache) }.unwrap()
+            unsafe { self.vulkan_device.get_pipeline_cache_data(*cache) }.expect("Failed to get pipeline cache data")
         };
 
         let old_size = self.old_pipeline_cache_size.load(Ordering::Relaxed);
+        //第一次写盘的时候如果旧的缓存失效这里就会是小于
         if cache_data.len() <= old_size {
-            return; //和上次写盘的数据相同,不重复写
+            return; //不需要写盘
         }
         let tmp_path = format!("{PIPELINE_CACHE_PATH}.tmp");
+        fs::remove_file(&tmp_path).ok(); // 忽略错误,确保临时文件不存在
         let result: std::io::Result<()> = (|| {
             let mut file = fs::File::create(&tmp_path)?;
             file.write_all(&cache_data)?;
@@ -245,11 +253,11 @@ impl PipelineStore {
             fs::rename(&tmp_path, PIPELINE_CACHE_PATH)?;
             Ok(())
         })();
-        if result.is_err() {
+        if let Err(e) = result {
             let _ = fs::remove_file(&tmp_path); // 不留下半截临时文件
-            error!("Failed to flush pipeline cache");
+            error!("Failed to flush pipeline cache:{}", e);
             return;
-        }
+        };
 
         self.old_pipeline_cache_size.store(cache_data.len(), Ordering::Relaxed);
     }
@@ -282,6 +290,7 @@ impl PipelineStore {
         self.pipeline_layouts_manager.destroy();
         unsafe {
             self.vulkan_device.destroy_shader_module(self.shader_module, None);
+            #[allow(clippy::readonly_write_lock)]
             let cache = self.pipeline_cache.write().unwrap();
             self.vulkan_device.destroy_pipeline_cache(*cache, None);
         }
@@ -334,7 +343,7 @@ async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::Unboun
 
         //表长度到整除点就落盘
         let len = store.pipelines.lock().unwrap().len();
-        if len != 0 && len % cache_flush_interval == 0 && len != flushed_len {
+        if len != 0 && len.is_multiple_of(cache_flush_interval) && len != flushed_len {
             let flush_store = Arc::clone(&store);
             let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
             flushed_len = len;

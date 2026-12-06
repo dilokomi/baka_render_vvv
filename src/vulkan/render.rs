@@ -381,13 +381,13 @@ impl BakaRender {
                         .enumerate_device_extension_properties(*device)
                         .expect("failed to enumerate device extension properties")
                 };
-                for extension in &[vk::KHR_SWAPCHAIN_NAME] {
-                    if !Self::has_extension(&available_extensions, extension) {
-                        return None;
-                    }
+
+                if !Self::has_extension(&available_extensions, vk::KHR_SWAPCHAIN_NAME) {
+                    return None;
                 }
+
                 let queue_family_index =
-                    if let Ok(index) = Self::find_queue_family_index(&vulkan_instance, *device, &surface_loader, surface) {
+                    if let Ok(index) = Self::find_queue_family_index(vulkan_instance, *device, surface_loader, surface) {
                         index
                     } else {
                         return None;
@@ -614,9 +614,9 @@ impl BakaRender {
             let swapchain_format = formats.iter().find(|f| {
                 f.format == vk::Format::R16G16B16A16_SFLOAT && f.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
             });
-            if swapchain_format.is_some() {
+            if let Some(f) = swapchain_format {
                 render_features.insert(RenderFeatures::ColorSpaceSCRGB);
-                return *swapchain_format.unwrap();
+                return *f;
             }
         }
         render_features.remove(RenderFeatures::ColorSpaceSCRGB);
@@ -625,7 +625,7 @@ impl BakaRender {
             f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
         });
 
-        return *swapchain_format.expect("Required swapchain format is not supported");
+        *swapchain_format.expect("Required swapchain format is not supported")
     }
     fn get_swapchain_extent(window: &sdl3::video::Window, swapchain_capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Extent2D {
         let _span = tracing::info_span!("get swapchain extent").entered();
@@ -670,18 +670,17 @@ impl BakaRender {
         swapchain_present_mode: &vk::PresentModeKHR,
     ) -> vk::SwapchainKHR {
         let _span = tracing::info_span!("create swapchain").entered();
-        let image_count;
+
         let prefer_image_count = if swapchain_present_mode == &vk::PresentModeKHR::MAILBOX {
             3
         } else {
             2
         };
-        if swapchain_capabilities.max_image_count > 0 {
-            image_count =
-                prefer_image_count.clamp(swapchain_capabilities.min_image_count, swapchain_capabilities.max_image_count);
+        let image_count = if swapchain_capabilities.max_image_count > 0 {
+            prefer_image_count.clamp(swapchain_capabilities.min_image_count, swapchain_capabilities.max_image_count)
         } else {
-            image_count = prefer_image_count.max(swapchain_capabilities.min_image_count);
-        }
+            prefer_image_count.max(swapchain_capabilities.min_image_count)
+        };
         let image_sharing_mode = vk::SharingMode::EXCLUSIVE;
         let queue_family_indices = vec![]; //EXCLUSIVE模式这里传入空列表
         let swapchain_create_info = vk::SwapchainCreateInfoKHR::default()
