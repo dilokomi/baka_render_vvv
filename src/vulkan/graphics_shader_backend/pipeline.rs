@@ -1,8 +1,10 @@
 use ash::vk;
+use tracing::error;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::CString;
 use std::fs;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
@@ -63,12 +65,15 @@ pub struct PipelineStore {
 impl PipelineStore {
     fn new(vulkan_device: Arc<ash::Device>) -> Self {
         let pipeline_cache = unsafe {
-            vulkan_device
-                .create_pipeline_cache(
-                    &vk::PipelineCacheCreateInfo::default().initial_data(&fs::read(PIPELINE_CACHE_PATH).unwrap_or_default()),
-                    None,
-                )
-                .expect("Failed to create pipeline cache")
+            match vulkan_device.create_pipeline_cache(
+                &vk::PipelineCacheCreateInfo::default().initial_data(&fs::read(PIPELINE_CACHE_PATH).unwrap_or_default()),
+                None,
+            ) {
+                Ok(cache) => cache,
+                Err(_) => vulkan_device
+                    .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                    .expect("Failed to create pipeline cache"),
+            }
         };
         let old_pipeline_cache_size = AtomicUsize::new(
             unsafe { vulkan_device.get_pipeline_cache_data(pipeline_cache) }
@@ -229,11 +234,23 @@ impl PipelineStore {
         };
 
         let old_size = self.old_pipeline_cache_size.load(Ordering::Relaxed);
-        if cache_data.len() == old_size {
+        if cache_data.len() <= old_size {
             return; //和上次写盘的数据相同,不重复写
         }
+        let tmp_path = format!("{PIPELINE_CACHE_PATH}.tmp");
+        let result: std::io::Result<()> = (|| {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(&cache_data)?;
+            file.sync_all()?;
+            fs::rename(&tmp_path, PIPELINE_CACHE_PATH)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp_path); // 不留下半截临时文件
+            error!("Failed to flush pipeline cache");
+            return;
+        }
 
-        fs::write(PIPELINE_CACHE_PATH, &cache_data).expect("Failed to write pipeline cache");
         self.old_pipeline_cache_size.store(cache_data.len(), Ordering::Relaxed);
     }
 
