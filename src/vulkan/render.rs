@@ -127,8 +127,7 @@ impl BakaRender {
         );
         //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
         crate::WINDOW
-            .set(window.as_ref() as *const sdl3::video::Window as usize)
-            .unwrap();
+            .store( &*window as *const _ as *mut _, Ordering::Release);
         //禁用屏幕保护程序
         video_subsystem.disable_screen_saver().unwrap();
         let displays = video_subsystem.displays().expect("Failed to get displays");
@@ -1526,6 +1525,8 @@ impl Drop for BakaRender {
             self.surface_loader.destroy_surface(self.vulkan_surface, None);
             self.vulkan_device.destroy_device(None);
             self.vulkan_instance.destroy_instance(None);
+
+            crate::WINDOW.store(std::ptr::null_mut(), Ordering::Release);
         }
     }
 }
