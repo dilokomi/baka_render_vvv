@@ -351,7 +351,10 @@ async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::Unboun
     //关停: 等所有阻塞任务结束,再落最后一次
     let _all = prewarm_slots.acquire_many(concurrency as u32).await;
     let flush_store = Arc::clone(&store);
-    let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
+    let len = store.pipelines.lock().unwrap().len();
+    if len > flushed_len {
+        let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
+    }
 
     priority_rx.close();
 }
