@@ -18,6 +18,8 @@ use super::{
     ColorFormatsId, FragmentShader, GraphicsShaderBackend, PIPELINE_CACHE_PATH, PipelineDescriptorSetId, PipelineKey,
     PipelineLayoutsManager, VertexShader,
 };
+/// 内嵌的 SPIR-V shader
+const SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv"));
 
 pub struct Pipeline {
     pub handle: vk::Pipeline,
@@ -85,14 +87,11 @@ impl PipelineStore {
         );
 
         let shader_module = unsafe {
+            let mut cursor = std::io::Cursor::new(SHADER_SPV);
+            let shader_code = ash::util::read_spv(&mut cursor).expect("embedded SPIR-V is invalid");
             vulkan_device
-                .create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(bytemuck::cast_slice(
-                        &fs::read("shaders/shader.spv").expect("Failed to read shader file"),
-                    )),
-                    None,
-                )
-                .unwrap()
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&shader_code), None)
+                .expect("Failed to create shader module")
         };
 
         let pipeline_layouts_manager = PipelineLayoutsManager::new(vulkan_device.clone());
