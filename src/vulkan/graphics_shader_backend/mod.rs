@@ -24,7 +24,7 @@ pub enum FragmentShader {
     fragMain,
     fragMainSdr,
 }
-#[derive(Clone, PartialEq, Eq, Hash, EnumCount, IntoStaticStr, EnumIter)]
+#[derive(Clone,Copy, PartialEq, Eq, Hash, EnumCount, IntoStaticStr, EnumIter)]
 pub enum ColorFormatsId{
     HDRSwapchain,
     SDRSwapchain,
@@ -37,7 +37,7 @@ impl ColorFormatsId {
         }
     }
 }
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone,Copy, PartialEq, Eq, Hash)]
 pub struct PipelineKey {
     pub vertex: VertexShader,
     pub fragment: FragmentShader,

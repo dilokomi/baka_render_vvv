@@ -52,8 +52,8 @@ impl PipelineMapSlot {
 //多个任务需要共享的编译状态
 pub struct PipelineStore {
     vulkan_device: Arc<ash::Device>,
-    pipeline_cache: RwLock<vk::PipelineCache>,//这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
-    old_pipeline_cache_size: AtomicUsize, //这里要用有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
+    pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
+    old_pipeline_cache_size: AtomicUsize,      //这里要用有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
 
@@ -115,7 +115,7 @@ impl PipelineStore {
             if slots.contains_key(&key) {
                 return;
             }
-            slots.insert(key.clone(), PipelineMapSlot::Compiling(None));
+            slots.insert(key, PipelineMapSlot::Compiling(None));
         }
 
         let pipeline = Self::_create_pipeline(
@@ -125,13 +125,13 @@ impl PipelineStore {
             self.pipeline_layouts_manager.get_pipeline_layout(key.descriptor_set_layouts),
             &key,
         );
-        self.publish_new(&key, pipeline);
+        self.publish_new(key, pipeline);
     }
 
-    fn publish_new(&self, key: &PipelineKey, pipeline: Arc<Pipeline>) -> Arc<Pipeline> {
+    fn publish_new(&self, key: PipelineKey, pipeline: Arc<Pipeline>) -> Arc<Pipeline> {
         {
             let mut slots = self.pipelines.lock().unwrap();
-            slots.insert(key.clone(), PipelineMapSlot::OptimizationLink(Arc::clone(&pipeline)));
+            slots.insert(key, PipelineMapSlot::OptimizationLink(Arc::clone(&pipeline)));
         }
         self.compile_cv.notify_all();
         pipeline
@@ -229,7 +229,6 @@ impl PipelineStore {
     }
 
     /// 阻塞等待写锁；调用方必须是阻塞线程
-    
     fn flush_cache(&self) {
         let cache_data = {
             //这里的写锁是为了和创建管线时的读锁互斥,确保获取到的缓存数据是最新的
@@ -296,7 +295,7 @@ impl PipelineStore {
     }
 }
 
-/// 唯一的调度任务：优先队列 -> 全量 key 迭代；并发由 prewarm_slots 限制。
+// 因为会遍历所有可能的 pipeline key,所以编译完毕直接结束任务
 async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::UnboundedReceiver<PipelineKey>) {
     let mut keys = PipelineStore::all_pipeline_keys();
 
@@ -310,7 +309,7 @@ async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::Unboun
     //每创建多少条管线落一次盘
     let cache_flush_interval = cores * 8;
     //上次落盘时的表长度,flush_cache()避免device.get_pipeline_cache_data频繁device.get_pipeline_cache_data()
-    let mut flushed_len = 0usize;
+    let mut flushed_len = 0;
 
     loop {
         if store.shutting_down.load(Ordering::Acquire) {
@@ -340,9 +339,9 @@ async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::Unboun
             task_store.create_blocking(key);
         });
 
-        //表长度到整除点就落盘
         let len = store.pipelines.lock().unwrap().len();
-        if len != 0 && len.is_multiple_of(cache_flush_interval) && len != flushed_len {
+        // 这里不要用 len.is_multiple_of(cache_flush_interval) 判断, 因为get_or_create_pipeline会创建fast link管线,可能会跳过整除
+        if len - flushed_len >= cache_flush_interval {
             let flush_store = Arc::clone(&store);
             let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
             flushed_len = len;
@@ -371,7 +370,7 @@ impl PipelineBackend {
         {
             let mut slots = self.store.pipelines.lock().unwrap();
             let mut busy = false; //这个变量表示当前位置正在第一次编译
-            match slots.entry(key.clone()) {
+            match slots.entry(key) {
                 Entry::Occupied(e) => match e.get().usable() {
                     Some(pipeline) => return Arc::clone(pipeline),
                     None => busy = true,
@@ -407,7 +406,7 @@ impl PipelineBackend {
             &key,
         );
 
-        self.store.publish_new(&key, pipeline)
+        self.store.publish_new(key, pipeline)
     }
 
     /// GPL：fast link 创建完成后把优化链接的 key 送进调度任务
