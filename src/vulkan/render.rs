@@ -187,6 +187,7 @@ impl BakaRender {
             &swapchain_format,
             &swapchain_extent,
             &swapchain_present_mode,
+            vk::SwapchainKHR::null(),
         );
         Self::set_hdr_metadata(&hdr_metadata_loader, swapchain);
         let swapchain_images = unsafe {
@@ -668,6 +669,7 @@ impl BakaRender {
         swapchain_format: &vk::SurfaceFormatKHR,
         swapchain_extent: &vk::Extent2D,
         swapchain_present_mode: &vk::PresentModeKHR,
+        old_swapchain: vk::SwapchainKHR, //重建时传旧交换链,让驱动复用资源;首次创建传null
     ) -> vk::SwapchainKHR {
         let _span = tracing::info_span!("create swapchain").entered();
 
@@ -696,6 +698,7 @@ impl BakaRender {
             .pre_transform(swapchain_capabilities.current_transform) //使用当前的预变换(屏幕旋转)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE) //窗口不透明,需要透明改成别的
             .present_mode(*swapchain_present_mode)
+            .old_swapchain(old_swapchain)
             .clipped(true); //裁剪掉,不渲染看不见的区域
         unsafe {
             swapchain_loader
@@ -1401,12 +1404,6 @@ impl BakaRender {
             return;
         }
         unsafe { self.vulkan_device.device_wait_idle().unwrap() };
-        for image_view in &self.swapchain_image_views {
-            //image view需要手动清理,因为是实现了copy的对象
-            unsafe { self.vulkan_device.destroy_image_view(*image_view, None) };
-        }
-        self.swapchain_image_views.clear();
-        unsafe { self.swapchain_loader.destroy_swapchain(self.swapchain, None) };
 
         let swapchain_format = Self::choose_swapchain_formats(
             self.vulkan_physical_device,
@@ -1432,14 +1429,27 @@ impl BakaRender {
             info!("Swapchain present mode changed to {swapchain_present_mode:?}");
         }
         self.swapchain_present_mode = swapchain_present_mode;
-        self.swapchain = Self::create_swapchain(
+
+        //先把新交换链建出来(传入旧链让驱动复用资源),再销毁旧链
+        let old_swapchain = self.swapchain;
+        let new_swapchain = Self::create_swapchain(
             &self.vulkan_surface,
             &self.swapchain_loader,
             &swapchain_capabilities,
             &self.swapchain_format,
             &self.swapchain_extent,
             &self.swapchain_present_mode,
+            old_swapchain,
         );
+        //新链创建后旧链已经 retired,此时销毁它的 image view 和句柄是安全的(前面已 wait_idle)
+        for image_view in &self.swapchain_image_views {
+            //image view需要手动清理,因为是实现了copy的对象
+            unsafe { self.vulkan_device.destroy_image_view(*image_view, None) };
+        }
+        self.swapchain_image_views.clear();
+        unsafe { self.swapchain_loader.destroy_swapchain(old_swapchain, None) };
+        self.swapchain = new_swapchain;
+
         Self::set_hdr_metadata(&self.hdr_metadata_loader, self.swapchain);
         self.swapchain_images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain).unwrap() };
         self.swapchain_image_views =
