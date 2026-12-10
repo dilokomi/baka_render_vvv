@@ -12,6 +12,8 @@ use strum::IntoEnumIterator;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task;
 
+use crate::vulkan::graphics_shader_backend::pipeline;
+
 use super::super::Vertex;
 use super::super::render::MAX_FRAMES_IN_FLIGHT;
 use super::{
@@ -39,14 +41,6 @@ pub enum PipelineMapSlot {
     FastLink(Arc<Pipeline>),
     /// 传统管线，或 GPL 的优化链接结果
     OptimizationLink(Arc<Pipeline>),
-}
-impl PipelineMapSlot {
-    pub fn usable(&self) -> Option<&Arc<Pipeline>> {
-        match self {
-            PipelineMapSlot::Compiling(pipeline) => pipeline.as_ref(),
-            PipelineMapSlot::FastLink(pipeline) | PipelineMapSlot::OptimizationLink(pipeline) => Some(pipeline),
-        }
-    }
 }
 
 //多个任务需要共享的编译状态
@@ -369,14 +363,18 @@ pub struct PipelineBackend {
 
 impl PipelineBackend {
     /// 帧路径：没有就当场编，别人在编就等
-    fn get_or_create_pipeline(&self, key: PipelineKey) -> Arc<Pipeline> {
+    fn get_or_create_pipeline(&self, key: PipelineKey) -> (Arc<Pipeline>, bool) {
         {
             let mut slots = self.store.pipelines.lock().unwrap();
             let mut busy = false; //这个变量表示当前位置正在第一次编译
             match slots.entry(key) {
-                Entry::Occupied(e) => match e.get().usable() {
-                    Some(pipeline) => return Arc::clone(pipeline),
-                    None => busy = true,
+                Entry::Occupied(e) => match e.get() {
+                    PipelineMapSlot::Compiling(option) => match option {
+                        Some(pipeline) => return (Arc::clone(pipeline), true),
+                        None => busy = true,
+                    },
+                    PipelineMapSlot::FastLink(pipeline) => return (Arc::clone(pipeline), true),
+                    PipelineMapSlot::OptimizationLink(pipeline) => return (Arc::clone(pipeline), false),
                 },
                 Entry::Vacant(v) => {
                     v.insert(PipelineMapSlot::Compiling(None));
@@ -385,14 +383,16 @@ impl PipelineBackend {
 
             if busy {
                 loop {
-                    slots = self.store.compile_cv.wait(slots).unwrap(); //这里会释放锁并等待通知
+                    slots = self.store.compile_cv.wait(slots).unwrap(); //这里会 释放锁 并等待通知 只有别的地方正在第一次编译才会进入这里,所以主要调度器不需要通知
                     match slots.get(&key) {
-                        Some(slot) => {
-                            if let Some(pipeline) = slot.usable() {
-                                return Arc::clone(pipeline);
-                            }
-                            //还是 Compiling，继续等
-                        }
+                        Some(slot) => match slot {
+                            PipelineMapSlot::Compiling(option) => match option {
+                                Some(pipeline) => return (Arc::clone(pipeline), true),
+                                None => continue,
+                            },
+                            PipelineMapSlot::FastLink(pipeline) => return (Arc::clone(pipeline), true),
+                            PipelineMapSlot::OptimizationLink(pipeline) => return (Arc::clone(pipeline), false),
+                        },
                         None => unreachable!("PipelineMapSlot不应该被移除"),
                     }
                 }
@@ -408,8 +408,8 @@ impl PipelineBackend {
                 .get_pipeline_layout(key.descriptor_set_layouts),
             &key,
         );
-
-        self.store.publish_new(key, pipeline)
+        //后面换上fastlink要把这里的false改成true
+        (self.store.publish_new(key, pipeline), false)
     }
 
     /// GPL：fast link 创建完成后把优化链接的 key 送进调度任务
@@ -440,13 +440,16 @@ impl GraphicsShaderBackend for PipelineBackend {
         self.store.pipeline_layouts_manager.get_pipeline_layout(id)
     }
     fn bind_shader(&mut self, command_buffer: vk::CommandBuffer, shader_key: PipelineKey, frame_index: usize) {
-        let pipeline = self.get_or_create_pipeline(shader_key);
+        let (pipeline, fast_link) = self.get_or_create_pipeline(shader_key);
         unsafe {
             self.store
                 .vulkan_device
                 .cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.handle)
         };
-        self.retained[frame_index].push(pipeline);
+
+        if fast_link {
+            self.retained[frame_index].push(pipeline);
+        }
     }
 
     fn release_frame(&mut self, frame_index: usize) {
