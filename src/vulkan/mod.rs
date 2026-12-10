@@ -1,7 +1,7 @@
-pub mod render;
 mod graphics_shader_backend;
-use render::{Vertex};
+pub mod render;
 use glam::{Vec2, Vec3};
+use render::Vertex;
 pub const VERTEXS: [Vertex; 4] = [
     Vertex {
         pos: Vec2::new(-0.5, -0.5),

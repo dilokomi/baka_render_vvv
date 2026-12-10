@@ -12,8 +12,6 @@ use strum::IntoEnumIterator;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task;
 
-use crate::vulkan::graphics_shader_backend::pipeline;
-
 use super::super::Vertex;
 use super::super::render::MAX_FRAMES_IN_FLIGHT;
 use super::{
@@ -88,7 +86,7 @@ impl PipelineStore {
                 .expect("Failed to create shader module")
         };
 
-        let pipeline_layouts_manager = PipelineLayoutsManager::new(vulkan_device.clone());
+        let pipeline_layouts_manager = PipelineLayoutsManager::new(Arc::clone(&vulkan_device));
 
         Self {
             vulkan_device,
@@ -453,7 +451,7 @@ impl GraphicsShaderBackend for PipelineBackend {
     }
 
     fn release_frame(&mut self, frame_index: usize) {
-        let mut retained = &mut self.retained[frame_index];
+        let retained = &mut self.retained[frame_index];
         retained.clear();
     }
 
