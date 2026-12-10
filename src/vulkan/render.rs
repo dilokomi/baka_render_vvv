@@ -97,13 +97,13 @@ pub struct BakaRender {
     uniform_buffers: [vk::Buffer; MAX_FRAMES_IN_FLIGHT],
     uniform_buffers_memory: [vk::DeviceMemory; MAX_FRAMES_IN_FLIGHT],
     uniform_buffers_mapped: [*mut UniformBufferObject; MAX_FRAMES_IN_FLIGHT], //保留mapped不需要每一帧都map
-    command_buffers: Vec<vk::CommandBuffer>,
+    command_buffers: [vk::CommandBuffer; MAX_FRAMES_IN_FLIGHT],
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets: [Box<[vk::DescriptorSet]>; MAX_FRAMES_IN_FLIGHT],
 
-    present_complete_semaphores: Vec<vk::Semaphore>,
+    present_complete_semaphores: [vk::Semaphore; MAX_FRAMES_IN_FLIGHT],
     render_finished_semaphores: Vec<vk::Semaphore>,
-    in_flight_fences: Vec<vk::Fence>,
+    in_flight_fences: [vk::Fence; MAX_FRAMES_IN_FLIGHT],
 }
 impl BakaRender {
     fn has_extension(extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
@@ -231,16 +231,17 @@ impl BakaRender {
             &vulkan_device,
             &uniform_buffers,
         );
-        let command_buffers = unsafe {
-            vulkan_device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(command_pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(MAX_FRAMES_IN_FLIGHT as u32),
-                )
-                .expect("Failed to allocate Vulkan Command Buffer")
-        };
+        let command_buffers: [vk::CommandBuffer; MAX_FRAMES_IN_FLIGHT] = unsafe {
+            vulkan_device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(MAX_FRAMES_IN_FLIGHT as u32),
+            )
+        }
+        .expect("Failed to allocate Vulkan Command Buffer")
+        .try_into()
+        .expect("Failed to convert Vulkan Command Buffers to fixed-size array");
         let (present_complete_semaphores, render_finished_semaphores, in_flight_fences) =
             Self::create_sync_objects(swapchain_images.len(), &vulkan_device);
         info!("Vulkan initialized successfully with features: {:?}", render_features);
@@ -295,42 +296,39 @@ impl BakaRender {
         render_features: &mut RenderFeatures,
     ) -> ash::Instance {
         let _span = tracing::info_span!("instance create").entered();
-        let mut layers: Vec<&str> = Vec::new();
-        if cfg!(debug_assertions) {
-            //只在debug模式下启用验证层
-            layers.push("VK_LAYER_KHRONOS_validation");
-        }
-        //InstanceCreateInfo需要*const *const i8,这里必须创建两个vec保证变量存活
-        let c_layers: Vec<CString> = layers.iter().map(|s| CString::new(*s).unwrap()).collect();
-        let ptr_layers: Vec<*const i8> = c_layers.iter().map(|s| s.as_ptr()).collect();
+        const VALIDATION_LAYER: &std::ffi::CStr = c"VK_LAYER_KHRONOS_validation";
 
+        let ptr_layers = [VALIDATION_LAYER.as_ptr()];
+        let enabled_layers: &[*const i8] = if cfg!(debug_assertions) { &ptr_layers } else { &[] };//这里切片一下就允许不同长度的数组了
+        if cfg!(debug_assertions){
+            info!("Validation layer enabled");
+        }
         let available_extensions = unsafe { vulkan_entry.enumerate_instance_extension_properties(None).unwrap() };
 
         //SDL 需要的扩展是硬要求
         let sdl_extensions = window.vulkan_instance_extensions().unwrap();
-        let mut c_extensions: Vec<CString> = Vec::with_capacity(sdl_extensions.len() + 1);
-        for extension in &sdl_extensions {
-            let c_extension = CString::new(extension.clone()).unwrap();
+        let mut sdl_c_extensions: Vec<CString> = Vec::with_capacity(sdl_extensions.len() + 1); //所有权在这里
+        let mut extension_ptrs: Vec<*const i8> = Vec::with_capacity(sdl_extensions.len() + 1); //这里是ptr,所有权不在这里
+        for extension in sdl_extensions {
+            let c_extension = CString::new(extension.into_bytes()).unwrap();
             if !Self::has_extension(&available_extensions, c_extension.as_c_str()) {
                 panic!("SDL-required Vulkan extension {} not found", c_extension.to_str().unwrap());
             }
-            c_extensions.push(c_extension);
+            extension_ptrs.push(c_extension.as_ptr());
+            sdl_c_extensions.push(c_extension);
         }
 
         if Self::has_extension(&available_extensions, vk::EXT_SWAPCHAIN_COLORSPACE_NAME) {
-            c_extensions.push(vk::EXT_SWAPCHAIN_COLORSPACE_NAME.into());
+            extension_ptrs.push(vk::EXT_SWAPCHAIN_COLORSPACE_NAME.as_ptr());
             render_features.insert(RenderFeatures::ColorSpace);
             info!("VK_EXT_swapchain_colorspace supported");
         }
 
-        let ptr_extensions: Vec<*const i8> = c_extensions.iter().map(|s| s.as_ptr()).collect();
         let app_info = vk::ApplicationInfo::default().api_version(VK_API_VERSION);
         let instance_create_info = vk::InstanceCreateInfo::default()
             .application_info(&app_info)
-            .enabled_layer_names(&ptr_layers)
-            .enabled_extension_names(&ptr_extensions);
-        info!("layers: {:?}", layers);
-        info!("extensions: {:?}", c_extensions);
+            .enabled_layer_names(enabled_layers)
+            .enabled_extension_names(&extension_ptrs);
         unsafe {
             vulkan_entry
                 .create_instance(&instance_create_info, None)
@@ -547,11 +545,9 @@ impl BakaRender {
         }
         let extension_ptrs: Vec<*const i8> = extensions.iter().map(|s| s.as_ptr()).collect();
         let priorities = [1.0f32];
-        let queue_create_infos = vec![
-            vk::DeviceQueueCreateInfo::default()
-                .queue_family_index(queue_family_index)
-                .queue_priorities(&priorities),
-        ];
+        let queue_create_infos = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family_index)
+            .queue_priorities(&priorities)];
 
         let mut features11 = vk::PhysicalDeviceVulkan11Features::default()
         // .shader_draw_parameters(true)//可以让着色器知道当前是第几个顶点
@@ -684,7 +680,7 @@ impl BakaRender {
             prefer_image_count.max(swapchain_capabilities.min_image_count)
         };
         let image_sharing_mode = vk::SharingMode::EXCLUSIVE;
-        let queue_family_indices = vec![]; //EXCLUSIVE模式这里传入空列表
+        let queue_family_indices = []; //EXCLUSIVE模式这里传入空列表
         let swapchain_create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(*surface)
             .min_image_count(image_count)
@@ -801,14 +797,18 @@ impl BakaRender {
     fn create_sync_objects(
         swapchain_images_len: usize,
         device: &ash::Device,
-    ) -> (Vec<vk::Semaphore>, Vec<vk::Semaphore>, Vec<vk::Fence>) {
-        let mut present_complete_semaphores = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+    ) -> (
+        [vk::Semaphore; MAX_FRAMES_IN_FLIGHT],
+        Vec<vk::Semaphore>,
+        [vk::Fence; MAX_FRAMES_IN_FLIGHT],
+    ) {
+        let mut present_complete_semaphores = [vk::Semaphore::null(); MAX_FRAMES_IN_FLIGHT];
         let mut render_finished_semaphores = Vec::with_capacity(swapchain_images_len);
-        let mut in_flight_fences = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
+        let mut in_flight_fences = [vk::Fence::null(); MAX_FRAMES_IN_FLIGHT];
 
         let semaphore_info = vk::SemaphoreCreateInfo::default();
         let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED); // 初始状态为信号状态
-        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+        for i in 0..MAX_FRAMES_IN_FLIGHT {
             let present_complete_semaphore = unsafe {
                 device
                     .create_semaphore(&semaphore_info, None)
@@ -820,8 +820,8 @@ impl BakaRender {
                     .create_fence(&fence_info, None)
                     .expect("Failed to create in-flight fence")
             };
-            present_complete_semaphores.push(present_complete_semaphore);
-            in_flight_fences.push(in_flight_fence);
+            present_complete_semaphores[i] = present_complete_semaphore;
+            in_flight_fences[i] = in_flight_fence;
         }
         for _ in 0..swapchain_images_len {
             let render_finished_semaphore = unsafe {

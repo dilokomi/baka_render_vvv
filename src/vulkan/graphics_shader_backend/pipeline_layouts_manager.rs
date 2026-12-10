@@ -13,18 +13,24 @@ pub enum DescriptorSetLayoutId {
 }
 
 impl DescriptorSetLayoutId {
-    fn bindings(self) -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
+    fn bindings(self) -> &'static [vk::DescriptorSetLayoutBinding<'static>] {
         match self {
-            Self::Camera => vec![
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+            //这里不能用::default(),因为trait 方法不能作为编译期常量
+            //TODO 等#![feature(const_default)]进正式版用::default()
+            Self::Camera => &[
+                vk::DescriptorSetLayoutBinding {
+                    binding: 0,
+                    descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+                    descriptor_count: 1,
+                    stage_flags: vk::ShaderStageFlags::VERTEX,
+                    p_immutable_samplers: std::ptr::null(),
+                    _marker: std::marker::PhantomData,
+                },
             ],
         }
     }
 }
+
 #[repr(usize)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount, EnumIter)]
 pub enum PipelineDescriptorSetId {
