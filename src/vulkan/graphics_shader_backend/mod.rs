@@ -48,10 +48,10 @@ pub struct PipelineKey {
 pub trait GraphicsShaderBackend {
     fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout;
     fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout];
-    fn bind_shader(&self, command_buffer: vk::CommandBuffer, shader_key: PipelineKey, frame_index: usize);
+    fn bind_shader(&mut self, command_buffer: vk::CommandBuffer, shader_key: PipelineKey, frame_index: usize);
 
-    fn release_frame(&self, frame_index: usize);
-    fn destroy(&self); //drop没办法控制销毁顺序
+    fn release_frame(&mut self, frame_index: usize);
+    fn destroy(&mut self); //drop没办法控制销毁顺序
 }
 
 pub fn choose_backend(vulkan_device: Arc<ash::Device>, _render_features: &RenderFeatures) -> Box<dyn GraphicsShaderBackend> {

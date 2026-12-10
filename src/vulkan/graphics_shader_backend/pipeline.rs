@@ -361,10 +361,10 @@ async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::Unboun
 
 pub struct PipelineBackend {
     store: Arc<PipelineStore>,
-    dispatcher: Mutex<task::JoinHandle<()>>,
+    dispatcher: task::JoinHandle<()>,
     /// 高优先级任务队列：GPL 创建完 fast link 后把优化 link 的 key 从这里送进调度任务
     priority_tx: mpsc::UnboundedSender<PipelineKey>,
-    retained: [Mutex<Vec<Arc<Pipeline>>>; MAX_FRAMES_IN_FLIGHT], //优化链接的管线可以替换掉fast链接的管线,存在这里避免释放
+    retained: [Vec<Arc<Pipeline>>; MAX_FRAMES_IN_FLIGHT], //优化链接的管线可以替换掉fast链接的管线,存在这里避免释放
 }
 
 impl PipelineBackend {
@@ -425,7 +425,7 @@ impl PipelineBackend {
 
         Self {
             store,
-            dispatcher: Mutex::new(dispatcher),
+            dispatcher,
             priority_tx,
             retained: Default::default(),
         }
@@ -439,36 +439,35 @@ impl GraphicsShaderBackend for PipelineBackend {
     fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.store.pipeline_layouts_manager.get_pipeline_layout(id)
     }
-    fn bind_shader(&self, command_buffer: vk::CommandBuffer, shader_key: PipelineKey, frame_index: usize) {
+    fn bind_shader(&mut self, command_buffer: vk::CommandBuffer, shader_key: PipelineKey, frame_index: usize) {
         let pipeline = self.get_or_create_pipeline(shader_key);
         unsafe {
             self.store
                 .vulkan_device
                 .cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline.handle)
         };
-        self.retained[frame_index].lock().unwrap().push(pipeline);
+        self.retained[frame_index].push(pipeline);
     }
 
-    fn release_frame(&self, frame_index: usize) {
-        let mut retained = self.retained[frame_index].lock().unwrap();
+    fn release_frame(&mut self, frame_index: usize) {
+        let mut retained = &mut self.retained[frame_index];
         retained.clear();
     }
 
-    fn destroy(&self) {
+    fn destroy(&mut self) {
         //1. 置关闭标志：调度任务下一轮就退出，不再分配新的编译任务
         self.store.shutting_down.store(true, Ordering::SeqCst);
 
         //2. 阻塞等待调度任务退出(它内部会等所有在飞编译结束)
-        let mut dispatcher = self.dispatcher.lock().unwrap();
-        if !dispatcher.is_finished() {
+        if !self.dispatcher.is_finished() {
             tokio::task::block_in_place(|| {
-                let _ = tokio::runtime::Handle::current().block_on(&mut *dispatcher);
+                let _ = tokio::runtime::Handle::current().block_on(&mut self.dispatcher);
             });
         }
 
         //3. 释放每帧保活的引用
-        for retained in &self.retained {
-            retained.lock().unwrap().clear();
+        for retained in &mut self.retained {
+            retained.clear();
         }
 
         //4. 销毁管线 / layout / shader module / cache
