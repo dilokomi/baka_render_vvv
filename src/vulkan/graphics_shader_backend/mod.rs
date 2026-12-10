@@ -8,9 +8,9 @@ use strum_macros::{EnumCount, EnumIter, IntoStaticStr};
 mod pipeline_layouts_manager;
 
 use super::render::RenderFeatures;
-pub use pipeline_layouts_manager::descriptor_pool_requirements;
 pub use pipeline_layouts_manager::PipelineDescriptorSetId;
 pub use pipeline_layouts_manager::PipelineLayoutsManager;
+pub use pipeline_layouts_manager::descriptor_pool_requirements;
 const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
 
 #[allow(non_camel_case_types)]
@@ -24,8 +24,8 @@ pub enum FragmentShader {
     fragMain,
     fragMainSdr,
 }
-#[derive(Clone,Copy, PartialEq, Eq, Hash, EnumCount, IntoStaticStr, EnumIter)]
-pub enum ColorFormatsId{
+#[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount, IntoStaticStr, EnumIter)]
+pub enum ColorFormatsId {
     HDRSwapchain,
     SDRSwapchain,
 }
@@ -37,7 +37,7 @@ impl ColorFormatsId {
         }
     }
 }
-#[derive(Clone,Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PipelineKey {
     pub vertex: VertexShader,
     pub fragment: FragmentShader,

@@ -196,7 +196,7 @@ impl BakaRender {
                 .expect("Failed to get swapchain images")
         };
         let swapchain_image_views = Self::create_swapchain_image_views(&vulkan_device, &swapchain_format, &swapchain_images);
-        let shader_backend = choose_backend(vulkan_device.clone(), &render_features);
+        let shader_backend = choose_backend(Arc::clone(&vulkan_device), &render_features);
 
         let command_pool = unsafe {
             vulkan_device
@@ -299,8 +299,8 @@ impl BakaRender {
         const VALIDATION_LAYER: &std::ffi::CStr = c"VK_LAYER_KHRONOS_validation";
 
         let ptr_layers = [VALIDATION_LAYER.as_ptr()];
-        let enabled_layers: &[*const i8] = if cfg!(debug_assertions) { &ptr_layers } else { &[] };//这里切片一下就允许不同长度的数组了
-        if cfg!(debug_assertions){
+        let enabled_layers: &[*const i8] = if cfg!(debug_assertions) { &ptr_layers } else { &[] }; //这里切片一下就允许不同长度的数组了
+        if cfg!(debug_assertions) {
             info!("Validation layer enabled");
         }
         let available_extensions = unsafe { vulkan_entry.enumerate_instance_extension_properties(None).unwrap() };

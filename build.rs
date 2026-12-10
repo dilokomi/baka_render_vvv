@@ -1,6 +1,6 @@
 use std::{env, error::Error, path::PathBuf, process::Command};
-    
-fn main() -> Result<(), Box<dyn Error>>{
+
+fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=shaders/");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR not set")?);
@@ -13,10 +13,10 @@ fn main() -> Result<(), Box<dyn Error>>{
         .args(["-O3", "-target", "spirv", "-profile", "spirv_1_6", "-fvk-use-entrypoint-name"])
         .arg("-o")
         .arg(&output)
-        .output()
-        ?;
+        .output()?;
 
-     if !output.status.success() {                   // spv编译失败在这里返回
+    if !output.status.success() {
+        // spv编译失败在这里返回
         return Err(format!(
             "slangc failed with {}\nstdout:\n{}\nstderr:\n{}",
             output.status,
