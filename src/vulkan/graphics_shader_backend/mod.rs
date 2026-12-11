@@ -4,6 +4,7 @@ use ash::vk;
 
 mod pipeline;
 use pipeline::PipelineBackend;
+use strum::EnumCount;
 use strum_macros::{EnumCount, EnumIter, IntoStaticStr};
 mod pipeline_layouts_manager;
 
@@ -14,17 +15,20 @@ pub use pipeline_layouts_manager::descriptor_pool_requirements;
 const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
 
 #[allow(non_camel_case_types)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount, IntoStaticStr, EnumIter)]
+#[repr(usize)]
+#[derive(Clone, Copy, EnumCount, IntoStaticStr, EnumIter)]
 pub enum VertexShader {
     vertMain,
 }
 #[allow(non_camel_case_types)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount, IntoStaticStr, EnumIter)]
+#[repr(usize)]
+#[derive(Clone, Copy, EnumCount, IntoStaticStr, EnumIter)]
 pub enum FragmentShader {
     fragMain,
     fragMainSdr,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount, IntoStaticStr, EnumIter)]
+#[repr(usize)]
+#[derive(Clone, Copy, EnumCount, IntoStaticStr, EnumIter)]
 pub enum ColorFormatsId {
     HDRSwapchain,
     SDRSwapchain,
@@ -37,12 +41,27 @@ impl ColorFormatsId {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy)]
 pub struct PipelineKey {
     pub vertex: VertexShader,
     pub fragment: FragmentShader,
     pub descriptor_set_layouts: PipelineDescriptorSetId,
     pub color_formats: ColorFormatsId,
+}
+
+impl PipelineKey {
+    /// 四个维度拍平后的槽位总数，维度顺序：[vertex][fragment][descriptor_set_layouts][color_formats]
+    const COUNT: usize = VertexShader::COUNT * FragmentShader::COUNT * PipelineDescriptorSetId::COUNT * ColorFormatsId::COUNT;
+}
+
+impl From<PipelineKey> for usize {
+    /// 拍平下标，顺序与 `PipelineKey::COUNT` 一致；这是唯一的下标计算入口，避免手写维度顺序时写错
+    fn from(key: PipelineKey) -> usize {
+        let index = key.vertex as usize;
+        let index = index * FragmentShader::COUNT + key.fragment as usize;
+        let index = index * PipelineDescriptorSetId::COUNT + key.descriptor_set_layouts as usize;
+        index * ColorFormatsId::COUNT + key.color_formats as usize
+    }
 }
 
 pub trait GraphicsShaderBackend {
