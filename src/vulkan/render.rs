@@ -66,7 +66,7 @@ struct UniformBufferObject {
 }
 
 pub struct BakaRender {
-    window: Box<sdl3::video::Window>,
+    window: Arc<sdl3::video::Window>,
     render_features: RenderFeatures,
     frame_index: usize, //并行帧的index,不是交换链图像
     swapchain_needs_recreate: bool,
@@ -113,30 +113,9 @@ impl BakaRender {
         })
     }
 
-    pub fn new(video_subsystem: &VideoSubsystem) -> Self {
+    pub fn new(window: Arc<sdl3::video::Window>) -> Self {
         let _span = tracing::info_span!("render init").entered();
-        let window = Box::new(
-            //用于报错弹窗的全局常量需要固定的指针,但是构造rust结构体是一次move,栈上变量move可能会移动
-            video_subsystem
-                .window("baka_render", 800, 600)
-                .position_centered()
-                .resizable()
-                .vulkan()
-                .build()
-                .unwrap(),
-        );
-        //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
-        crate::WINDOW.store(&*window as *const _ as *mut _, Ordering::Release);
-        //禁用屏幕保护程序
-        video_subsystem.disable_screen_saver().unwrap();
-        let displays = video_subsystem.displays().expect("Failed to get displays");
-        info!("Number of displays: {}", displays.len());
-        //TODO 多显示器
-        let display = displays.first().unwrap();
-        let display_name = display.get_name().unwrap_or("Unknown Display".to_string());
-        info!("Primary display: {}", display_name);
-        let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
-        let _display_modes = display.get_fullscreen_modes().unwrap();
+
         //
 
         let mut render_features = RenderFeatures::empty();
@@ -1551,7 +1530,6 @@ impl Drop for BakaRender {
             self.vulkan_device.destroy_device(None);
             self.vulkan_instance.destroy_instance(None);
 
-            crate::WINDOW.store(std::ptr::null_mut(), Ordering::Release);
         }
     }
 }

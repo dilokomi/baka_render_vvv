@@ -1,15 +1,17 @@
 use ash::vk::{self};
-use sdl3::{event::Event, messagebox, video::Window};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use sdl3::{event::Event};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::VecDeque, fs::File, time};
 use tracing::info;
-mod vulkan;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-use vulkan::render::BakaRender;
 
-/// 保存主窗口的地址，供 panic 钩子作为弹窗的父窗口使用。
-static WINDOW: AtomicPtr<Window> = AtomicPtr::new(std::ptr::null_mut());
-static PANICKED: AtomicBool = AtomicBool::new(false); //标记是否已经发生过 panic,防止多次弹窗
+mod vulkan;
+use vulkan::render::BakaRender;
+mod panic_hook;
+use panic_hook::{install_panic_hook, set_main_window};
+
+pub static SDL_LOOP: AtomicBool = AtomicBool::new(false); //运行之前是false
 #[tokio::main]
 async fn main() {
     let file = File::create("app.log").unwrap();
@@ -17,30 +19,32 @@ async fn main() {
     let stdout_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stdout);
     let file_layer = tracing_subscriber::fmt::layer().with_writer(file_out);
     tracing_subscriber::registry().with(stdout_layer).with(file_layer).init();
-    std::panic::set_hook(Box::new(|e| {
-        let msg = format!("panic at {e}\nbacktrace:\n{}", std::backtrace::Backtrace::force_capture());
-        //自定义钩子会顶掉默认的 panic 打印，所以这里要自己把原因写出来
-        eprintln!("{msg}");
-        //因为后面是std::process::abort(),non_blocking日志会导致可能没来得及写盘
-        let _ = std::fs::OpenOptions::new()
-            .append(true)
-            .open("app.log")
-            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
-        if !PANICKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            //只在第一次panic时显示弹窗
-            let window_ptr = WINDOW.load(Ordering::Acquire);
-            let window = if window_ptr.is_null() {
-                None
-            } else {
-                Some(unsafe { &*window_ptr })
-            };
-            let _ = messagebox::show_simple_message_box(messagebox::MessageBoxFlag::ERROR, "error", &e.to_string(), window);
-        }
-    }));
+    install_panic_hook();
     let sdl_context = sdl3::init().unwrap();
     let video_subsystem = sdl_context.video().unwrap();
     info!("platform: {}", std::env::consts::OS);
-    let mut render = BakaRender::new(&video_subsystem);
+    let window = Arc::new(
+        video_subsystem
+            .window("baka_render", 800, 600)
+            .position_centered()
+            .resizable()
+            .vulkan()
+            .build()
+            .unwrap(),
+    );
+    //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
+    set_main_window(Some(&window));
+    //禁用屏幕保护程序
+    video_subsystem.disable_screen_saver().unwrap();
+    let displays = video_subsystem.displays().expect("Failed to get displays");
+    info!("Number of displays: {}", displays.len());
+    //TODO 多显示器
+    let display = displays.first().unwrap();
+    let display_name = display.get_name().unwrap_or("Unknown Display".to_string());
+    info!("Primary display: {}", display_name);
+    let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
+    let _display_modes = display.get_fullscreen_modes().unwrap();
+    let mut render = BakaRender::new(Arc::clone(&window));
 
     {
         let _span = tracing::info_span!("main loop").entered();
@@ -52,11 +56,14 @@ async fn main() {
         let mut last_frame_end = time::Instant::now(); //上一帧结束时刻,第一帧的间隔会偏大
         let mut deadline = time::Instant::now();
         info!("Starting main loop");
-        'running: loop {
+        SDL_LOOP.store(true, Ordering::Release);
+        //TODO 把渲染放到单独线程,主循环线程不应该存在阻塞
+        'running: while SDL_LOOP.load(Ordering::Acquire) {
             if !render.should_render() {
                 if let Some(event) = event_pump.wait_event_timeout(time::Duration::from_millis(100))
                     && !handle_event(event, &mut render)
                 {
+                    SDL_LOOP.store(false, Ordering::Release);
                     break 'running;
                 }
 
@@ -67,6 +74,7 @@ async fn main() {
 
             for event in event_pump.poll_iter() {
                 if !handle_event(event, &mut render) {
+                    SDL_LOOP.store(false, Ordering::Release);
                     break 'running;
                 }
             }
@@ -126,6 +134,8 @@ async fn main() {
             }
         }
         render.wait_idle();
+        drop(render);//这里手动释放确保window更晚释放
+        set_main_window(None);
     }
 }
 

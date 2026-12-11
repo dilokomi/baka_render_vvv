@@ -395,6 +395,7 @@ impl PipelineBackend {
                     // 别人正在第一次编译：wait 会释放表锁
                     PipelineSlot::Compiling(None) => {}
                 }
+                //TODO 把渲染放到单独线程,这里会阻塞主线程
                 pipelines = self.store.compile_cv.wait(pipelines).unwrap();
             }
             self.store.set_pipeline(&mut pipelines, key, PipelineSlot::Compiling(None));
