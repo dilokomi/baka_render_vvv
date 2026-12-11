@@ -140,7 +140,7 @@ impl BakaRender {
         //
 
         let mut render_features = RenderFeatures::empty();
-        let _vulkan_entry = unsafe { ash::Entry::load().unwrap() };
+        let _vulkan_entry = unsafe { ash::Entry::load().expect("Failed to load vulkan entry") };
         let vulkan_instance = Self::create_vulkan_instance(&window, &_vulkan_entry, &mut render_features);
         let surface_loader = ash::khr::surface::Instance::new(&_vulkan_entry, &vulkan_instance);
         let vulkan_surface = Self::create_surface(&window, &vulkan_instance);
