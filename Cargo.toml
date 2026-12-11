@@ -19,7 +19,9 @@ half = "2.7.1"
 strum = "0.28"
 strum_macros = "0.28"
 [profile.dev]
+panic = "abort"
 debug = "line-tables-only"
 [profile.release]
+panic = "abort"
 lto = true
 strip = true

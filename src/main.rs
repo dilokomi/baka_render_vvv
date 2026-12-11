@@ -36,7 +36,6 @@ async fn main() {
             };
             let _ = messagebox::show_simple_message_box(messagebox::MessageBoxFlag::ERROR, "error", &e.to_string(), window);
         }
-        std::process::abort(); //线程panic默认不会终止整个进程
     }));
     let sdl_context = sdl3::init().unwrap();
     let video_subsystem = sdl_context.video().unwrap();
