@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use tracing::{error, warn};
 
 use strum::IntoEnumIterator;
@@ -28,7 +28,6 @@ impl Drop for Pipeline {
         unsafe { self.device.destroy_pipeline(self.handle, None) };
     }
 }
-
 enum PipelineSlot {
     /// 还没创建过任何管线
     None,
@@ -41,43 +40,6 @@ enum PipelineSlot {
     OptimizationLink(Arc<Pipeline>),
 }
 
-/// 槽位表：counting 和数组放在同一把锁下，写槽位必须走 set() 才能保证计数一致
-struct PipelineTable {
-    slots: [PipelineSlot; PipelineKey::COUNT],
-    /// 非 Idle 的槽位数量，等于原来 HashMap 的 len
-    len: usize,
-}
-
-impl PipelineTable {
-    fn new() -> Self {
-        Self {
-            slots: [const { PipelineSlot::None }; PipelineKey::COUNT],
-            len: 0,
-        }
-    }
-
-    /// 写槽位并维护 len。
-    /// 槽位一旦创建就不会再写回 None（只有 clear() 批量重置），所以这里只可能 +1；
-    /// 如果真收到 None，说明状态机写错了，直接 panic。
-    fn set(&mut self, key: PipelineKey, slot: PipelineSlot) {
-        if matches!(slot, PipelineSlot::None) {
-            unreachable!("PipelineSlot::None 只能由 clear() 写回");
-        }
-        let index = usize::from(key);
-        //只有从无到有需要增加计数
-        if matches!(self.slots[index], PipelineSlot::None) {
-            self.len += 1;
-        }
-        self.slots[index] = slot;
-    }
-
-    fn clear(&mut self) {
-        // Pipeline::drop 在这里执行
-        self.slots = [const { PipelineSlot::None }; PipelineKey::COUNT];
-        self.len = 0;
-    }
-}
-
 //多个任务需要共享的编译状态
 pub struct PipelineStore {
     vulkan_device: Arc<ash::Device>,
@@ -86,7 +48,8 @@ pub struct PipelineStore {
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
 
-    pipelines: Mutex<PipelineTable>,
+    pipelines: Mutex<[PipelineSlot; PipelineKey::COUNT]>,
+    pipelines_len: AtomicUsize,
     compile_cv: Condvar,
 
     /// 置位后不再分配新的编译任务，销毁前由 destroy() 设置
@@ -124,32 +87,50 @@ impl PipelineStore {
         };
 
         let pipeline_layouts_manager = PipelineLayoutsManager::new(Arc::clone(&vulkan_device));
-
+        let pipelines = Mutex::new(std::array::from_fn(|_| PipelineSlot::None));
         Self {
             vulkan_device,
             pipeline_cache: RwLock::new(pipeline_cache),
             old_pipeline_cache_size,
             shader_module,
             pipeline_layouts_manager,
-            pipelines: Mutex::new(PipelineTable::new()),
+            pipelines,
+            pipelines_len: AtomicUsize::new(0),
             compile_cv: Condvar::new(),
             shutting_down: AtomicBool::new(false),
         }
     }
+    // 写槽位并维护 len。
+    // 槽位一旦创建就不会再写回 None（只有 clear() 批量重置
+    // 如果真收到 None，说明状态机写错了，直接 panic。
+    //把整张表的可变引用传进来，避免在函数内部再次加锁
+    fn set_pipeline(
+        &self,
+        pipelines: &mut MutexGuard<'_, [PipelineSlot; PipelineKey::COUNT]>,
+        key: PipelineKey,
+        slot: PipelineSlot,
+    ) {
+        if matches!(slot, PipelineSlot::None) {
+            unreachable!("PipelineSlot::None 只能由 clear() 写回");
+        }
+        let index = usize::from(key);
 
-    fn occupied(&self) -> usize {
-        self.pipelines.lock().unwrap().len
+        //只有从无到有需要增加计数
+        if matches!(pipelines[index], PipelineSlot::None) {
+            self.pipelines_len.fetch_add(1, Ordering::Relaxed);
+        }
+        pipelines[index] = slot;
     }
 
     /// 调度任务路径：已经在编译或已可用就跳过，不等待
     fn create_blocking(&self, key: PipelineKey) {
         let index = usize::from(key);
         {
-            let mut table = self.pipelines.lock().unwrap();
-            if !matches!(table.slots[index], PipelineSlot::None) {
+            let mut pipelines = self.pipelines.lock().unwrap();
+            if !matches!(pipelines[index], PipelineSlot::None) {
                 return;
             }
-            table.set(key, PipelineSlot::Compiling(None));
+            self.set_pipeline(&mut pipelines, key, PipelineSlot::Compiling(None));
         }
 
         let pipeline = Self::_create_pipeline(
@@ -164,8 +145,8 @@ impl PipelineStore {
 
     fn publish_new(&self, key: PipelineKey, pipeline: Arc<Pipeline>) -> Arc<Pipeline> {
         {
-            let mut table = self.pipelines.lock().unwrap();
-            table.set(key, PipelineSlot::OptimizationLink(Arc::clone(&pipeline)));
+            let mut pipelines = self.pipelines.lock().unwrap();
+            self.set_pipeline(&mut pipelines, key, PipelineSlot::OptimizationLink(Arc::clone(&pipeline)));
         }
         self.compile_cv.notify_all();
         pipeline
@@ -265,7 +246,7 @@ impl PipelineStore {
     /// 阻塞等待写锁；调用方必须是阻塞线程
     fn flush_cache(&self) {
         let cache_data = {
-            //这里的写锁是为了和创建管线时的读锁互斥,确保获取到的缓存数据是最新的
+            //这里的写锁是为了和创建管线时的读锁互斥,vulkan不保证创建管线和获取缓存数据之间的同步
             #[allow(clippy::readonly_write_lock)]
             let cache = self.pipeline_cache.write().unwrap();
             unsafe { self.vulkan_device.get_pipeline_cache_data(*cache) }.expect("Failed to get pipeline cache data")
@@ -313,8 +294,8 @@ impl PipelineStore {
 
     /// 调用前必须：调度任务已退出、所有阻塞编译任务已结束
     fn destroy(&self) {
-        self.pipelines.lock().unwrap().clear();
-
+        *self.pipelines.lock().unwrap() = std::array::from_fn(|_| PipelineSlot::None);
+        self.pipelines_len.store(0, Ordering::Relaxed);
         self.pipeline_layouts_manager.destroy();
         unsafe {
             self.vulkan_device.destroy_shader_module(self.shader_module, None);
@@ -369,7 +350,7 @@ async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::Unboun
             task_store.create_blocking(key);
         });
 
-        let len = store.occupied();
+        let len = store.pipelines_len.load(Ordering::Relaxed);
         // 这里不要用 len.is_multiple_of(cache_flush_interval) 判断, 因为get_or_create_pipeline会创建fast link管线,可能会跳过整除
         if len - flushed_len >= cache_flush_interval {
             let flush_store = Arc::clone(&store);
@@ -381,7 +362,7 @@ async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::Unboun
     //关停: 等所有阻塞任务结束,再落最后一次
     let _all = prewarm_slots.acquire_many(concurrency as u32).await;
     let flush_store = Arc::clone(&store);
-    let len = store.occupied();
+    let len = store.pipelines_len.load(Ordering::Relaxed);
     if len > flushed_len {
         let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
     }
@@ -402,9 +383,9 @@ impl PipelineBackend {
     fn get_or_create_pipeline(&self, key: PipelineKey) -> (Arc<Pipeline>, bool) {
         let index = usize::from(key);
         {
-            let mut table = self.store.pipelines.lock().unwrap();
+            let mut pipelines = self.store.pipelines.lock().unwrap();
             loop {
-                match &table.slots[index] {
+                match &pipelines[index] {
                     // 空槽位：由当前线程负责第一次编译
                     PipelineSlot::None => break,
                     PipelineSlot::Compiling(Some(pipeline)) | PipelineSlot::FastLink(pipeline) => {
@@ -414,9 +395,9 @@ impl PipelineBackend {
                     // 别人正在第一次编译：wait 会释放表锁
                     PipelineSlot::Compiling(None) => {}
                 }
-                table = self.store.compile_cv.wait(table).unwrap();
+                pipelines = self.store.compile_cv.wait(pipelines).unwrap();
             }
-            table.set(key, PipelineSlot::Compiling(None));
+            self.store.set_pipeline(&mut pipelines, key, PipelineSlot::Compiling(None));
         }
 
         let pipeline = PipelineStore::_create_pipeline(
@@ -479,7 +460,7 @@ impl GraphicsShaderBackend for PipelineBackend {
 
     fn destroy(&mut self) {
         //1. 置关闭标志：调度任务下一轮就退出，不再分配新的编译任务
-        self.store.shutting_down.store(true, Ordering::SeqCst);
+        self.store.shutting_down.store(true, Ordering::Release);
 
         //2. 阻塞等待调度任务退出(它内部会等所有在飞编译结束)
         if !self.dispatcher.is_finished() {
