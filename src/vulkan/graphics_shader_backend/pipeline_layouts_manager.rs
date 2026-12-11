@@ -30,7 +30,7 @@ impl DescriptorSetLayoutId {
 }
 
 #[repr(usize)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount, EnumIter)]
+#[derive(Clone, Copy, EnumCount, EnumIter)]
 pub enum PipelineDescriptorSetId {
     Mesh,
 }
