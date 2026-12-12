@@ -1,5 +1,5 @@
 use ash::vk::{self};
-use sdl3::{event::Event};
+use sdl3::event::Event;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::VecDeque, fs::File, time};
@@ -15,9 +15,8 @@ pub static SDL_LOOP: AtomicBool = AtomicBool::new(false); //运行之前是false
 #[tokio::main]
 async fn main() {
     let file = File::create("app.log").unwrap();
-    let (file_out, _guard) = tracing_appender::non_blocking(file);
     let stdout_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stdout);
-    let file_layer = tracing_subscriber::fmt::layer().with_writer(file_out);
+    let file_layer = tracing_subscriber::fmt::layer().with_writer(file);
     tracing_subscriber::registry().with(stdout_layer).with(file_layer).init();
     install_panic_hook();
     let sdl_context = sdl3::init().unwrap();
@@ -33,7 +32,8 @@ async fn main() {
             .unwrap(),
     );
     //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
-    set_main_window(Some(&window));
+    set_main_window(Some(Arc::clone(&window)));
+    panic!("test");
     //禁用屏幕保护程序
     video_subsystem.disable_screen_saver().unwrap();
     let displays = video_subsystem.displays().expect("Failed to get displays");
@@ -66,7 +66,11 @@ async fn main() {
                     SDL_LOOP.store(false, Ordering::Release);
                     break 'running;
                 }
-
+                //这里重置一下统计,避免不渲染的时间也被统计到
+                frames_window.clear();
+                last_frame_end = time::Instant::now();
+                last_fps_report = last_frame_end;
+                deadline = last_frame_end;
                 continue;
             }
             //acquire是垂直同步的阻塞点,前置以降低输入延迟
@@ -134,7 +138,7 @@ async fn main() {
             }
         }
         render.wait_idle();
-        drop(render);//这里手动释放确保window更晚释放
+        drop(render); //这里手动释放确保window更晚释放
         set_main_window(None);
     }
 }
@@ -142,7 +146,8 @@ async fn main() {
 fn handle_event(event: Event, render: &mut BakaRender) -> bool {
     match event {
         Event::Window { win_event, .. } => match win_event {
-            sdl3::event::WindowEvent::Resized(width, height) => {
+            //Resized 是逻辑尺寸变化，PixelSizeChanged 是物理像素尺寸变化,某些平台二者可能不同
+            sdl3::event::WindowEvent::PixelSizeChanged(width, height) => {
                 info!("Window resized to {}x{}", width, height);
                 render.request_swapchain_recreate();
             }

@@ -3,26 +3,34 @@ use sdl3::{
     video::Window,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::c_void,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::SDL_LOOP;
 // 仅允许主线程访问
 thread_local! {
-    static MAIN_WINDOW: Cell<*const Window> = const { Cell::new(std::ptr::null()) };
+    static MAIN_WINDOW: RefCell<Option<Arc<Window>>> =
+        const { RefCell::new(None) };
 }
 static PANICKED: AtomicBool = AtomicBool::new(false);
-pub fn set_main_window(window: Option<&Window>) {
-    let ptr = window.map_or(std::ptr::null(), |w| w as *const Window);
-    MAIN_WINDOW.with(|cell| cell.set(ptr));
+pub fn set_main_window(window: Option<Arc<Window>>) {
+    MAIN_WINDOW.with(|cell| {
+        *cell.borrow_mut() = window;
+    });
 }
 // 只能在主线程调用：带父窗口弹窗
 fn show_message_box_on_main(flag: MessageBoxFlag, title: &str, message: &str) {
     MAIN_WINDOW.with(|cell| {
-        let window = unsafe { cell.get().as_ref() };
-        let _ = messagebox::show_simple_message_box(flag, title, message, window);
+        let window = MAIN_WINDOW
+            .try_with(|cell| cell.try_borrow().ok().and_then(|window| window.clone()))
+            .ok()
+            .flatten();
+        let _ = messagebox::show_simple_message_box(flag, title, message, window.as_deref());
     });
 }
 
@@ -49,7 +57,7 @@ pub fn install_panic_hook() {
         let msg = format!("panic at {info}\nbacktrace:\n{}", std::backtrace::Backtrace::force_capture());
         //自定义钩子会顶掉默认的 panic 打印，所以这里要自己把原因写出来
         eprintln!("{msg}");
-        //因为后面是std::process::abort(),non_blocking日志会导致可能没来得及写盘
+        //崩溃调试信息来不及写盘，所以这里直接同步写入文件
         let _ = std::fs::OpenOptions::new()
             .append(true)
             .open("app.log")
@@ -75,7 +83,6 @@ pub fn install_panic_hook() {
             }
             return;
         }
-        
 
         let _ = run_on_main_thread_sync(move || {
             show_message_box_on_main(MessageBoxFlag::ERROR, "Panic", &summary);
