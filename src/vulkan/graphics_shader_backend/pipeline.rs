@@ -31,7 +31,7 @@ impl Drop for Pipeline {
 enum PipelineSlot {
     /// 还没创建过任何管线
     None,
-    /// None = 正在进行第一次编译
+    /// None = 后台正在编译，尚无可用管线
     /// Some = 已有fast link管线,优化link正在进行
     Compiling(Option<Arc<Pipeline>>),
     /// fast link 可用，且当前没有优化任务在跑,这个状态的持续时间应当非常短.
@@ -47,16 +47,55 @@ pub struct PipelineStore {
     old_pipeline_cache_size: AtomicUsize,      //这里要用有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
-
-    pipelines: Mutex<[PipelineSlot; PipelineKey::COUNT]>, //TODO: 改成每个槽位独立的锁
-    pipelines_len: AtomicUsize,                           //存在数据的长度而不是编译完成的长度
+    // 前台编译长期持锁,保证Compiling(None)只会来自后台任务,避免前后台同时发布结果的竞争
+    // 后台只有在状态变化的一瞬间持锁
+    pipelines: [Mutex<PipelineSlot>; PipelineKey::COUNT],
+    // 前台正在等待的索引,只应该有一个前台
+    waiting_index: Mutex<Option<usize>>,
+    // 因为前台全程持锁所以在传统管线下等待后台编译完成需要一个变量
+    // fast link的话不需要等待后台编译
     compile_cv: Condvar,
+    pipelines_len: AtomicUsize, // 已占用的槽位数，包含编译中的管线
 
     /// 置位后不再分配新的编译任务，销毁前由 destroy() 设置
     shutting_down: AtomicBool,
 }
 
 impl PipelineStore {
+    fn wait_for_pipeline<'a>(&'a self, index: usize, mut slot: MutexGuard<'a, PipelineSlot>) -> Arc<Pipeline> {
+        loop {
+            Self::wait_once(&self.waiting_index, &self.compile_cv, index, slot);
+            // wait_once 已释放等待锁，重新获取槽位锁确认是否已发布。
+            slot = self.pipelines[index].lock().unwrap();
+            match &*slot {
+                PipelineSlot::OptimizationLink(pipeline) => return Arc::clone(pipeline),
+                PipelineSlot::Compiling(None) => continue, // 伪唤醒
+                _ => unreachable!("等待后台编译时出现意外的槽位状态"),
+            }
+        }
+    }
+
+    fn wait_once(waiting_index: &Mutex<Option<usize>>, compile_cv: &Condvar, index: usize, slot: MutexGuard<'_, PipelineSlot>) {
+        // 先登记再释放槽位锁，避免后台在登记前发布并错过通知。
+        let mut waiting = waiting_index.lock().unwrap();
+        assert!(waiting.is_none(), "只支持一个前台等待者");
+        *waiting = Some(index);
+
+        // 释放槽位锁，让后台可以发布编译结果。此时仍持有 waiting_index 锁。
+        drop(slot);
+
+        waiting = compile_cv.wait(waiting).unwrap();
+        *waiting = None;
+    }
+
+    fn notify_pipeline_ready(waiting_index: &Mutex<Option<usize>>, compile_cv: &Condvar, index: usize) {
+        let waiting = waiting_index.lock().unwrap();
+        // 只有当前等待的索引与通知的索引一致时才唤醒等待者。
+        if *waiting == Some(index) {
+            compile_cv.notify_one();
+        }
+    }
+
     fn new(vulkan_device: Arc<ash::Device>) -> Self {
         let pipeline_cache = unsafe {
             match vulkan_device.create_pipeline_cache(
@@ -87,69 +126,49 @@ impl PipelineStore {
         };
 
         let pipeline_layouts_manager = PipelineLayoutsManager::new(Arc::clone(&vulkan_device));
-        let pipelines = Mutex::new(std::array::from_fn(|_| PipelineSlot::None));
         Self {
             vulkan_device,
             pipeline_cache: RwLock::new(pipeline_cache),
             old_pipeline_cache_size,
             shader_module,
             pipeline_layouts_manager,
-            pipelines,
-            pipelines_len: AtomicUsize::new(0),
+            pipelines: std::array::from_fn(|_| Mutex::new(PipelineSlot::None)),
+            waiting_index: Mutex::new(None),
             compile_cv: Condvar::new(),
+            pipelines_len: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
         }
     }
-    // 写槽位并维护 len。
-    // 槽位一旦创建就不会再写回 None（只有 clear() 批量重置
-    // 如果真收到 None，说明状态机写错了，直接 panic。
-    //把整张表的可变引用传进来，避免在函数内部再次加锁
-    fn set_pipeline(
-        &self,
-        pipelines: &mut MutexGuard<'_, [PipelineSlot; PipelineKey::COUNT]>,
-        key: PipelineKey,
-        slot: PipelineSlot,
-    ) {
-        if matches!(slot, PipelineSlot::None) {
-            unreachable!("PipelineSlot::None 只能由 clear() 写回");
-        }
-        let index = usize::from(key);
-
-        //只有从无到有需要增加计数
-        if matches!(pipelines[index], PipelineSlot::None) {
-            self.pipelines_len.fetch_add(1, Ordering::Relaxed);
-        }
-        pipelines[index] = slot;
-    }
-
-    /// 调度任务路径：已经在编译或已可用就跳过，不等待
+    /// 后台只处理空槽和等待优化的 Fast Link。
     fn create_blocking(&self, key: PipelineKey) {
         let index = usize::from(key);
         {
-            let mut pipelines = self.pipelines.lock().unwrap();
-            if !matches!(pipelines[index], PipelineSlot::None) {
-                return;
+            let mut slot = self.pipelines[index].lock().unwrap();
+            match &*slot {
+                PipelineSlot::None => {
+                    *slot = PipelineSlot::Compiling(None);
+                    self.pipelines_len.fetch_add(1, Ordering::Relaxed);
+                }
+                PipelineSlot::FastLink(pipeline) => {
+                    // 优化期间前台仍可使用原管线，槽位已计数。
+                    *slot = PipelineSlot::Compiling(Some(Arc::clone(pipeline)));
+                }
+                PipelineSlot::Compiling(_) | PipelineSlot::OptimizationLink(_) => return,
             }
-            self.set_pipeline(&mut pipelines, key, PipelineSlot::Compiling(None));
         }
+        let pipeline = self.compile_pipeline(key);
+        *self.pipelines[index].lock().unwrap() = PipelineSlot::OptimizationLink(pipeline);
+        Self::notify_pipeline_ready(&self.waiting_index, &self.compile_cv, index);
+    }
 
-        let pipeline = Self::_create_pipeline(
+    fn compile_pipeline(&self, key: PipelineKey) -> Arc<Pipeline> {
+        Self::_create_pipeline(
             &self.vulkan_device,
             &self.pipeline_cache,
             self.shader_module,
             self.pipeline_layouts_manager.get_pipeline_layout(key.descriptor_set_layouts),
             &key,
-        );
-        self.publish_new(key, pipeline);
-    }
-
-    fn publish_new(&self, key: PipelineKey, pipeline: Arc<Pipeline>) -> Arc<Pipeline> {
-        {
-            let mut pipelines = self.pipelines.lock().unwrap();
-            self.set_pipeline(&mut pipelines, key, PipelineSlot::OptimizationLink(Arc::clone(&pipeline)));
-        }
-        self.compile_cv.notify_all();
-        pipeline
+        )
     }
 
     fn _create_pipeline(
@@ -297,7 +316,9 @@ impl PipelineStore {
 
     /// 调用前必须：调度任务已退出、所有阻塞编译任务已结束
     fn destroy(&self) {
-        *self.pipelines.lock().unwrap() = std::array::from_fn(|_| PipelineSlot::None);
+        for slot in &self.pipelines {
+            *slot.lock().unwrap() = PipelineSlot::None;
+        }
         self.pipelines_len.store(0, Ordering::Relaxed);
         self.pipeline_layouts_manager.destroy();
         unsafe {
@@ -381,39 +402,28 @@ pub struct PipelineBackend {
 }
 
 impl PipelineBackend {
-    /// 帧路径：没有就当场编，别人在编就等
+    //需要传出是否是 fast link
     fn get_or_create_pipeline(&self, key: PipelineKey) -> (Arc<Pipeline>, bool) {
+        //TODO 把渲染放到单独线程,这里会阻塞主线程
         let index = usize::from(key);
-        {
-            let mut pipelines = self.store.pipelines.lock().unwrap();
-            loop {
-                match &pipelines[index] {
-                    // 空槽位：由当前线程负责第一次编译
-                    PipelineSlot::None => break,
-                    PipelineSlot::Compiling(Some(pipeline)) | PipelineSlot::FastLink(pipeline) => {
-                        return (Arc::clone(pipeline), true);
-                    }
-                    PipelineSlot::OptimizationLink(pipeline) => return (Arc::clone(pipeline), false),
-                    // 别人正在第一次编译：wait 会释放表锁
-                    PipelineSlot::Compiling(None) => {}
-                }
-                //TODO 把渲染放到单独线程,这里会阻塞主线程
-                pipelines = self.store.compile_cv.wait(pipelines).unwrap();
+        let mut slot = self.store.pipelines[index].lock().unwrap();
+        match &*slot {
+            PipelineSlot::None => {
+                // 前台持锁直到发布，无需写入 Compiling(None)。
+                self.store.pipelines_len.fetch_add(1, Ordering::Relaxed);
+                let pipeline = self.store.compile_pipeline(key);
+                *slot = PipelineSlot::OptimizationLink(Arc::clone(&pipeline));
+                (pipeline, false)
             }
-            self.store.set_pipeline(&mut pipelines, key, PipelineSlot::Compiling(None));
+            PipelineSlot::Compiling(None) => {
+                // GPL 路径下，前台应持有槽位锁尝试创建 Fast Link。
+                // 成功后写入 Compiling(Some(pipeline)) 并立即返回该管线，无需重复调度后台优化。
+                // 当前仅支持传统管线，释放槽位锁并等待后台编译完成。
+                (self.store.wait_for_pipeline(index, slot), false)
+            }
+            PipelineSlot::Compiling(Some(pipeline)) | PipelineSlot::FastLink(pipeline) => (Arc::clone(pipeline), true),
+            PipelineSlot::OptimizationLink(pipeline) => (Arc::clone(pipeline), false),
         }
-
-        let pipeline = PipelineStore::_create_pipeline(
-            &self.store.vulkan_device,
-            &self.store.pipeline_cache,
-            self.store.shader_module,
-            self.store
-                .pipeline_layouts_manager
-                .get_pipeline_layout(key.descriptor_set_layouts),
-            &key,
-        );
-        //后面换上fastlink要把这里的false改成true
-        (self.store.publish_new(key, pipeline), false)
     }
 
     /// GPL：fast link 创建完成后把优化链接的 key 送进调度任务

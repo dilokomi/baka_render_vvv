@@ -33,7 +33,6 @@ async fn main() {
     );
     //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
     set_main_window(Some(Arc::clone(&window)));
-    panic!("test");
     //禁用屏幕保护程序
     video_subsystem.disable_screen_saver().unwrap();
     let displays = video_subsystem.displays().expect("Failed to get displays");
