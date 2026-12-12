@@ -2,7 +2,7 @@ mod graphics_shader_backend;
 pub mod render;
 use glam::{Vec2, Vec3};
 use render::Vertex;
-pub const VERTEXS: [Vertex; 4] = [
+pub const VERTICES: [Vertex; 4] = [
     Vertex {
         pos: Vec2::new(-0.5, -0.5),
         color: Vec3::new(10.0, 0.0, 0.0),

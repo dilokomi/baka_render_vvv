@@ -48,8 +48,8 @@ pub struct PipelineStore {
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
 
-    pipelines: Mutex<[PipelineSlot; PipelineKey::COUNT]>,
-    pipelines_len: AtomicUsize,
+    pipelines: Mutex<[PipelineSlot; PipelineKey::COUNT]>, //TODO: 改成每个槽位独立的锁
+    pipelines_len: AtomicUsize,                           //存在数据的长度而不是编译完成的长度
     compile_cv: Condvar,
 
     /// 置位后不再分配新的编译任务，销毁前由 destroy() 设置
@@ -254,10 +254,13 @@ impl PipelineStore {
 
         let old_size = self.old_pipeline_cache_size.load(Ordering::Relaxed);
         //第一次写盘的时候如果旧的缓存失效这里就会是小于
+        //驱动可能重新组织缓存数据,导致大小变小,但是考虑兼容这种情况就太麻烦了
         if cache_data.len() <= old_size {
             return; //不需要写盘
         }
-        let tmp_path = format!("{PIPELINE_CACHE_PATH}.tmp");
+        //使用进程ID作为临时文件名的一部分,避免多个实例同时写入时冲突
+        //根本就不应该支持多实例
+        let tmp_path = format!("{PIPELINE_CACHE_PATH}.{}.tmp", std::process::id());
         fs::remove_file(&tmp_path).ok(); // 忽略错误,确保临时文件不存在
         let result: std::io::Result<()> = (|| {
             let mut file = fs::File::create(&tmp_path)?;
@@ -362,10 +365,9 @@ async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::Unboun
     //关停: 等所有阻塞任务结束,再落最后一次
     let _all = prewarm_slots.acquire_many(concurrency as u32).await;
     let flush_store = Arc::clone(&store);
-    let len = store.pipelines_len.load(Ordering::Relaxed);
-    if len > flushed_len {
-        let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
-    }
+    //len是有数据的长度不是编译完毕的长度,开始编译就会增加len,所以在这个位置len可能大于实际编译完成的数量
+    //不在这里用len判断
+    let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
 
     priority_rx.close();
 }

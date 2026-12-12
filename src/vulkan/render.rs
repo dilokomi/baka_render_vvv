@@ -1,9 +1,11 @@
+//TODO: 拆成多个文件
 use ash::vk;
 use bitflags::bitflags;
 use glam::{Mat4, Vec2, Vec3, camera::rh};
 use half::{f16, vec::HalfFloatVecExt};
 use image::DynamicImage;
-use sdl3::{VideoSubsystem, properties::Getter};
+use sdl3::properties::Getter;
+use std::ffi::c_char;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::{ffi::CString, mem::offset_of, time};
@@ -15,7 +17,7 @@ use crate::vulkan::graphics_shader_backend::{FragmentShader, VertexShader, choos
 use super::graphics_shader_backend::{
     ColorFormatsId, GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey, descriptor_pool_requirements,
 };
-use super::{INDICES, VERTEXS};
+use super::{INDICES, VERTICES};
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
@@ -168,7 +170,9 @@ impl BakaRender {
             &swapchain_present_mode,
             vk::SwapchainKHR::null(),
         );
-        Self::set_hdr_metadata(&hdr_metadata_loader, swapchain);
+        if render_features.contains(RenderFeatures::ColorSpaceSCRGB) {
+            Self::set_hdr_metadata(&hdr_metadata_loader, swapchain);
+        }
         let swapchain_images = unsafe {
             swapchain_loader
                 .get_swapchain_images(swapchain)
@@ -278,7 +282,7 @@ impl BakaRender {
         const VALIDATION_LAYER: &std::ffi::CStr = c"VK_LAYER_KHRONOS_validation";
 
         let ptr_layers = [VALIDATION_LAYER.as_ptr()];
-        let enabled_layers: &[*const i8] = if cfg!(debug_assertions) { &ptr_layers } else { &[] }; //这里切片一下就允许不同长度的数组了
+        let enabled_layers: &[*const c_char] = if cfg!(debug_assertions) { &ptr_layers } else { &[] }; //这里切片一下就允许不同长度的数组了
         if cfg!(debug_assertions) {
             info!("Validation layer enabled");
         }
@@ -287,7 +291,7 @@ impl BakaRender {
         //SDL 需要的扩展是硬要求
         let sdl_extensions = window.vulkan_instance_extensions().unwrap();
         let mut sdl_c_extensions: Vec<CString> = Vec::with_capacity(sdl_extensions.len() + 1); //所有权在这里
-        let mut extension_ptrs: Vec<*const i8> = Vec::with_capacity(sdl_extensions.len() + 1); //这里是ptr,所有权不在这里
+        let mut extension_ptrs: Vec<*const c_char> = Vec::with_capacity(sdl_extensions.len() + 1); //这里是ptr,所有权不在这里
         for extension in sdl_extensions {
             let c_extension = CString::new(extension.into_bytes()).unwrap();
             if !Self::has_extension(&available_extensions, c_extension.as_c_str()) {
@@ -522,7 +526,7 @@ impl BakaRender {
         if render_features.contains(RenderFeatures::ShaderObject) {
             extensions.push(vk::EXT_SHADER_OBJECT_NAME);
         }
-        let extension_ptrs: Vec<*const i8> = extensions.iter().map(|s| s.as_ptr()).collect();
+        let extension_ptrs: Vec<*const c_char> = extensions.iter().map(|s| s.as_ptr()).collect();
         let priorities = [1.0f32];
         let queue_create_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family_index)
@@ -600,7 +604,7 @@ impl BakaRender {
             //srgb是非线性的格式,因为人眼对颜色的感知是非线性的.B8G8R8A8_SRGB驱动会自动进行伽马校正,所以需要传入线性数据
             f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
         });
-
+        //TODO: 某些平台可能只支持UNORM
         *swapchain_format.expect("Required swapchain format is not supported")
     }
     fn get_swapchain_extent(window: &sdl3::video::Window, swapchain_capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Extent2D {
@@ -660,6 +664,19 @@ impl BakaRender {
         };
         let image_sharing_mode = vk::SharingMode::EXCLUSIVE;
         let queue_family_indices = []; //EXCLUSIVE模式这里传入空列表
+        let alpha_supported = swapchain_capabilities.supported_composite_alpha;
+        //vulkan只保证至少存在其中一个
+        //保证着色器输出alpha 1.0这里就没有区别
+        //按这个顺序查找
+        let composite_alpha = [
+            vk::CompositeAlphaFlagsKHR::OPAQUE,          //窗口不透明
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,  //应用程序预乘alpha(着色器仍然需要把alpha原始值传出去)
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED, //合成器后乘alpha,着色器不要乘
+            vk::CompositeAlphaFlagsKHR::INHERIT,         //继承合成器的alpha处理方式,不能保证是否需要预乘
+        ]
+        .into_iter()
+        .find(|&alpha| alpha_supported.contains(alpha))
+        .expect("No supported composite alpha mode found");
         let swapchain_create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(*surface)
             .min_image_count(image_count)
@@ -671,7 +688,7 @@ impl BakaRender {
             .queue_family_indices(&queue_family_indices) //作为颜色附件,允许绘制像素点.离屏渲染需要把这里改成TransferDst
             .image_sharing_mode(image_sharing_mode) //独占模式,只有一个队列族可以访问.多队列族需要改成CONCURRENT
             .pre_transform(swapchain_capabilities.current_transform) //使用当前的预变换(屏幕旋转)
-            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE) //窗口不透明,需要透明改成别的
+            .composite_alpha(composite_alpha) //窗口不透明,需要透明改成别的
             .present_mode(*swapchain_present_mode)
             .old_swapchain(old_swapchain)
             .clipped(true); //裁剪掉,不渲染看不见的区域
@@ -849,6 +866,8 @@ impl BakaRender {
                 mem_requirements.memory_type_bits,
                 properties,
             ));
+        //这里报错会导致上一步创建的buffer无法释放
+        //TODO: 封装成有drop的结构体
         let buffer_memory = unsafe { vulkan_device.allocate_memory(&alloc_info, None)? };
         unsafe { vulkan_device.bind_buffer_memory(buffer, buffer_memory, 0)? };
         Ok((buffer, buffer_memory))
@@ -920,7 +939,7 @@ impl BakaRender {
         command_pool: &vk::CommandPool,
         submit_queue: &vk::Queue,
     ) -> (vk::Buffer, vk::DeviceMemory) {
-        let buffer_size = (std::mem::size_of::<Vertex>() * VERTEXS.len()) as vk::DeviceSize;
+        let buffer_size = (std::mem::size_of::<Vertex>() * VERTICES.len()) as vk::DeviceSize;
         let (staging_buffer, staging_buffer_memory) = Self::_create_buffer(
             instance,
             vulkan_device,
@@ -936,7 +955,7 @@ impl BakaRender {
                 .expect("Failed to map staging buffer memory")
         } as *mut Vertex;
         unsafe {
-            data.copy_from_nonoverlapping(VERTEXS.as_ptr(), VERTEXS.len());
+            data.copy_from_nonoverlapping(VERTICES.as_ptr(), VERTICES.len());
             vulkan_device.unmap_memory(staging_buffer_memory);
         }
         let (vertex_buffer, vertex_buffer_memory) = Self::_create_buffer(
@@ -1529,7 +1548,6 @@ impl Drop for BakaRender {
             self.surface_loader.destroy_surface(self.vulkan_surface, None);
             self.vulkan_device.destroy_device(None);
             self.vulkan_instance.destroy_instance(None);
-
         }
     }
 }
