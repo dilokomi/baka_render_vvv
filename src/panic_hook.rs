@@ -11,13 +11,13 @@ use std::{
     },
 };
 
-use crate::SDL_LOOP;
+use crate::EVENT_LOOP_RUNNING;
 // 仅允许主线程访问
 thread_local! {
     static MAIN_WINDOW: RefCell<Option<Arc<Window>>> =
         const { RefCell::new(None) };
 }
-static PANICKED: AtomicBool = AtomicBool::new(false);
+static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 pub fn set_main_window(window: Option<Arc<Window>>) {
     MAIN_WINDOW.with(|cell| {
         *cell.borrow_mut() = window;
@@ -54,7 +54,7 @@ where
 }
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        let msg = format!("panic at {info}\nbacktrace:\n{}", std::backtrace::Backtrace::force_capture());
+        let msg = format!("{info}\nbacktrace:\n{}", std::backtrace::Backtrace::force_capture());
         //自定义钩子会顶掉默认的 panic 打印，所以这里要自己把原因写出来
         eprintln!("{msg}");
         //崩溃调试信息来不及写盘，所以这里直接同步写入文件
@@ -63,7 +63,7 @@ pub fn install_panic_hook() {
             .open("app.log")
             .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
         // 只处理第一次 panic
-        if PANICKED.swap(true, Ordering::SeqCst) {
+        if PANIC_IN_PROGRESS.swap(true, Ordering::SeqCst) {
             loop {
                 //这里不能直接返回,因为写了panic = "abort"
                 std::thread::park();
@@ -75,7 +75,7 @@ pub fn install_panic_hook() {
             show_message_box_on_main(MessageBoxFlag::ERROR, "Panic", &summary);
             return;
         }
-        if !SDL_LOOP.load(Ordering::Acquire) {
+        if !EVENT_LOOP_RUNNING.load(Ordering::Acquire) {
             //一些平台不允许主线程以外弹出窗口,但是我测试linux没有这个问题
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             {
