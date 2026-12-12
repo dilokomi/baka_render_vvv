@@ -44,10 +44,12 @@ impl PipelineDescriptorSetId {
 }
 
 pub fn descriptor_pool_requirements() -> (u32, Vec<vk::DescriptorPoolSize>) {
-    requirements_for_layouts(PipelineDescriptorSetId::iter().flat_map(|id| id.layout_ids().iter().copied()))
+    pool_requirements_for_layouts(PipelineDescriptorSetId::iter().flat_map(|id| id.layout_ids().iter().copied()))
 }
 
-pub fn requirements_for_layouts(layouts: impl IntoIterator<Item = DescriptorSetLayoutId>) -> (u32, Vec<vk::DescriptorPoolSize>) {
+pub fn pool_requirements_for_layouts(
+    layouts: impl IntoIterator<Item = DescriptorSetLayoutId>,
+) -> (u32, Vec<vk::DescriptorPoolSize>) {
     let mut max_sets = 0u32;
     let mut bindings = Vec::new();
     for layout in layouts {
@@ -83,7 +85,7 @@ fn descriptor_pool_sizes(
 pub struct PipelineLayoutsManager {
     vulkan_device: Arc<ash::Device>,
     descriptor_set_layouts: [vk::DescriptorSetLayout; DescriptorSetLayoutId::COUNT],
-    pipeline_set_layouts: [Box<[vk::DescriptorSetLayout]>; PipelineDescriptorSetId::COUNT],
+    descriptor_set_layouts_by_pipeline: [Box<[vk::DescriptorSetLayout]>; PipelineDescriptorSetId::COUNT],
     pipeline_layouts: [vk::PipelineLayout; PipelineDescriptorSetId::COUNT],
 }
 
@@ -95,38 +97,39 @@ impl PipelineLayoutsManager {
             unsafe {
                 vulkan_device
                     .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)
-                    .expect("Failed to create descriptor set layout")
+                    .expect("Failed to create a descriptor set layout")
             }
         });
 
         let mut id_iter = PipelineDescriptorSetId::iter();
-        let pipeline_set_layouts: [Box<[vk::DescriptorSetLayout]>; PipelineDescriptorSetId::COUNT] = std::array::from_fn(|_| {
-            let id = id_iter.next().unwrap();
-            id.layout_ids().iter().map(|i| descriptor_set_layouts[*i as usize]).collect()
-        });
+        let descriptor_set_layouts_by_pipeline: [Box<[vk::DescriptorSetLayout]>; PipelineDescriptorSetId::COUNT] =
+            std::array::from_fn(|_| {
+                let id = id_iter.next().unwrap();
+                id.layout_ids().iter().map(|i| descriptor_set_layouts[*i as usize]).collect()
+            });
         let mut id_iter = PipelineDescriptorSetId::iter();
         let pipeline_layouts: [vk::PipelineLayout; PipelineDescriptorSetId::COUNT] = std::array::from_fn(|_| {
             let id = id_iter.next().unwrap();
             unsafe {
                 vulkan_device
                     .create_pipeline_layout(
-                        &vk::PipelineLayoutCreateInfo::default().set_layouts(&pipeline_set_layouts[id as usize]),
+                        &vk::PipelineLayoutCreateInfo::default().set_layouts(&descriptor_set_layouts_by_pipeline[id as usize]),
                         None,
                     )
-                    .expect("Failed to create pipeline layout")
+                    .expect("Failed to create a pipeline layout")
             }
         });
         PipelineLayoutsManager {
             vulkan_device,
             descriptor_set_layouts,
-            pipeline_set_layouts,
+            descriptor_set_layouts_by_pipeline,
             pipeline_layouts,
         }
     }
-    pub fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
-        &self.pipeline_set_layouts[id as usize]
+    pub fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
+        &self.descriptor_set_layouts_by_pipeline[id as usize]
     }
-    pub fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
+    pub fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.pipeline_layouts[id as usize]
     }
     pub fn destroy(&self) {

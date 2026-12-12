@@ -34,7 +34,7 @@ pub enum ColorFormatsId {
     SDRSwapchain,
 }
 impl ColorFormatsId {
-    pub fn get_formats(&self) -> &[vk::Format] {
+    pub fn formats(&self) -> &[vk::Format] {
         match self {
             ColorFormatsId::HDRSwapchain => &[vk::Format::R16G16B16A16_SFLOAT],
             ColorFormatsId::SDRSwapchain => &[vk::Format::B8G8R8A8_SRGB],
@@ -65,9 +65,9 @@ impl From<PipelineKey> for usize {
 }
 
 pub trait GraphicsShaderBackend {
-    fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout;
-    fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout];
-    fn bind_shader(&mut self, command_buffer: vk::CommandBuffer, shader_key: PipelineKey, frame_index: usize);
+    fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout;
+    fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout];
+    fn bind_pipeline(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: usize);
 
     fn release_frame(&mut self, frame_index: usize);
     fn destroy(&mut self); //drop没办法控制销毁顺序

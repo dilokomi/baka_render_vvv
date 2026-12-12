@@ -11,12 +11,12 @@ use vulkan::render::BakaRender;
 mod panic_hook;
 use panic_hook::{install_panic_hook, set_main_window};
 
-pub static SDL_LOOP: AtomicBool = AtomicBool::new(false); //运行之前是false
+pub static EVENT_LOOP_RUNNING: AtomicBool = AtomicBool::new(false); //运行之前是false
 #[tokio::main]
 async fn main() {
-    let file = File::create("app.log").unwrap();
+    let log_file = File::create("app.log").unwrap();
     let stdout_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stdout);
-    let file_layer = tracing_subscriber::fmt::layer().with_writer(file);
+    let file_layer = tracing_subscriber::fmt::layer().with_writer(log_file);
     tracing_subscriber::registry().with(stdout_layer).with(file_layer).init();
     install_panic_hook();
     let sdl_context = sdl3::init().unwrap();
@@ -48,44 +48,44 @@ async fn main() {
     {
         let _span = tracing::info_span!("main loop").entered();
         let mut event_pump = sdl_context.event_pump().unwrap();
-        let expected_frame_time = time::Duration::from_secs_f64(1.0 / 1000.0); //期望的帧间隔
-        let fps_sample_window_interval = time::Duration::from_secs(2); //滑动统计窗口
-        let mut frames_window: VecDeque<(time::Instant, time::Duration)> = VecDeque::new(); //(帧结束时刻, 帧间隔)
+        let target_frame_interval = time::Duration::from_secs_f64(1.0 / 1000.0); //期望的帧间隔
+        let fps_window_duration = time::Duration::from_secs(2); //滑动统计窗口
+        let mut frame_samples: VecDeque<(time::Instant, time::Duration)> = VecDeque::new(); //(帧结束时刻, 帧间隔)
         let mut last_fps_report = time::Instant::now(); //输出周期
         let mut last_frame_end = time::Instant::now(); //上一帧结束时刻,第一帧的间隔会偏大
         let mut deadline = time::Instant::now();
-        info!("Starting main loop");
-        SDL_LOOP.store(true, Ordering::Release);
+        info!("Starting the main loop");
+        EVENT_LOOP_RUNNING.store(true, Ordering::Release);
         //TODO 把渲染放到单独线程,主循环线程不应该存在阻塞
-        'running: while SDL_LOOP.load(Ordering::Acquire) {
+        'running: while EVENT_LOOP_RUNNING.load(Ordering::Acquire) {
             if !render.should_render() {
                 if let Some(event) = event_pump.wait_event_timeout(time::Duration::from_millis(100))
                     && !handle_event(event, &mut render)
                 {
-                    SDL_LOOP.store(false, Ordering::Release);
+                    EVENT_LOOP_RUNNING.store(false, Ordering::Release);
                     break 'running;
                 }
                 //这里重置一下统计,避免不渲染的时间也被统计到
-                frames_window.clear();
+                frame_samples.clear();
                 last_frame_end = time::Instant::now();
                 last_fps_report = last_frame_end;
                 deadline = last_frame_end;
                 continue;
             }
             //acquire是垂直同步的阻塞点,前置以降低输入延迟
-            let image_index_result = render.acquire_next_image();
+            let acquire_result = render.acquire_next_image();
 
             for event in event_pump.poll_iter() {
                 if !handle_event(event, &mut render) {
-                    SDL_LOOP.store(false, Ordering::Release);
+                    EVENT_LOOP_RUNNING.store(false, Ordering::Release);
                     break 'running;
                 }
             }
-            let image_index = match image_index_result {
+            let image_index = match acquire_result {
                 Ok(index) => index,
 
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::TIMEOUT) => continue 'running,
-                Err(e) => panic!("Failed to acquire next image: {e:?}"),
+                Err(e) => panic!("Failed to acquire the next image: {e:?}"),
             };
             render.draw_frame(image_index);
 
@@ -95,24 +95,27 @@ async fn main() {
             let interval = frame_end - last_frame_end;
             last_frame_end = frame_end;
 
-            frames_window.push_back((frame_end, interval));
+            frame_samples.push_back((frame_end, interval));
 
             //按时间戳淘汰，窗口之外的样本不进统计
-            while let Some(&(ts, _)) = frames_window.front() {
-                if frame_end - ts >= fps_sample_window_interval {
-                    frames_window.pop_front();
+            while let Some(&(sample_time, _)) = frame_samples.front() {
+                if frame_end - sample_time >= fps_window_duration {
+                    frame_samples.pop_front();
                 } else {
                     break;
                 }
             }
 
             if frame_end - last_fps_report >= time::Duration::from_secs(1) {
-                let frames = frames_window.len() as u32; //time::Duration不能除以usize
-                let total: time::Duration = frames_window.iter().map(|&(_, interval)| interval).sum();
-                let max_interval = frames_window.iter().map(|&(_, interval)| interval).max().unwrap_or_default();
+                let frame_count = frame_samples.len() as u32; //time::Duration不能除以usize
+                let total_frame_time: time::Duration = frame_samples.iter().map(|&(_, interval)| interval).sum();
+                let max_interval = frame_samples.iter().map(|&(_, interval)| interval).max().unwrap_or_default();
 
-                let (fps, avg_interval) = if frames > 0 && total > time::Duration::ZERO {
-                    (frames as f64 / total.as_secs_f64(), total / frames)
+                let (fps, avg_interval) = if frame_count > 0 && total_frame_time > time::Duration::ZERO {
+                    (
+                        frame_count as f64 / total_frame_time.as_secs_f64(),
+                        total_frame_time / frame_count,
+                    )
                 } else {
                     (0.0, time::Duration::ZERO)
                 };
@@ -126,7 +129,7 @@ async fn main() {
                 last_fps_report = frame_end;
             }
 
-            deadline += expected_frame_time;
+            deadline += target_frame_interval;
 
             if deadline < frame_end {
                 deadline = frame_end;
@@ -148,14 +151,14 @@ fn handle_event(event: Event, render: &mut BakaRender) -> bool {
             //Resized 是逻辑尺寸变化，PixelSizeChanged 是物理像素尺寸变化,某些平台二者可能不同
             sdl3::event::WindowEvent::PixelSizeChanged(width, height) => {
                 info!("Window resized to {}x{}", width, height);
-                render.request_swapchain_recreate();
+                render.request_swapchain_recreation();
             }
             sdl3::event::WindowEvent::Moved(_, _) => {
-                render.window_moved();
+                render.handle_window_move();
             }
             // //TODO: 等https://github.com/vhspace/sdl3-rs/pull/535 合并发版才能用
             // sdl3::event::WindowEvent::DisplayChanged(id) => {
-            //     render.request_swapchain_recreate();
+            //     render.request_swapchain_recreation();
             // }
             _ => {}
         },

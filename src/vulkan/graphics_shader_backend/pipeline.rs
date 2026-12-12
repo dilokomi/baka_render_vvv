@@ -44,18 +44,18 @@ enum PipelineSlot {
 pub struct PipelineStore {
     vulkan_device: Arc<ash::Device>,
     pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
-    old_pipeline_cache_size: AtomicUsize,      //这里要用有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
+    last_cache_size: AtomicUsize,              //这里要用有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
     // 前台编译长期持锁,保证Compiling(None)只会来自后台任务,避免前后台同时发布结果的竞争
     // 后台只有在状态变化的一瞬间持锁
     pipelines: [Mutex<PipelineSlot>; PipelineKey::COUNT],
     // 前台正在等待的索引,只应该有一个前台
-    waiting_index: Mutex<Option<usize>>,
+    waiting_pipeline_index: Mutex<Option<usize>>,
     // 因为前台全程持锁所以在传统管线下等待后台编译完成需要一个变量
     // fast link的话不需要等待后台编译
-    compile_cv: Condvar,
-    pipelines_len: AtomicUsize, // 已占用的槽位数，包含编译中的管线
+    pipeline_ready: Condvar,
+    occupied_slot_count: AtomicUsize, // 已占用的槽位数，包含编译中的管线
 
     /// 置位后不再分配新的编译任务，销毁前由 destroy() 设置
     shutting_down: AtomicBool,
@@ -64,8 +64,8 @@ pub struct PipelineStore {
 impl PipelineStore {
     fn wait_for_pipeline<'a>(&'a self, index: usize, mut slot: MutexGuard<'a, PipelineSlot>) -> Arc<Pipeline> {
         loop {
-            Self::wait_once(&self.waiting_index, &self.compile_cv, index, slot);
-            // wait_once 已释放等待锁，重新获取槽位锁确认是否已发布。
+            Self::wait_for_notification(&self.waiting_pipeline_index, &self.pipeline_ready, index, slot);
+            // wait_for_notification 已释放等待锁，重新获取槽位锁确认是否已发布。
             slot = self.pipelines[index].lock().unwrap();
             match &*slot {
                 PipelineSlot::OptimizationLink(pipeline) => return Arc::clone(pipeline),
@@ -75,24 +75,29 @@ impl PipelineStore {
         }
     }
 
-    fn wait_once(waiting_index: &Mutex<Option<usize>>, compile_cv: &Condvar, index: usize, slot: MutexGuard<'_, PipelineSlot>) {
+    fn wait_for_notification(
+        waiting_pipeline_index: &Mutex<Option<usize>>,
+        pipeline_ready: &Condvar,
+        index: usize,
+        slot: MutexGuard<'_, PipelineSlot>,
+    ) {
         // 先登记再释放槽位锁，避免后台在登记前发布并错过通知。
-        let mut waiting = waiting_index.lock().unwrap();
+        let mut waiting = waiting_pipeline_index.lock().unwrap();
         assert!(waiting.is_none(), "只支持一个前台等待者");
         *waiting = Some(index);
 
-        // 释放槽位锁，让后台可以发布编译结果。此时仍持有 waiting_index 锁。
+        // 释放槽位锁，让后台可以发布编译结果。此时仍持有 waiting_pipeline_index 锁。
         drop(slot);
 
-        waiting = compile_cv.wait(waiting).unwrap();
+        waiting = pipeline_ready.wait(waiting).unwrap();
         *waiting = None;
     }
 
-    fn notify_pipeline_ready(waiting_index: &Mutex<Option<usize>>, compile_cv: &Condvar, index: usize) {
-        let waiting = waiting_index.lock().unwrap();
+    fn notify_pipeline_ready(waiting_pipeline_index: &Mutex<Option<usize>>, pipeline_ready: &Condvar, index: usize) {
+        let waiting = waiting_pipeline_index.lock().unwrap();
         // 只有当前等待的索引与通知的索引一致时才唤醒等待者。
         if *waiting == Some(index) {
-            compile_cv.notify_one();
+            pipeline_ready.notify_one();
         }
     }
 
@@ -104,14 +109,14 @@ impl PipelineStore {
             ) {
                 Ok(cache) => cache,
                 Err(e) => {
-                    warn!("Failed to create pipeline cache with initial data: {}", e);
+                    warn!("Failed to create a pipeline cache with initial data: {}", e);
                     vulkan_device
                         .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-                        .expect("Failed to create pipeline cache")
+                        .expect("Failed to create a pipeline cache")
                 }
             }
         };
-        let old_pipeline_cache_size = AtomicUsize::new(
+        let last_cache_size = AtomicUsize::new(
             unsafe { vulkan_device.get_pipeline_cache_data(pipeline_cache) }
                 .unwrap()
                 .len(),
@@ -122,32 +127,32 @@ impl PipelineStore {
             let shader_code = ash::util::read_spv(&mut cursor).expect("embedded SPIR-V is invalid");
             vulkan_device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&shader_code), None)
-                .expect("Failed to create shader module")
+                .expect("Failed to create a shader module")
         };
 
         let pipeline_layouts_manager = PipelineLayoutsManager::new(Arc::clone(&vulkan_device));
         Self {
             vulkan_device,
             pipeline_cache: RwLock::new(pipeline_cache),
-            old_pipeline_cache_size,
+            last_cache_size,
             shader_module,
             pipeline_layouts_manager,
             pipelines: std::array::from_fn(|_| Mutex::new(PipelineSlot::None)),
-            waiting_index: Mutex::new(None),
-            compile_cv: Condvar::new(),
-            pipelines_len: AtomicUsize::new(0),
+            waiting_pipeline_index: Mutex::new(None),
+            pipeline_ready: Condvar::new(),
+            occupied_slot_count: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
         }
     }
     /// 后台只处理空槽和等待优化的 Fast Link。
-    fn create_blocking(&self, key: PipelineKey) {
+    fn prewarm_pipeline(&self, key: PipelineKey) {
         let index = usize::from(key);
         {
             let mut slot = self.pipelines[index].lock().unwrap();
             match &*slot {
                 PipelineSlot::None => {
                     *slot = PipelineSlot::Compiling(None);
-                    self.pipelines_len.fetch_add(1, Ordering::Relaxed);
+                    self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
                 }
                 PipelineSlot::FastLink(pipeline) => {
                     // 优化期间前台仍可使用原管线，槽位已计数。
@@ -158,20 +163,20 @@ impl PipelineStore {
         }
         let pipeline = self.compile_pipeline(key);
         *self.pipelines[index].lock().unwrap() = PipelineSlot::OptimizationLink(pipeline);
-        Self::notify_pipeline_ready(&self.waiting_index, &self.compile_cv, index);
+        Self::notify_pipeline_ready(&self.waiting_pipeline_index, &self.pipeline_ready, index);
     }
 
     fn compile_pipeline(&self, key: PipelineKey) -> Arc<Pipeline> {
-        Self::_create_pipeline(
+        Self::create_graphics_pipeline(
             &self.vulkan_device,
             &self.pipeline_cache,
             self.shader_module,
-            self.pipeline_layouts_manager.get_pipeline_layout(key.descriptor_set_layouts),
+            self.pipeline_layouts_manager.pipeline_layout(key.descriptor_set_layouts),
             &key,
         )
     }
 
-    fn _create_pipeline(
+    fn create_graphics_pipeline(
         vulkan_device: &Arc<ash::Device>,
         pipeline_cache: &RwLock<vk::PipelineCache>,
         shader_module: vk::ShaderModule,
@@ -180,20 +185,20 @@ impl PipelineStore {
     ) -> Arc<Pipeline> {
         let _span = tracing::info_span!("create_pipeline").entered();
 
-        let vertex_c_string = CString::new(<&'static str>::from(key.vertex)).unwrap();
-        let fragment_c_string = CString::new(<&'static str>::from(key.fragment)).unwrap();
+        let vertex_entry_point = CString::new(<&'static str>::from(key.vertex)).unwrap();
+        let fragment_entry_point = CString::new(<&'static str>::from(key.fragment)).unwrap();
         let vert_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(shader_module)
-            .name(vertex_c_string.as_c_str());
+            .name(vertex_entry_point.as_c_str());
         let frag_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(shader_module)
-            .name(fragment_c_string.as_c_str());
+            .name(fragment_entry_point.as_c_str());
         let shader_stages = [vert_shader_stage_info, frag_shader_stage_info];
 
-        let binding_descriptions = [Vertex::get_binding_description()];
-        let attribute_descriptions = Vertex::get_attribute_descriptions();
+        let binding_descriptions = [Vertex::binding_description()];
+        let attribute_descriptions = Vertex::attribute_descriptions();
         let vertex_input_info = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&binding_descriptions)
             .vertex_attribute_descriptions(&attribute_descriptions);
@@ -222,7 +227,7 @@ impl PipelineStore {
             .logic_op_enable(false) //如果启用，使用逻辑位运算而不是混合
             .attachments(&color_blend_attachments);
         let mut pipeline_rendering_create_info =
-            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(key.color_formats.get_formats());
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(key.color_formats.formats());
 
         let dynamic_state_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[
             vk::DynamicState::VIEWPORT_WITH_COUNT,
@@ -252,7 +257,7 @@ impl PipelineStore {
             let created = unsafe {
                 vulkan_device
                     .create_graphics_pipelines(*cache, &[pipeline_info], None)
-                    .expect("Failed to create graphics pipeline")
+                    .expect("Failed to create a graphics pipeline")
             };
             created[0]
         };
@@ -271,7 +276,7 @@ impl PipelineStore {
             unsafe { self.vulkan_device.get_pipeline_cache_data(*cache) }.expect("Failed to get pipeline cache data")
         };
 
-        let old_size = self.old_pipeline_cache_size.load(Ordering::Relaxed);
+        let old_size = self.last_cache_size.load(Ordering::Relaxed);
         //第一次写盘的时候如果旧的缓存失效这里就会是小于
         //驱动可能重新组织缓存数据,导致大小变小,但是考虑兼容这种情况就太麻烦了
         if cache_data.len() <= old_size {
@@ -290,11 +295,11 @@ impl PipelineStore {
         })();
         if let Err(e) = result {
             let _ = fs::remove_file(&tmp_path); // 不留下半截临时文件
-            error!("Failed to flush pipeline cache:{}", e);
+            error!("Failed to flush the pipeline cache: {}", e);
             return;
         };
 
-        self.old_pipeline_cache_size.store(cache_data.len(), Ordering::Relaxed);
+        self.last_cache_size.store(cache_data.len(), Ordering::Relaxed);
     }
 
     fn all_pipeline_keys() -> impl Iterator<Item = PipelineKey> {
@@ -319,7 +324,7 @@ impl PipelineStore {
         for slot in &self.pipelines {
             *slot.lock().unwrap() = PipelineSlot::None;
         }
-        self.pipelines_len.store(0, Ordering::Relaxed);
+        self.occupied_slot_count.store(0, Ordering::Relaxed);
         self.pipeline_layouts_manager.destroy();
         unsafe {
             self.vulkan_device.destroy_shader_module(self.shader_module, None);
@@ -331,7 +336,7 @@ impl PipelineStore {
 }
 
 // 因为会遍历所有可能的 pipeline key,所以编译完毕直接结束任务
-async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::UnboundedReceiver<PipelineKey>) {
+async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::UnboundedReceiver<PipelineKey>) {
     let mut keys = PipelineStore::all_pipeline_keys();
 
     //cpu 核心数与并发上限只在调度任务启动时算一次
@@ -339,12 +344,12 @@ async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::Unboun
     let concurrency = cores.max(2) - 1; //给渲染线程留一个核
 
     //同时在编译的管线数量上限
-    let prewarm_slots = Arc::new(Semaphore::new(concurrency));
+    let prewarm_permits = Arc::new(Semaphore::new(concurrency));
 
     //每创建多少条管线落一次盘
     let cache_flush_interval = cores * 8;
     //上次落盘时的表长度,flush_cache()避免device.get_pipeline_cache_data频繁device.get_pipeline_cache_data()
-    let mut flushed_len = 0;
+    let mut slot_count_at_last_flush = 0;
 
     loop {
         if store.shutting_down.load(Ordering::Acquire) {
@@ -364,30 +369,29 @@ async fn run_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc::Unboun
         };
 
         //并发上限由信号量控制
-        let Ok(permit) = Arc::clone(&prewarm_slots).acquire_owned().await else {
+        let Ok(permit) = Arc::clone(&prewarm_permits).acquire_owned().await else {
             break;
         };
 
         let task_store = Arc::clone(&store);
         task::spawn_blocking(move || {
             let _permit = permit;
-            task_store.create_blocking(key);
+            task_store.prewarm_pipeline(key);
         });
 
-        let len = store.pipelines_len.load(Ordering::Relaxed);
-        // 这里不要用 len.is_multiple_of(cache_flush_interval) 判断, 因为get_or_create_pipeline会创建fast link管线,可能会跳过整除
-        if len - flushed_len >= cache_flush_interval {
+        let occupied_slots = store.occupied_slot_count.load(Ordering::Relaxed);
+        // 这里不要用 occupied_slots.is_multiple_of(cache_flush_interval) 判断, 因为get_or_create_pipeline会创建fast link管线,可能会跳过整除
+        if occupied_slots - slot_count_at_last_flush >= cache_flush_interval {
             let flush_store = Arc::clone(&store);
             let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
-            flushed_len = len;
+            slot_count_at_last_flush = occupied_slots;
         }
     }
 
     //关停: 等所有阻塞任务结束,再落最后一次
-    let _all = prewarm_slots.acquire_many(concurrency as u32).await;
+    let _all_permits = prewarm_permits.acquire_many(concurrency as u32).await;
     let flush_store = Arc::clone(&store);
-    //len是有数据的长度不是编译完毕的长度,开始编译就会增加len,所以在这个位置len可能大于实际编译完成的数量
-    //不在这里用len判断
+    // occupied_slot_count 在编译开始时增加，无法判断上次保存后是否又有管线编译完成。
     let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
 
     priority_rx.close();
@@ -398,7 +402,7 @@ pub struct PipelineBackend {
     dispatcher: task::JoinHandle<()>,
     /// 高优先级任务队列：GPL 创建完 fast link 后把优化 link 的 key 从这里送进调度任务
     priority_tx: mpsc::UnboundedSender<PipelineKey>,
-    retained: [Vec<Arc<Pipeline>>; MAX_FRAMES_IN_FLIGHT], //优化链接的管线可以替换掉fast链接的管线,存在这里避免释放
+    retained_pipelines: [Vec<Arc<Pipeline>>; MAX_FRAMES_IN_FLIGHT], //优化链接的管线可以替换掉fast链接的管线,存在这里避免释放
 }
 
 impl PipelineBackend {
@@ -410,7 +414,7 @@ impl PipelineBackend {
         match &*slot {
             PipelineSlot::None => {
                 // 前台持锁直到发布，无需写入 Compiling(None)。
-                self.store.pipelines_len.fetch_add(1, Ordering::Relaxed);
+                self.store.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
                 let pipeline = self.store.compile_pipeline(key);
                 *slot = PipelineSlot::OptimizationLink(Arc::clone(&pipeline));
                 (pipeline, false)
@@ -427,7 +431,7 @@ impl PipelineBackend {
     }
 
     /// GPL：fast link 创建完成后把优化链接的 key 送进调度任务
-    fn enqueue_priority(&self, key: PipelineKey) {
+    fn prioritize_optimization(&self, key: PipelineKey) {
         let _ = self.priority_tx.send(key);
     }
 
@@ -435,26 +439,26 @@ impl PipelineBackend {
         let (priority_tx, priority_rx) = mpsc::unbounded_channel();
 
         let store = Arc::new(PipelineStore::new(vulkan_device));
-        let dispatcher = tokio::spawn(run_dispatcher(Arc::clone(&store), priority_rx));
+        let dispatcher = tokio::spawn(run_prewarm_dispatcher(Arc::clone(&store), priority_rx));
 
         Self {
             store,
             dispatcher,
             priority_tx,
-            retained: Default::default(),
+            retained_pipelines: Default::default(),
         }
     }
 }
 
 impl GraphicsShaderBackend for PipelineBackend {
-    fn get_descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
-        self.store.pipeline_layouts_manager.get_descriptor_set_layouts(id)
+    fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
+        self.store.pipeline_layouts_manager.descriptor_set_layouts(id)
     }
-    fn get_pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
-        self.store.pipeline_layouts_manager.get_pipeline_layout(id)
+    fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
+        self.store.pipeline_layouts_manager.pipeline_layout(id)
     }
-    fn bind_shader(&mut self, command_buffer: vk::CommandBuffer, shader_key: PipelineKey, frame_index: usize) {
-        let (pipeline, fast_link) = self.get_or_create_pipeline(shader_key);
+    fn bind_pipeline(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: usize) {
+        let (pipeline, fast_link) = self.get_or_create_pipeline(pipeline_key);
         unsafe {
             self.store
                 .vulkan_device
@@ -462,13 +466,13 @@ impl GraphicsShaderBackend for PipelineBackend {
         };
 
         if fast_link {
-            self.retained[frame_index].push(pipeline);
+            self.retained_pipelines[frame_index].push(pipeline);
         }
     }
 
     fn release_frame(&mut self, frame_index: usize) {
-        let retained = &mut self.retained[frame_index];
-        retained.clear();
+        let retained_pipelines = &mut self.retained_pipelines[frame_index];
+        retained_pipelines.clear();
     }
 
     fn destroy(&mut self) {
@@ -483,8 +487,8 @@ impl GraphicsShaderBackend for PipelineBackend {
         }
 
         //3. 释放每帧保活的引用
-        for retained in &mut self.retained {
-            retained.clear();
+        for retained_pipelines in &mut self.retained_pipelines {
+            retained_pipelines.clear();
         }
 
         //4. 销毁管线 / layout / shader module / cache
