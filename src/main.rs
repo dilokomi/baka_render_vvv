@@ -3,13 +3,7 @@ use sdl3::{
     video::Window,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{
-    cell::RefCell,
-    ffi::c_void,
-    fs::File,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, ffi::c_void, fs::File, rc::Rc};
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -78,12 +72,16 @@ async fn main() {
     let input = Arc::new(InputState::default());
     let render_thread = render_thread::spawn(window_rx, Arc::clone(&input));
 
-    let mut last_window_refresh = Instant::now();
     info!("Starting the main loop");
     'events: while EVENT_LOOP_RUNNING.load(Ordering::Acquire) {
-        // 持续轮询输入，空闲时也不阻塞主线程。
+        // 仅在暂停渲染时等待，先处理唤醒主线程的事件。
+        let mut first_event = if window_tx.borrow().should_render() {
+            None
+        } else {
+            Some(event_pump.wait_event())
+        };
         let mut refresh_window = false;
-        while let Some(event) = event_pump.poll_event() {
+        while let Some(event) = first_event.take().or_else(|| event_pump.poll_event()) {
             match event {
                 Event::Quit { .. }
                 | Event::Window {
@@ -113,8 +111,7 @@ async fn main() {
                 _ => {}
             }
         }
-        if refresh_window || last_window_refresh.elapsed() >= Duration::from_millis(16) {
-            last_window_refresh = Instant::now();
+        if refresh_window {
             // 合并本轮窗口事件，读取实际像素尺寸而非逻辑尺寸。
             let latest = WindowState::from_window(&window);
             window_tx.send_if_modified(|state| {
