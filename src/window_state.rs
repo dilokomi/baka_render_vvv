@@ -3,7 +3,6 @@ use sdl3::{
     properties::{Getter, names::WINDOW_HDR_ENABLED_BOOLEAN},
     video::{Window, WindowFlags},
 };
-use std::{collections::HashSet, sync::Arc};
 
 /// 主线程采集的窗口快照。渲染线程不持有 SDL 窗口。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,10 +49,29 @@ impl WindowState {
 }
 
 // 持续按键状态跨帧保留，相对鼠标位移在每次采样后清零。
-#[derive(Clone, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct FrameInput {
     pub(super) mouse_delta: (f32, f32),
-    pub(super) pressed_keys: Arc<HashSet<Keycode>>,
+    //人类只有10个手指,多一点考虑到可能一个手指按下两个按键
+    //用栈上数组而不是Vec避免每一帧都堆分配
+    keys: [Keycode; 16],
+    key_count: usize,
+}
+
+impl Default for FrameInput {
+    fn default() -> Self {
+        Self {
+            mouse_delta: (0.0, 0.0),
+            keys: [Keycode::Unknown; 16],
+            key_count: 0,
+        }
+    }
+}
+
+impl FrameInput {
+    pub(super) fn pressed_keys(&self) -> &[Keycode] {
+        &self.keys[..self.key_count]
+    }
 }
 
 #[derive(Default)]
@@ -68,21 +86,28 @@ impl InputState {
 
     pub(super) fn set_key(&self, key: Keycode, down: bool) {
         let mut input = self.0.lock().unwrap();
-        let keys = Arc::make_mut(&mut input.pressed_keys);
         if down {
-            keys.insert(key);
-        } else {
-            keys.remove(&key);
+            if !input.pressed_keys().contains(&key) {
+                let count = input.key_count;
+                assert!(count < input.keys.len(), "Too many keys pressed simultaneously");
+                input.keys[count] = key;
+                input.key_count += 1;
+            }
+        } else if let Some(index) = input.pressed_keys().iter().position(|&pressed| pressed == key) {
+            input.key_count -= 1;
+            input.keys[index] = input.keys[input.key_count];
         }
     }
 
     pub(super) fn clear(&self) {
-        *self.0.lock().unwrap() = FrameInput::default();
+        let mut input = self.0.lock().unwrap();
+        input.mouse_delta = (0.0, 0.0);
+        input.key_count = 0;
     }
 
     pub(super) fn sample(&self) -> FrameInput {
         let mut input = self.0.lock().unwrap();
-        let frame = input.clone();
+        let frame = *input;
         input.mouse_delta = (0.0, 0.0);
         frame
     }
