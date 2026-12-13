@@ -144,8 +144,8 @@ fn handle_key_down_event(_keycode: sdl3::keyboard::Keycode, _keymod: sdl3::keybo
 
 fn run_on_main_thread_sync<F, R>(f: F) -> Result<R, sdl3::Error>
 where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
+    F: FnOnce() -> R + Send,
+    R: Send,
 {
     struct Call<F, R> {
         task: Option<F>,

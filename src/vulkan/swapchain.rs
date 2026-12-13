@@ -73,8 +73,28 @@ impl Swapchain {
         if !first {
             unsafe { self.vulkan_device.device_wait_idle().unwrap() };
         }
-        let format = Self::choose_swapchain_format(physical_device, surface_loader, &surface, features, window);
-        let present_mode = Self::choose_swapchain_present_mode(physical_device, surface_loader, &surface);
+        // NVIDIA 在 Wayland 上查询格式和创建交换链时都会协商色彩管理。
+        // 避免 SDL 在另一线程同时分发事件，导致驱动丢失色彩能力通知。
+        let mut create = || {
+            let format = Self::choose_swapchain_format(physical_device, surface_loader, &surface, features, window);
+            let present_mode = Self::choose_swapchain_present_mode(physical_device, surface_loader, &surface);
+            // 先把旧句柄交给驱动复用资源，新交换链创建成功后再释放旧资源。
+            let handle = Self::create_swapchain(
+                &surface,
+                &self.loader,
+                &capabilities,
+                &format,
+                &extent,
+                &present_mode,
+                self.handle,
+            );
+            (handle, format, present_mode)
+        };
+        let (handle, format, present_mode) = if window.hdr_enabled {
+            crate::run_on_main_thread_sync(create).expect("Failed to create the HDR swapchain on the main thread")
+        } else {
+            create()
+        };
         if first || format != self.format {
             info!("Swapchain format changed to {format:?}");
         }
@@ -85,16 +105,6 @@ impl Swapchain {
             info!("Swapchain present mode changed to {present_mode:?}");
         }
 
-        // 先把旧句柄交给驱动复用资源，新交换链创建成功后再释放旧资源。
-        let handle = Self::create_swapchain(
-            &surface,
-            &self.loader,
-            &capabilities,
-            &format,
-            &extent,
-            &present_mode,
-            self.handle,
-        );
         if !first {
             self.destroy();
         }
