@@ -19,8 +19,8 @@ use super::{
 /// 内嵌的 SPIR-V shader
 const SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv"));
 
-pub struct Pipeline {
-    pub handle: vk::Pipeline,
+struct Pipeline {
+    handle: vk::Pipeline,
     device: Arc<ash::Device>,
 }
 impl Drop for Pipeline {
@@ -41,7 +41,7 @@ enum PipelineSlot {
 }
 
 //多个任务需要共享的编译状态
-pub struct PipelineStore {
+struct PipelineStore {
     vulkan_device: Arc<ash::Device>,
     pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
     last_cache_size: AtomicUsize,              //这里要用有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
@@ -397,7 +397,7 @@ async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc
     priority_rx.close();
 }
 
-pub struct PipelineBackend {
+pub(super) struct PipelineBackend {
     store: Arc<PipelineStore>,
     dispatcher: task::JoinHandle<()>,
     /// 高优先级任务队列：GPL 创建完 fast link 后把优化 link 的 key 从这里送进调度任务
@@ -435,7 +435,7 @@ impl PipelineBackend {
         let _ = self.priority_tx.send(key);
     }
 
-    pub fn new(vulkan_device: Arc<ash::Device>) -> Self {
+    pub(super) fn new(vulkan_device: Arc<ash::Device>) -> Self {
         let (priority_tx, priority_rx) = mpsc::unbounded_channel();
 
         let store = Arc::new(PipelineStore::new(vulkan_device));

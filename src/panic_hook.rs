@@ -18,7 +18,7 @@ thread_local! {
         const { RefCell::new(None) };
 }
 static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-pub fn set_main_window(window: Option<Arc<Window>>) {
+pub(super) fn set_main_window(window: Option<Arc<Window>>) {
     MAIN_WINDOW.with(|cell| {
         *cell.borrow_mut() = window;
     });
@@ -34,7 +34,7 @@ fn show_message_box_on_main(flag: MessageBoxFlag, title: &str, message: &str) {
     });
 }
 
-pub fn run_on_main_thread_sync<F>(f: F) -> Result<(), sdl3::Error>
+fn run_on_main_thread_sync<F>(f: F) -> Result<(), sdl3::Error>
 where
     F: FnOnce() + Send + 'static,
 {
@@ -52,7 +52,7 @@ where
         Err(sdl3::get_error())
     }
 }
-pub fn install_panic_hook() {
+pub(super) fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("{info}\nbacktrace:\n{}", std::backtrace::Backtrace::force_capture());
         //自定义钩子会顶掉默认的 panic 打印，所以这里要自己把原因写出来

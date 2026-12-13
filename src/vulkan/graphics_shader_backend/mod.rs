@@ -9,32 +9,32 @@ use strum_macros::{EnumCount, EnumIter, IntoStaticStr};
 mod pipeline_layouts_manager;
 
 use super::render::RenderFeatures;
-pub use pipeline_layouts_manager::PipelineDescriptorSetId;
-pub use pipeline_layouts_manager::PipelineLayoutsManager;
-pub use pipeline_layouts_manager::descriptor_pool_requirements;
+pub(super) use pipeline_layouts_manager::PipelineDescriptorSetId;
+use pipeline_layouts_manager::PipelineLayoutsManager;
+pub(super) use pipeline_layouts_manager::descriptor_pool_requirements;
 const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
 
 #[allow(non_camel_case_types)]
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, IntoStaticStr, EnumIter)]
-pub enum VertexShader {
+pub(super) enum VertexShader {
     vertMain,
 }
 #[allow(non_camel_case_types)]
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, IntoStaticStr, EnumIter)]
-pub enum FragmentShader {
+pub(super) enum FragmentShader {
     fragMain,
     fragMainSdr,
 }
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, IntoStaticStr, EnumIter)]
-pub enum ColorFormatsId {
+pub(super) enum ColorFormatsId {
     HDRSwapchain,
     SDRSwapchain,
 }
 impl ColorFormatsId {
-    pub fn formats(&self) -> &[vk::Format] {
+    fn formats(&self) -> &[vk::Format] {
         match self {
             ColorFormatsId::HDRSwapchain => &[vk::Format::R16G16B16A16_SFLOAT],
             ColorFormatsId::SDRSwapchain => &[vk::Format::B8G8R8A8_SRGB],
@@ -42,11 +42,11 @@ impl ColorFormatsId {
     }
 }
 #[derive(Clone, Copy)]
-pub struct PipelineKey {
-    pub vertex: VertexShader,
-    pub fragment: FragmentShader,
-    pub descriptor_set_layouts: PipelineDescriptorSetId,
-    pub color_formats: ColorFormatsId,
+pub(super) struct PipelineKey {
+    pub(super) vertex: VertexShader,
+    pub(super) fragment: FragmentShader,
+    pub(super) descriptor_set_layouts: PipelineDescriptorSetId,
+    pub(super) color_formats: ColorFormatsId,
 }
 
 impl PipelineKey {
@@ -64,7 +64,7 @@ impl From<PipelineKey> for usize {
     }
 }
 
-pub trait GraphicsShaderBackend {
+pub(super) trait GraphicsShaderBackend {
     fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout;
     fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout];
     fn bind_pipeline(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: usize);
@@ -73,6 +73,9 @@ pub trait GraphicsShaderBackend {
     fn destroy(&mut self); //drop没办法控制销毁顺序
 }
 
-pub fn choose_backend(vulkan_device: Arc<ash::Device>, _render_features: &RenderFeatures) -> Box<dyn GraphicsShaderBackend> {
+pub(super) fn choose_backend(
+    vulkan_device: Arc<ash::Device>,
+    _render_features: &RenderFeatures,
+) -> Box<dyn GraphicsShaderBackend> {
     Box::new(PipelineBackend::new(vulkan_device))
 }

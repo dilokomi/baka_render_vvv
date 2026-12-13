@@ -19,11 +19,11 @@ use super::graphics_shader_backend::{
 use super::swapchain::Swapchain;
 use super::{INDICES, VERTICES};
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
-pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
+pub(super) const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
 bitflags! {
     #[derive(Debug)]
-    pub struct RenderFeatures: u64 {
+    pub(super) struct RenderFeatures: u64 {
         const ColorSpace                = 1<<0;
         const HDRMetadata               = 1<<1;
         const ColorSpaceSCRGB           = 1<<2;
@@ -32,18 +32,18 @@ bitflags! {
     }
 }
 #[repr(C)]
-pub struct Vertex {
-    pub pos: Vec2,
-    pub color: Vec3,
+pub(super) struct Vertex {
+    pub(super) pos: Vec2,
+    pub(super) color: Vec3,
 }
 impl Vertex {
-    pub fn binding_description() -> vk::VertexInputBindingDescription {
+    pub(super) fn binding_description() -> vk::VertexInputBindingDescription {
         vk::VertexInputBindingDescription::default()
             .binding(0)
             .stride(std::mem::size_of::<Vertex>() as u32)
             .input_rate(vk::VertexInputRate::VERTEX)
     }
-    pub fn attribute_descriptions() -> [vk::VertexInputAttributeDescription; 2] {
+    pub(super) fn attribute_descriptions() -> [vk::VertexInputAttributeDescription; 2] {
         [
             vk::VertexInputAttributeDescription::default()
                 .location(0)
@@ -67,7 +67,7 @@ struct UniformBufferObject {
     mvp: Mat4,
 }
 
-pub struct BakaRender {
+pub(crate) struct BakaRender {
     window: Arc<sdl3::video::Window>,
     render_features: RenderFeatures,
     frame_index: usize,        //并行帧的index,不是交换链图像
@@ -106,7 +106,7 @@ impl BakaRender {
         })
     }
 
-    pub fn new(window: Arc<sdl3::video::Window>) -> Self {
+    pub(crate) fn new(window: Arc<sdl3::video::Window>) -> Self {
         let _span = tracing::info_span!("render init").entered();
 
         //
@@ -215,7 +215,7 @@ impl BakaRender {
             in_flight_fences,
         }
     }
-    pub fn wait_idle(&self) {
+    pub(crate) fn wait_idle(&self) {
         unsafe {
             self.vulkan_device
                 .device_wait_idle()
@@ -1045,7 +1045,7 @@ impl BakaRender {
             self.mapped_uniform_buffers[frame_index].copy_from_nonoverlapping(&uniform_buffer_object, 1);
         }
     }
-    pub fn acquire_next_image(&mut self) -> Result<usize, vk::Result> {
+    pub(crate) fn acquire_next_image(&mut self) -> Result<usize, vk::Result> {
         let _span = tracing::info_span!("vulkan acquire_next_image").entered();
 
         unsafe {
@@ -1071,7 +1071,7 @@ impl BakaRender {
         };
         Ok(image_index)
     }
-    pub fn draw_frame(&mut self, image_index: usize) {
+    pub(crate) fn draw_frame(&mut self, image_index: usize) {
         let _span = tracing::info_span!("vulkan draw_frame").entered();
         self.update_uniform_buffer(self.frame_index);
         let command_buffer = self.command_buffers[self.frame_index];
@@ -1117,7 +1117,7 @@ impl BakaRender {
             &mut self.render_features,
         );
     }
-    pub fn handle_window_move(&mut self) {
+    pub(crate) fn handle_window_move(&mut self) {
         static LAST_DISPLAY_ID: AtomicI64 = AtomicI64::new(-1); //display_id是u32,所以i32不够
         let display = match self.window.get_display() {
             Ok(display) => display,
@@ -1130,13 +1130,13 @@ impl BakaRender {
             self.swapchain.needs_recreation = true;
         }
     }
-    pub fn request_swapchain_recreation(&mut self) {
+    pub(crate) fn request_swapchain_recreation(&mut self) {
         self.swapchain.needs_recreation = true;
     }
-    pub fn render_features(&self) -> &RenderFeatures {
+    pub(super) fn render_features(&self) -> &RenderFeatures {
         &self.render_features
     }
-    pub fn should_render(&self) -> bool {
+    pub(crate) fn should_render(&self) -> bool {
         let flags = sdl3::video::WindowFlags::from(self.window.window_flags());
         if flags.intersects(
             sdl3::video::WindowFlags::MINIMIZED //SDL 的 Wayland 后端注释明确写了不处理 xdg-shell 的 minimize 事件
