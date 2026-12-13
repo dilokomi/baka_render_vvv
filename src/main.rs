@@ -1,15 +1,43 @@
-use ash::vk::{self};
-use sdl3::event::Event;
-use std::sync::Arc;
+use sdl3::{
+    event::{Event, WindowEvent},
+    video::Window,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{collections::VecDeque, ffi::c_void, fs::File, time};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    fs::File,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-mod vulkan;
-use vulkan::render::BakaRender;
+mod frame_pacer;
 mod panic_hook;
-use panic_hook::{install_panic_hook, set_main_window};
+mod render_thread;
+mod vulkan;
+mod window_state;
+use panic_hook::install_panic_hook;
+use std::sync::Arc;
+use window_state::{InputState, WindowState};
+
+thread_local! {
+    static MAIN_WINDOW: RefCell<Option<Rc<Window>>> = const { RefCell::new(None) };
+}
+
+fn main_window() -> Option<Rc<Window>> {
+    MAIN_WINDOW
+        .try_with(|cell| cell.try_borrow().ok().and_then(|window| window.clone()))
+        .ok()
+        .flatten()
+}
+
+fn with_main_window<R>(f: impl FnOnce(&Window) -> R) -> R {
+    let window = main_window().expect("The main window is unavailable");
+    f(&window)
+}
 
 static EVENT_LOOP_RUNNING: AtomicBool = AtomicBool::new(false); //运行之前是false
 #[tokio::main]
@@ -22,7 +50,7 @@ async fn main() {
     let sdl_context = sdl3::init().unwrap();
     let video_subsystem = sdl_context.video().unwrap();
     info!("platform: {}", std::env::consts::OS);
-    let window = Arc::new(
+    let window = Rc::new(
         video_subsystem
             .window("baka_render", 800, 600)
             .position_centered()
@@ -32,7 +60,7 @@ async fn main() {
             .unwrap(),
     );
     //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
-    set_main_window(Some(Arc::clone(&window)));
+    MAIN_WINDOW.set(Some(Rc::clone(&window)));
     //禁用屏幕保护程序
     video_subsystem.disable_screen_saver().unwrap();
     let displays = video_subsystem.displays().expect("Failed to get displays");
@@ -43,143 +71,79 @@ async fn main() {
     info!("Primary display: {}", display_name);
     let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
     let _display_modes = display.get_fullscreen_modes().unwrap();
-    let mut render = BakaRender::new(Arc::clone(&window));
-    let mouse = sdl_context.mouse();
-    mouse.set_relative_mouse_mode(&window, true);
-    {
-        let _span = tracing::info_span!("main loop").entered();
-        let mut event_pump = sdl_context.event_pump().unwrap();
-        let target_frame_interval = time::Duration::from_secs_f64(1.0 / 1000.0); //期望的帧间隔
-        let fps_window_duration = time::Duration::from_secs(2); //滑动统计窗口
-        let mut frame_samples: VecDeque<(time::Instant, time::Duration)> = VecDeque::new(); //(帧结束时刻, 帧间隔)
-        let mut last_fps_report = time::Instant::now();
-        let mut last_frame_end = time::Instant::now(); //上一帧结束时刻,第一帧的间隔会偏大
-        let mut deadline = time::Instant::now();
-        info!("Starting the main loop");
-        EVENT_LOOP_RUNNING.store(true, Ordering::Release);
-        //TODO 把渲染放到单独线程,主循环线程不应该存在阻塞
-        'running: while EVENT_LOOP_RUNNING.load(Ordering::Acquire) {
-            if !render.should_render() {
-                if let Some(event) = event_pump.wait_event_timeout(time::Duration::from_millis(100))
-                    && !handle_event(event, &mut render)
-                {
-                    EVENT_LOOP_RUNNING.store(false, Ordering::Release);
-                    break 'running;
+    sdl_context.mouse().set_relative_mouse_mode(&window, true);
+    let mut event_pump = sdl_context.event_pump().unwrap();
+    let (window_tx, window_rx) = watch::channel(WindowState::from_window(&window));
+    EVENT_LOOP_RUNNING.store(true, Ordering::Release);
+    let input = Arc::new(InputState::default());
+    let render_thread = render_thread::spawn(window_rx, Arc::clone(&input));
+
+    let mut last_window_refresh = Instant::now();
+    info!("Starting the main loop");
+    'events: while EVENT_LOOP_RUNNING.load(Ordering::Acquire) {
+        // 持续轮询输入，空闲时也不阻塞主线程。
+        let mut refresh_window = false;
+        while let Some(event) = event_pump.poll_event() {
+            match event {
+                Event::Quit { .. }
+                | Event::Window {
+                    win_event: WindowEvent::CloseRequested,
+                    ..
+                } => {
+                    destroy_render_thread(window_tx, render_thread, &mut event_pump);
+                    break 'events;
                 }
-                //这里重置一下统计,避免不渲染的时间也被统计到
-                frame_samples.clear();
-                last_frame_end = time::Instant::now();
-                last_fps_report = last_frame_end;
-                deadline = last_frame_end;
-                continue;
-            }
-            //acquire是垂直同步的阻塞点,前置以降低输入延迟
-            let acquire_result = render.acquire_next_image();
-
-            for event in event_pump.poll_iter() {
-                if !handle_event(event, &mut render) {
-                    EVENT_LOOP_RUNNING.store(false, Ordering::Release);
-                    break 'running;
+                Event::Window { win_event, .. } => {
+                    refresh_window = true;
+                    if matches!(win_event, WindowEvent::FocusLost | WindowEvent::Minimized) {
+                        input.clear();
+                    }
                 }
-            }
-            let image_index = match acquire_result {
-                Ok(index) => index,
-
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::TIMEOUT) => continue 'running,
-                Err(e) => panic!("Failed to acquire the next image: {e:?}"),
-            };
-            render.draw_frame(image_index);
-
-            let frame_end = time::Instant::now();
-
-            //帧间隔：相邻两次 frame_end 之差（含 sleep），第一帧的间隔会偏大
-            let interval = frame_end - last_frame_end;
-            last_frame_end = frame_end;
-
-            frame_samples.push_back((frame_end, interval));
-
-            //按时间戳淘汰，窗口之外的样本不进统计
-            while let Some(&(sample_time, _)) = frame_samples.front() {
-                if frame_end - sample_time >= fps_window_duration {
-                    frame_samples.pop_front();
-                } else {
-                    break;
+                Event::MouseMotion { xrel, yrel, .. } => input.add_motion(xrel, yrel),
+                Event::KeyUp { keycode: Some(key), .. } => input.set_key(key, false),
+                Event::KeyDown {
+                    keycode: Some(key),
+                    keymod,
+                    repeat,
+                    ..
+                } => {
+                    input.set_key(key, true);
+                    handle_key_down_event(key, keymod, repeat);
                 }
-            }
-
-            if frame_end - last_fps_report >= time::Duration::from_secs(1) {
-                let frame_count = frame_samples.len() as u32; //time::Duration不能除以usize
-                let total_frame_time: time::Duration = frame_samples.iter().map(|&(_, interval)| interval).sum();
-                let max_interval = frame_samples.iter().map(|&(_, interval)| interval).max().unwrap_or_default();
-
-                let (fps, avg_interval) = if frame_count > 0 && total_frame_time > time::Duration::ZERO {
-                    (
-                        frame_count as f64 / total_frame_time.as_secs_f64(),
-                        total_frame_time / frame_count,
-                    )
-                } else {
-                    (0.0, time::Duration::ZERO)
-                };
-
-                info!(
-                    "FPS: {:.2}, Avg Interval: {:.3} ms, Max Interval: {:.3} ms",
-                    fps,
-                    avg_interval.as_secs_f64() * 1000.0,
-                    max_interval.as_secs_f64() * 1000.0,
-                );
-                last_fps_report = frame_end;
-            }
-
-            deadline += target_frame_interval;
-
-            if deadline < frame_end {
-                deadline = frame_end;
-            }
-
-            if deadline > frame_end {
-                spin_sleep::sleep(deadline - frame_end);
+                _ => {}
             }
         }
-        render.wait_idle();
-        drop(render); //这里手动释放确保window更晚释放
-        set_main_window(None);
-    }
-}
-
-fn handle_event(event: Event, render: &mut BakaRender) -> bool {
-    match event {
-        Event::Window { win_event, .. } => match win_event {
-            //Resized 是逻辑尺寸变化，PixelSizeChanged 是物理像素尺寸变化,某些平台二者可能不同
-            sdl3::event::WindowEvent::PixelSizeChanged(width, height) => {
-                info!("Window resized to {}x{}", width, height);
-                render.request_swapchain_recreation();
-            }
-            sdl3::event::WindowEvent::Moved(_, _) => {
-                render.handle_window_move();
-            }
-            // //TODO: 等https://github.com/vhspace/sdl3-rs/pull/535 合并发版才能用
-            // sdl3::event::WindowEvent::DisplayChanged(id) => {
-            //     render.request_swapchain_recreation();
-            // }
-            _ => {}
-        },
-        Event::KeyDown {
-            keycode: Some(keycode),
-            keymod,
-            repeat,
-            ..
-        } => {
-            handle_key_down_event(render, keycode, keymod, repeat);
+        if refresh_window || last_window_refresh.elapsed() >= Duration::from_millis(16) {
+            last_window_refresh = Instant::now();
+            // 合并本轮窗口事件，读取实际像素尺寸而非逻辑尺寸。
+            let latest = WindowState::from_window(&window);
+            window_tx.send_if_modified(|state| {
+                if *state == latest {
+                    return false;
+                }
+                *state = latest;
+                true
+            });
         }
-        Event::Quit { .. } => return false,
-        _ => {}
     }
-    true
+    EVENT_LOOP_RUNNING.store(false, Ordering::Release);
+    MAIN_WINDOW.set(None);
 }
 
-fn handle_key_down_event(render: &mut BakaRender, keycode: sdl3::keyboard::Keycode, keymode: sdl3::keyboard::Mod, repeat: bool) {
-    
+fn destroy_render_thread(
+    window_tx: watch::Sender<WindowState>,
+    render_thread: std::thread::JoinHandle<()>,
+    event_pump: &mut sdl3::EventPump,
+) {
+    window_tx.send_modify(|state| state.shutdown_requested = true);
+    // 渲染线程释放 Surface 前仍可能同步调用主线程，此时只泵送 SDL 回调。
+    while !render_thread.is_finished() {
+        event_pump.pump_events();
+    }
+    render_thread.join().expect("Render thread panicked");
 }
+
+fn handle_key_down_event(_keycode: sdl3::keyboard::Keycode, _keymod: sdl3::keyboard::Mod, _repeat: bool) {}
 
 fn run_on_main_thread_sync<F, R>(f: F) -> Result<R, sdl3::Error>
 where
