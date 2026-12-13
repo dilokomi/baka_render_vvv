@@ -11,7 +11,7 @@ use vulkan::render::BakaRender;
 mod panic_hook;
 use panic_hook::{install_panic_hook, set_main_window};
 
-pub static EVENT_LOOP_RUNNING: AtomicBool = AtomicBool::new(false); //运行之前是false
+static EVENT_LOOP_RUNNING: AtomicBool = AtomicBool::new(false); //运行之前是false
 #[tokio::main]
 async fn main() {
     let log_file = File::create("app.log").unwrap();
