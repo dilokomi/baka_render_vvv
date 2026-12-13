@@ -1117,9 +1117,7 @@ impl BakaRender {
     pub(crate) fn request_swapchain_recreation(&mut self) {
         self.swapchain.needs_recreation = true;
     }
-    pub(super) fn render_features(&self) -> &RenderFeatures {
-        &self.render_features
-    }
+
     pub(crate) fn should_render(&self) -> bool {
         let flags = sdl3::video::WindowFlags::from(self.window.window_flags());
         if flags.intersects(
