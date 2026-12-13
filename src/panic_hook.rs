@@ -1,36 +1,12 @@
-use sdl3::{
-    messagebox::{self, MessageBoxFlag},
-    video::Window,
-};
-use std::{
-    cell::{Cell, RefCell},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use crate::{EVENT_LOOP_RUNNING, main_window, run_on_main_thread_sync};
+use sdl3::messagebox::{self, MessageBoxFlag};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{EVENT_LOOP_RUNNING, run_on_main_thread_sync};
-// 仅允许主线程访问
-thread_local! {
-    static MAIN_WINDOW: RefCell<Option<Arc<Window>>> =
-        const { RefCell::new(None) };
-}
 static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-pub(super) fn set_main_window(window: Option<Arc<Window>>) {
-    MAIN_WINDOW.with(|cell| {
-        *cell.borrow_mut() = window;
-    });
-}
-// 只能在主线程调用：带父窗口弹窗
+
 fn show_message_box_on_main(flag: MessageBoxFlag, title: &str, message: &str) {
-    MAIN_WINDOW.with(|cell| {
-        let window = MAIN_WINDOW
-            .try_with(|cell| cell.try_borrow().ok().and_then(|window| window.clone()))
-            .ok()
-            .flatten();
-        let _ = messagebox::show_simple_message_box(flag, title, message, window.as_deref());
-    });
+    let window = main_window();
+    let _ = messagebox::show_simple_message_box(flag, title, message, window.as_deref());
 }
 
 pub(super) fn install_panic_hook() {

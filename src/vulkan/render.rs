@@ -1,4 +1,4 @@
-//TODO: 拆成多个文件
+use crate::{run_on_main_thread_sync, window_state::WindowState, with_main_window};
 use ash::vk;
 use bitflags::bitflags;
 use glam::{Mat4, Vec2, Vec3, camera::rh};
@@ -6,7 +6,6 @@ use half::{f16, vec::HalfFloatVecExt};
 use image::DynamicImage;
 use std::ffi::c_char;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::{ffi::CString, mem::offset_of, time};
 
 use tracing::info;
@@ -66,7 +65,6 @@ struct UniformBufferObject {
 }
 
 pub(crate) struct BakaRender {
-    window: Arc<sdl3::video::Window>,
     render_features: RenderFeatures,
     frame_index: usize,        //并行帧的index,不是交换链图像
     _vulkan_entry: ash::Entry, // 这个变量必须保活 https://docs.rs/ash/latest/ash/struct.Entry.html#safety
@@ -104,16 +102,16 @@ impl BakaRender {
         })
     }
 
-    pub(crate) fn new(window: Arc<sdl3::video::Window>) -> Self {
+    pub(crate) fn new(window: &WindowState) -> Self {
         let _span = tracing::info_span!("render init").entered();
 
         //
 
         let mut render_features = RenderFeatures::empty();
         let vulkan_entry = unsafe { ash::Entry::load().expect("Failed to load the vulkan entry points") };
-        let vulkan_instance = Self::create_vulkan_instance(&window, &vulkan_entry, &mut render_features);
+        let vulkan_instance = Self::create_vulkan_instance(&vulkan_entry, &mut render_features);
         let surface_loader = ash::khr::surface::Instance::new(&vulkan_entry, &vulkan_instance);
-        let vulkan_surface = Self::create_surface(&window, &vulkan_instance);
+        let vulkan_surface = Self::create_surface(&vulkan_instance);
 
         let (vulkan_physical_device, queue_family_index) =
             Self::pick_physical_device(&vulkan_instance, &surface_loader, &vulkan_surface, &mut render_features);
@@ -132,7 +130,7 @@ impl BakaRender {
             vulkan_physical_device,
             &surface_loader,
             vulkan_surface,
-            &window,
+            window,
             &mut render_features,
         );
         let shader_backend = choose_backend(Arc::clone(&vulkan_device), &render_features);
@@ -184,7 +182,6 @@ impl BakaRender {
         let (image_available_semaphores, in_flight_fences) = Self::create_frame_sync_objects(&vulkan_device);
         info!("Vulkan initialized successfully with features: {:?}", render_features);
         BakaRender {
-            window,
             render_features,
             frame_index: 0,
             _vulkan_entry: vulkan_entry,
@@ -213,18 +210,7 @@ impl BakaRender {
             in_flight_fences,
         }
     }
-    pub(crate) fn wait_idle(&self) {
-        unsafe {
-            self.vulkan_device
-                .device_wait_idle()
-                .expect("Failed to wait for the device to become idle");
-        }
-    }
-    fn create_vulkan_instance(
-        window: &sdl3::video::Window,
-        vulkan_entry: &ash::Entry,
-        render_features: &mut RenderFeatures,
-    ) -> ash::Instance {
+    fn create_vulkan_instance(vulkan_entry: &ash::Entry, render_features: &mut RenderFeatures) -> ash::Instance {
         let _span = tracing::info_span!("create an instance").entered();
         const VALIDATION_LAYER: &std::ffi::CStr = c"VK_LAYER_KHRONOS_validation";
 
@@ -236,7 +222,9 @@ impl BakaRender {
         let available_extensions = unsafe { vulkan_entry.enumerate_instance_extension_properties(None).unwrap() };
 
         //SDL 需要的扩展是硬要求
-        let sdl_extensions = window.vulkan_instance_extensions().unwrap();
+        let sdl_extensions = run_on_main_thread_sync(|| with_main_window(|window| window.vulkan_instance_extensions()))
+            .expect("Failed to dispatch the Vulkan extension query")
+            .expect("Failed to query SDL Vulkan extensions");
         let mut sdl_extension_names: Vec<CString> = Vec::with_capacity(sdl_extensions.len() + 1); //所有权在这里
         let mut extension_ptrs: Vec<*const c_char> = Vec::with_capacity(sdl_extensions.len() + 1); //这里是ptr,所有权不在这里
         for extension in sdl_extensions {
@@ -402,13 +390,13 @@ impl BakaRender {
         }
         (physical_device, queue_family_index)
     }
-    fn create_surface(window: &sdl3::video::Window, instance: &ash::Instance) -> vk::SurfaceKHR {
+    fn create_surface(instance: &ash::Instance) -> vk::SurfaceKHR {
         let _span = tracing::info_span!("create a surface").entered();
-        unsafe {
-            window
-                .vulkan_create_surface(instance.handle())
-                .expect("Failed to create a Vulkan surface")
-        }
+        let handle = instance.handle();
+        // 同步调用期间 instance 保持有效，Window 始终留在主线程。
+        run_on_main_thread_sync(move || with_main_window(|window| unsafe { window.vulkan_create_surface(handle) }))
+            .expect("Failed to dispatch surface creation")
+            .expect("Failed to create a Vulkan surface")
     }
     fn find_queue_family_index(
         instance: &ash::Instance,
@@ -1029,31 +1017,31 @@ impl BakaRender {
             self.mapped_uniform_buffers[frame_index].copy_from_nonoverlapping(&uniform_buffer_object, 1);
         }
     }
-    pub(crate) fn acquire_next_image(&mut self) -> Result<usize, vk::Result> {
+    pub(crate) fn acquire_next_image(&mut self, window: &WindowState) -> Result<usize, vk::Result> {
         let _span = tracing::info_span!("vulkan acquire_next_image").entered();
 
+        if self.swapchain.needs_recreation {
+            self.swapchain.recreate(
+                self.vulkan_physical_device,
+                &self.surface_loader,
+                self.vulkan_surface,
+                window,
+                &mut self.render_features,
+            );
+            if self.swapchain.needs_recreation {
+                // 平台尚未恢复可用尺寸，避免忙轮询失效的交换链。
+                std::thread::sleep(time::Duration::from_millis(16));
+                return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
+            }
+        }
         unsafe {
             self.vulkan_device
                 .wait_for_fences(&[self.in_flight_fences[self.frame_index]], true, u64::MAX)
                 .expect("Failed to wait for the frame fence");
         };
         self.shader_backend.release_frame(self.frame_index);
-        let image_index = match self
-            .swapchain
+        self.swapchain
             .acquire_next_image(self.image_available_semaphores[self.frame_index])
-        {
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.recreate_swapchain();
-                return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
-            }
-            result => result?,
-        };
-        unsafe {
-            self.vulkan_device
-                .reset_fences(&[self.in_flight_fences[self.frame_index]])
-                .expect("Failed to reset fences");
-        };
-        Ok(image_index)
     }
     pub(crate) fn draw_frame(&mut self, image_index: usize) {
         let _span = tracing::info_span!("vulkan draw_frame").entered();
@@ -1076,63 +1064,25 @@ impl BakaRender {
             .command_buffer_infos(&command_buffer_submit_infos);
         unsafe {
             self.vulkan_device
+                .reset_fences(&[self.in_flight_fences[self.frame_index]])
+                .expect("Failed to reset the frame fence");
+            self.vulkan_device
                 .queue_submit2(self.queue, &[submit_info], self.in_flight_fences[self.frame_index])
                 .expect("Failed to submit the draw command buffer");
         }
 
         self.swapchain.present(self.queue, image_index);
         self.frame_index = (self.frame_index + 1) % MAX_FRAMES_IN_FLIGHT;
+    }
 
-        if self.swapchain.needs_recreation {
-            self.recreate_swapchain();
-        }
-    }
-    fn recreate_swapchain(&mut self) {
-        let _span = tracing::info_span!("vulkan recreate_swapchain").entered();
-        if !self.should_render() {
-            self.swapchain.needs_recreation = true;
-            return;
-        }
-        self.swapchain.recreate(
-            self.vulkan_physical_device,
-            &self.surface_loader,
-            self.vulkan_surface,
-            &self.window,
-            &mut self.render_features,
-        );
-    }
-    pub(crate) fn handle_window_move(&mut self) {
-        static LAST_DISPLAY_ID: AtomicI64 = AtomicI64::new(-1); //display_id是u32,所以i32不够
-        let display = match self.window.get_display() {
-            Ok(display) => display,
-            Err(_) => return,
-        };
-        let display_id = display.to_ll();
-        let old_display_id = LAST_DISPLAY_ID.swap(display_id.0 as i64, Ordering::SeqCst);
-        if old_display_id != display_id.0 as i64 && old_display_id != -1 {
-            info!("Window moved to a new display: {display_id:?}");
-            self.swapchain.needs_recreation = true;
-        }
-    }
     pub(crate) fn request_swapchain_recreation(&mut self) {
         self.swapchain.needs_recreation = true;
-    }
-
-    pub(crate) fn should_render(&self) -> bool {
-        let flags = sdl3::video::WindowFlags::from(self.window.window_flags());
-        if flags.intersects(
-            sdl3::video::WindowFlags::MINIMIZED //SDL 的 Wayland 后端注释明确写了不处理 xdg-shell 的 minimize 事件
-            | sdl3::video::WindowFlags::OCCLUDED,
-        ) {
-            return false;
-        }
-        let (width, height) = self.window.size_in_pixels();
-        width > 0 && height > 0
     }
 }
 impl Drop for BakaRender {
     fn drop(&mut self) {
         let _span = tracing::info_span!("destroy vulkan resources").entered();
+        self.shader_backend.request_shutdown();
         unsafe {
             let _ = self.vulkan_device.device_wait_idle();
 

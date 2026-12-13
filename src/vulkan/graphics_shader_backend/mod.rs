@@ -101,6 +101,7 @@ pub(super) trait GraphicsShaderBackend {
     fn bind_pipeline(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: usize);
 
     fn release_frame(&mut self, frame_index: usize);
+    fn request_shutdown(&self);
     fn destroy(&mut self); //drop没办法控制销毁顺序
 }
 

@@ -1,6 +1,6 @@
 use super::render::RenderFeatures;
+use crate::window_state::WindowState;
 use ash::vk;
-use sdl3::{properties::Getter, video::Window};
 use std::{sync::Arc, time};
 use tracing::info;
 
@@ -26,50 +26,28 @@ impl Swapchain {
         physical_device: vk::PhysicalDevice,
         surface_loader: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
-        window: &Window,
+        window: &WindowState,
         features: &mut RenderFeatures,
     ) -> Self {
         let loader = ash::khr::swapchain::Device::new(instance, &vulkan_device);
         let hdr_metadata_loader = features
             .contains(RenderFeatures::HDRMetadata)
             .then(|| ash::ext::hdr_metadata::Device::new(instance, &vulkan_device));
-        let capabilities = unsafe {
-            surface_loader
-                .get_physical_device_surface_capabilities(physical_device, surface)
-                .unwrap()
-        };
-        let format = Self::choose_swapchain_format(physical_device, surface_loader, &surface, features, window);
-        let extent = Self::get_swapchain_extent(window, &capabilities);
-        let present_mode = Self::choose_swapchain_present_mode(physical_device, surface_loader, &surface);
-        info!("swapchain format: {format:?}");
-        info!("swapchain extent: {extent:?}");
-        info!("swapchain present mode: {present_mode:?}");
-        let handle = Self::create_swapchain(
-            &surface,
-            &loader,
-            &capabilities,
-            &format,
-            &extent,
-            &present_mode,
-            vk::SwapchainKHR::null(),
-        );
+        // 初始化和重建共用一条路径。窗口在初始化期间最小化时，延迟创建首条交换链。
         let mut swapchain = Self {
             vulkan_device,
             loader,
             hdr_metadata_loader,
-            handle,
-            present_mode,
-            format,
-            extent,
-            needs_recreation: false,
+            handle: vk::SwapchainKHR::null(),
+            present_mode: vk::PresentModeKHR::default(),
+            format: vk::SurfaceFormatKHR::default(),
+            extent: vk::Extent2D::default(),
+            needs_recreation: true,
             images: Vec::new(),
             image_views: Vec::new(),
             render_finished_semaphores: Vec::new(),
         };
-        if features.contains(RenderFeatures::ColorSpaceSCRGB) {
-            Self::set_hdr_metadata(&swapchain.hdr_metadata_loader, handle);
-        }
-        swapchain.create_image_resources();
+        swapchain.recreate(physical_device, surface_loader, surface, window, features);
         swapchain
     }
 
@@ -78,7 +56,7 @@ impl Swapchain {
         physical_device: vk::PhysicalDevice,
         surface_loader: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
-        window: &Window,
+        window: &WindowState,
         features: &mut RenderFeatures,
     ) {
         let capabilities = unsafe {
@@ -86,21 +64,24 @@ impl Swapchain {
                 .get_physical_device_surface_capabilities(physical_device, surface)
                 .unwrap()
         };
-        if capabilities.current_extent.width == 0 || capabilities.current_extent.height == 0 {
+        let extent = Self::get_swapchain_extent(window, &capabilities);
+        if extent.width == 0 || extent.height == 0 {
             self.needs_recreation = true;
             return;
         }
-        unsafe { self.vulkan_device.device_wait_idle().unwrap() };
+        let first = self.handle == vk::SwapchainKHR::null();
+        if !first {
+            unsafe { self.vulkan_device.device_wait_idle().unwrap() };
+        }
         let format = Self::choose_swapchain_format(physical_device, surface_loader, &surface, features, window);
-        let extent = Self::get_swapchain_extent(window, &capabilities);
         let present_mode = Self::choose_swapchain_present_mode(physical_device, surface_loader, &surface);
-        if format != self.format {
+        if first || format != self.format {
             info!("Swapchain format changed to {format:?}");
         }
-        if extent != self.extent {
+        if first || extent != self.extent {
             info!("Swapchain extent changed to {extent:?}");
         }
-        if present_mode != self.present_mode {
+        if first || present_mode != self.present_mode {
             info!("Swapchain present mode changed to {present_mode:?}");
         }
 
@@ -114,12 +95,16 @@ impl Swapchain {
             &present_mode,
             self.handle,
         );
-        self.destroy();
+        if !first {
+            self.destroy();
+        }
         self.handle = handle;
         self.format = format;
         self.extent = extent;
         self.present_mode = present_mode;
-        Self::set_hdr_metadata(&self.hdr_metadata_loader, self.handle);
+        if features.contains(RenderFeatures::ColorSpaceSCRGB) {
+            Self::set_hdr_metadata(&self.hdr_metadata_loader, self.handle);
+        }
         self.create_image_resources();
         self.needs_recreation = false;
     }
@@ -145,6 +130,9 @@ impl Swapchain {
 
     // 调用前等待设备空闲，调用后才能销毁 surface 和 device。
     pub(super) fn destroy(&mut self) {
+        if self.handle == vk::SwapchainKHR::null() {
+            return;
+        }
         unsafe {
             for semaphore in self.render_finished_semaphores.drain(..) {
                 self.vulkan_device.destroy_semaphore(semaphore, None);
@@ -169,12 +157,13 @@ impl Swapchain {
         let image_index = match acquire_result {
             Ok((index, false)) => index as usize,
             Ok((index, true)) => {
-                info!("acquire_next_image: the swapchain is suboptimal. It will be recreated after presentation.");
+                info!("acquire_next_image: the swapchain is suboptimal. It will be recreated before the next frame.");
                 self.needs_recreation = true; //不要在这里直接重建
                 index as usize
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 info!("acquire_next_image: the swapchain is out of date. Recreating it...");
+                self.needs_recreation = true;
                 return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
             }
             Err(e) => return Err(e),
@@ -206,26 +195,20 @@ impl Swapchain {
         surface_loader: &ash::khr::surface::Instance,
         surface: &vk::SurfaceKHR,
         render_features: &mut RenderFeatures,
-        window: &sdl3::video::Window,
+        window: &WindowState,
     ) -> vk::SurfaceFormatKHR {
         let _span = tracing::info_span!("get swapchain formats").entered();
         /*
         关闭hdr时,仍然可以使用scrgb和hdr10pq,但是windows会截断大于1的亮度.kwin会正常色调映射.
 
          */
-        let window_hdr_enabled = window
-            .properties()
-            .expect("Failed to get window properties")
-            .get(sdl3::properties::names::WINDOW_HDR_ENABLED_BOOLEAN.value, false)
-            .expect("Failed to get window properties");
-
         let formats = unsafe {
             surface_loader
                 .get_physical_device_surface_formats(physical_device, *surface)
                 .unwrap()
         };
         //EXTENDED_SRGB_LINEAR 依赖 VK_EXT_swapchain_colorspace,未启用时不去查询
-        if render_features.contains(RenderFeatures::ColorSpace) && window_hdr_enabled {
+        if render_features.contains(RenderFeatures::ColorSpace) && window.hdr_enabled {
             let swapchain_format = formats.iter().find(|f| {
                 f.format == vk::Format::R16G16B16A16_SFLOAT && f.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
             });
@@ -255,12 +238,12 @@ impl Swapchain {
         })
     }
 
-    fn get_swapchain_extent(window: &sdl3::video::Window, swapchain_capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Extent2D {
+    fn get_swapchain_extent(window: &WindowState, swapchain_capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Extent2D {
         let _span = tracing::info_span!("get the swapchain extent").entered();
         if swapchain_capabilities.current_extent.width != u32::MAX {
             swapchain_capabilities.current_extent
         } else {
-            let (width, height) = window.size_in_pixels();
+            let (width, height) = (window.width, window.height);
             vk::Extent2D {
                 width: width.clamp(
                     swapchain_capabilities.min_image_extent.width,

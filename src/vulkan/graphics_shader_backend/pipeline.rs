@@ -359,6 +359,9 @@ async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc
             break;
         };
 
+        if store.shutting_down.load(Ordering::Acquire) {
+            break;
+        }
         let task_store = Arc::clone(&store);
         task::spawn_blocking(move || {
             let _permit = permit;
@@ -394,7 +397,6 @@ pub(super) struct PipelineBackend {
 impl PipelineBackend {
     //需要传出是否是 fast link
     fn get_or_create_pipeline(&self, key: PipelineKey) -> (Arc<Pipeline>, bool) {
-        //TODO 把渲染放到单独线程,这里会阻塞主线程
         let index = usize::from(key);
         let mut slot = self.store.pipelines[index].lock().unwrap();
         match &*slot {
@@ -461,23 +463,21 @@ impl GraphicsShaderBackend for PipelineBackend {
         retained_pipelines.clear();
     }
 
-    fn destroy(&mut self) {
-        //1. 置关闭标志：调度任务下一轮就退出，不再分配新的编译任务
+    fn request_shutdown(&self) {
         self.store.shutting_down.store(true, Ordering::Release);
+    }
 
-        //2. 阻塞等待调度任务退出(它内部会等所有在飞编译结束)
-        if !self.dispatcher.is_finished() {
-            tokio::task::block_in_place(|| {
-                let _ = tokio::runtime::Handle::current().block_on(&mut self.dispatcher);
-            });
-        }
+    fn destroy(&mut self) {
+        // 渲染线程已进入共享的 Runtime，等待在飞编译和缓存落盘完成。
+        tokio::runtime::Handle::current()
+            .block_on(&mut self.dispatcher)
+            .expect("Pipeline prewarming failed");
 
-        //3. 释放每帧保活的引用
         for retained_pipelines in &mut self.retained_pipelines {
             retained_pipelines.clear();
         }
 
-        //4. 销毁管线 / layout / shader module / cache
+        // 销毁管线 / layout / shader module / cache
         self.store.destroy();
     }
 }
