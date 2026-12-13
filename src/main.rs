@@ -51,7 +51,7 @@ async fn main() {
         let target_frame_interval = time::Duration::from_secs_f64(1.0 / 1000.0); //期望的帧间隔
         let fps_window_duration = time::Duration::from_secs(2); //滑动统计窗口
         let mut frame_samples: VecDeque<(time::Instant, time::Duration)> = VecDeque::new(); //(帧结束时刻, 帧间隔)
-        let mut last_fps_report = time::Instant::now(); //输出周期
+        let mut last_fps_report = time::Instant::now();
         let mut last_frame_end = time::Instant::now(); //上一帧结束时刻,第一帧的间隔会偏大
         let mut deadline = time::Instant::now();
         info!("Starting the main loop");
