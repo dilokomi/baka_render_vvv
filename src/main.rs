@@ -44,7 +44,8 @@ async fn main() {
     let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
     let _display_modes = display.get_fullscreen_modes().unwrap();
     let mut render = BakaRender::new(Arc::clone(&window));
-
+    let mouse = sdl_context.mouse();
+    mouse.set_relative_mouse_mode(&window, true);
     {
         let _span = tracing::info_span!("main loop").entered();
         let mut event_pump = sdl_context.event_pump().unwrap();
@@ -162,8 +163,20 @@ fn handle_event(event: Event, render: &mut BakaRender) -> bool {
             // }
             _ => {}
         },
+        Event::KeyDown {
+            keycode: Some(keycode),
+            keymod,
+            repeat,
+            ..
+        } => {
+            handle_key_down_event(render, keycode, keymod, repeat);
+        }
         Event::Quit { .. } => return false,
         _ => {}
     }
     true
+}
+
+fn handle_key_down_event(render: &mut BakaRender, keycode: sdl3::keyboard::Keycode, keymode: sdl3::keyboard::Mod, repeat: bool) {
+    
 }
