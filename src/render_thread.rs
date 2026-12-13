@@ -14,13 +14,13 @@ pub(super) fn spawn(window_rx: watch::Receiver<WindowState>, input: Arc<InputSta
         .spawn(move || {
             // 进入主程序的 Runtime，管线预热仍使用同一组 Tokio 工作线程。
             let _guard = runtime.enter();
-            run(window_rx, &runtime, &input);
+            run(window_rx, &input);
         })
         .expect("Failed to start the render thread")
 }
 
 // 复制快照后立即释放 watch 借用，不持锁等待主线程或 GPU。
-fn next_window_state(rx: &mut watch::Receiver<WindowState>, runtime: &Handle, pacer: &mut FramePacer) -> Option<WindowState> {
+fn next_window_state(rx: &mut watch::Receiver<WindowState>, pacer: &mut FramePacer) -> Option<WindowState> {
     loop {
         let state = *rx.borrow_and_update();
         if state.shutdown_requested || rx.has_changed().is_err() {
@@ -29,20 +29,20 @@ fn next_window_state(rx: &mut watch::Receiver<WindowState>, runtime: &Handle, pa
         if state.should_render() {
             return Some(state);
         }
-        runtime.block_on(rx.changed()).ok()?;
+        Handle::current().block_on(rx.changed()).ok()?;
         pacer.reset();
     }
 }
 
-fn run(mut window_rx: watch::Receiver<WindowState>, runtime: &Handle, input: &InputState) {
+fn run(mut window_rx: watch::Receiver<WindowState>, input: &InputState) {
     let mut pacer = FramePacer::new();
-    let Some(mut previous) = next_window_state(&mut window_rx, runtime, &mut pacer) else {
+    let Some(mut previous) = next_window_state(&mut window_rx, &mut pacer) else {
         return;
     };
     let mut renderer = BakaRender::new(&previous);
     pacer.reset();
 
-    while let Some(state) = next_window_state(&mut window_rx, runtime, &mut pacer) {
+    while let Some(state) = next_window_state(&mut window_rx, &mut pacer) {
         if state.requires_recreation(previous) {
             renderer.request_swapchain_recreation();
         }
