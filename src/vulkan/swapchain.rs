@@ -140,7 +140,9 @@ impl Swapchain {
 
     // 调用前等待设备空闲，调用后才能销毁 surface 和 device。
     pub(super) fn destroy(&mut self) {
-        if self.handle == vk::SwapchainKHR::null() {
+        //把self.handle取出并置为null，避免重复销毁
+        let handle = std::mem::take(&mut self.handle);
+        if handle == vk::SwapchainKHR::null() {
             return;
         }
         unsafe {
@@ -150,7 +152,7 @@ impl Swapchain {
             for view in self.image_views.drain(..) {
                 self.vulkan_device.destroy_image_view(view, None);
             }
-            self.loader.destroy_swapchain(self.handle, None);
+            self.loader.destroy_swapchain(handle, None);
         }
     }
 
