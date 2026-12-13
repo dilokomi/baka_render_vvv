@@ -4,14 +4,13 @@ use sdl3::{
 };
 use std::{
     cell::{Cell, RefCell},
-    ffi::c_void,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use crate::EVENT_LOOP_RUNNING;
+use crate::{EVENT_LOOP_RUNNING, run_on_main_thread_sync};
 // 仅允许主线程访问
 thread_local! {
     static MAIN_WINDOW: RefCell<Option<Arc<Window>>> =
@@ -34,24 +33,6 @@ fn show_message_box_on_main(flag: MessageBoxFlag, title: &str, message: &str) {
     });
 }
 
-fn run_on_main_thread_sync<F>(f: F) -> Result<(), sdl3::Error>
-where
-    F: FnOnce() + Send + 'static,
-{
-    //SDL_RunOnMainThread需要c风格的回调函数，这里包装一下
-    unsafe extern "C" fn trampoline<F: FnOnce()>(userdata: *mut c_void) {
-        let task = unsafe { Box::from_raw(userdata as *mut F) };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(*task));
-    }
-    let raw = Box::into_raw(Box::new(f)) as *mut c_void;
-    let ok = unsafe { sdl3::sys::init::SDL_RunOnMainThread(Some(trampoline::<F>), raw, true) };
-    if ok {
-        Ok(())
-    } else {
-        unsafe { drop(Box::from_raw(raw as *mut F)) };
-        Err(sdl3::get_error())
-    }
-}
 pub(super) fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("{info}\nbacktrace:\n{}", std::backtrace::Backtrace::force_capture());
