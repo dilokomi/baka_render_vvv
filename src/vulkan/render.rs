@@ -11,10 +11,8 @@ use std::{ffi::CString, mem::offset_of, time};
 
 use tracing::info;
 
-use crate::vulkan::graphics_shader_backend::{FragmentShader, VertexShader, choose_backend};
-
 use super::graphics_shader_backend::{
-    ColorFormatsId, GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey, descriptor_pool_requirements,
+    ColorFormatsId, GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey, choose_backend, descriptor_pool_requirements,
 };
 use super::swapchain::Swapchain;
 use super::{INDICES, VERTICES};
@@ -931,22 +929,8 @@ impl BakaRender {
         unsafe {
             device.cmd_begin_rendering(command_buffer, &rendering_info);
 
-            let fragment = if self.render_features.contains(RenderFeatures::ColorSpaceSCRGB) {
-                FragmentShader::fragMain
-            } else {
-                FragmentShader::fragMainSdr
-            };
-            let color_formats = if self.swapchain.format.format == vk::Format::R16G16B16A16_SFLOAT {
-                ColorFormatsId::HDRSwapchain
-            } else {
-                ColorFormatsId::SDRSwapchain
-            };
-            let pipeline_key = PipelineKey {
-                vertex: VertexShader::vertMain,
-                fragment,
-                descriptor_set_layouts: PipelineDescriptorSetId::Mesh,
-                color_formats,
-            };
+            let color_formats = ColorFormatsId::from_swapchain_format(self.swapchain.format.format);
+            let pipeline_key = PipelineKey::main(color_formats);
             self.shader_backend
                 .bind_pipeline(command_buffer, pipeline_key, self.frame_index);
             // self.vulkan_device.cmd_bind_pipeline(

@@ -25,19 +25,37 @@ pub(super) enum VertexShader {
 #[derive(Clone, Copy, EnumCount, IntoStaticStr, EnumIter)]
 pub(super) enum FragmentShader {
     fragMain,
-    fragMainSdr,
+    fragMainSRGB,
+    fragMainSRGBUnorm,
 }
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, IntoStaticStr, EnumIter)]
 pub(super) enum ColorFormatsId {
-    HDRSwapchain,
-    SDRSwapchain,
+    Rgba16Float,
+    Bgra8Srgb,
+    Rgba8Srgb,
+    Bgra8Unorm,
+    Rgba8Unorm,
 }
 impl ColorFormatsId {
-    fn formats(&self) -> &[vk::Format] {
+    pub(super) fn from_swapchain_format(format: vk::Format) -> Self {
+        match format {
+            vk::Format::R16G16B16A16_SFLOAT => Self::Rgba16Float,
+            vk::Format::B8G8R8A8_SRGB => Self::Bgra8Srgb,
+            vk::Format::R8G8B8A8_SRGB => Self::Rgba8Srgb,
+            vk::Format::B8G8R8A8_UNORM => Self::Bgra8Unorm,
+            vk::Format::R8G8B8A8_UNORM => Self::Rgba8Unorm,
+            _ => unreachable!("Unsupported swapchain format: {format:?}"),
+        }
+    }
+
+    fn formats(self) -> &'static [vk::Format] {
         match self {
-            ColorFormatsId::HDRSwapchain => &[vk::Format::R16G16B16A16_SFLOAT],
-            ColorFormatsId::SDRSwapchain => &[vk::Format::B8G8R8A8_SRGB],
+            Self::Rgba16Float => &[vk::Format::R16G16B16A16_SFLOAT],
+            Self::Bgra8Srgb => &[vk::Format::B8G8R8A8_SRGB],
+            Self::Rgba8Srgb => &[vk::Format::R8G8B8A8_SRGB],
+            Self::Bgra8Unorm => &[vk::Format::B8G8R8A8_UNORM],
+            Self::Rgba8Unorm => &[vk::Format::R8G8B8A8_UNORM],
         }
     }
 }
@@ -50,6 +68,19 @@ pub(super) struct PipelineKey {
 }
 
 impl PipelineKey {
+    pub(super) fn main(color_formats: ColorFormatsId) -> Self {
+        Self {
+            vertex: VertexShader::vertMain,
+            fragment: match color_formats {
+                ColorFormatsId::Rgba16Float => FragmentShader::fragMain,
+                ColorFormatsId::Bgra8Srgb | ColorFormatsId::Rgba8Srgb => FragmentShader::fragMainSRGB,
+                ColorFormatsId::Bgra8Unorm | ColorFormatsId::Rgba8Unorm => FragmentShader::fragMainSRGBUnorm,
+            },
+            descriptor_set_layouts: PipelineDescriptorSetId::Mesh,
+            color_formats,
+        }
+    }
+
     /// 四个维度拍平后的槽位总数，维度顺序：[vertex][fragment][descriptor_set_layouts][color_formats]
     const COUNT: usize = VertexShader::COUNT * FragmentShader::COUNT * PipelineDescriptorSetId::COUNT * ColorFormatsId::COUNT;
 }

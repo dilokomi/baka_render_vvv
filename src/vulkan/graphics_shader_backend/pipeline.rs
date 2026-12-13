@@ -13,8 +13,7 @@ use tokio::task;
 use super::super::Vertex;
 use super::super::render::MAX_FRAMES_IN_FLIGHT;
 use super::{
-    ColorFormatsId, FragmentShader, GraphicsShaderBackend, PIPELINE_CACHE_PATH, PipelineDescriptorSetId, PipelineKey,
-    PipelineLayoutsManager, VertexShader,
+    ColorFormatsId, GraphicsShaderBackend, PIPELINE_CACHE_PATH, PipelineDescriptorSetId, PipelineKey, PipelineLayoutsManager,
 };
 /// 内嵌的 SPIR-V shader
 const SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv"));
@@ -303,20 +302,7 @@ impl PipelineStore {
     }
 
     fn all_pipeline_keys() -> impl Iterator<Item = PipelineKey> {
-        //如果用上了其他格式要添加到这里
-
-        VertexShader::iter().flat_map(|vertex| {
-            FragmentShader::iter().flat_map(move |fragment| {
-                PipelineDescriptorSetId::iter().flat_map(move |layout| {
-                    ColorFormatsId::iter().map(move |format| PipelineKey {
-                        vertex,
-                        fragment,
-                        descriptor_set_layouts: layout,
-                        color_formats: format,
-                    })
-                })
-            })
-        })
+        ColorFormatsId::iter().map(PipelineKey::main)
     }
 
     /// 调用前必须：调度任务已退出、所有阻塞编译任务已结束

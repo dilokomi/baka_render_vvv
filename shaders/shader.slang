@@ -61,8 +61,23 @@ float3 toneMapPbrNeutral(float3 color) {
 }
 
 [shader("fragment")]
-float4 fragMainSdr(VertexOutput inVert) : SV_Target
+float4 fragMainSRGB(VertexOutput inVert) : SV_Target
 {
     float3 color = fragMain(inVert).rgb;
     return float4(toneMapPbrNeutral(color), 1.0);
+}
+
+// UNORM 附件不会自动做 sRGB 编码。逐通道转换线性 RGB，保留 alpha。
+float linearToSrgb(float value)
+{
+    return value <= 0.0031308
+        ? 12.92 * value
+        : 1.055 * pow(value, 1.0 / 2.4) - 0.055;
+}
+
+[shader("fragment")]
+float4 fragMainSRGBUnorm(VertexOutput inVert) : SV_Target
+{
+    float4 color = fragMainSRGB(inVert);
+    return float4(linearToSrgb(color.r), linearToSrgb(color.g), linearToSrgb(color.b), color.a);
 }
