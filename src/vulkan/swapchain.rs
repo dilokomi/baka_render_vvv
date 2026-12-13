@@ -235,13 +235,26 @@ impl Swapchain {
             }
         }
         render_features.remove(RenderFeatures::ColorSpaceSCRGB);
-        let swapchain_format = formats.iter().find(|f| {
-            //srgb是非线性的格式,因为人眼对颜色的感知是非线性的.B8G8R8A8_SRGB驱动会自动进行伽马校正,所以需要传入线性数据
-            f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
-        });
-        //TODO: 某些平台可能只支持UNORM
-        *swapchain_format.expect("The required swapchain format is not supported")
+        Self::choose_sdr_format(&formats).expect("No supported SDR swapchain format was found")
     }
+
+    fn choose_sdr_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
+        // 优先使用硬件 sRGB 编码，只有 UNORM 可用时由片元着色器编码。
+        [
+            vk::Format::B8G8R8A8_SRGB,
+            vk::Format::R8G8B8A8_SRGB,
+            vk::Format::B8G8R8A8_UNORM,
+            vk::Format::R8G8B8A8_UNORM,
+        ]
+        .into_iter()
+        .find_map(|format| {
+            formats
+                .iter()
+                .copied()
+                .find(|f| f.format == format && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+        })
+    }
+
     fn get_swapchain_extent(window: &sdl3::video::Window, swapchain_capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Extent2D {
         let _span = tracing::info_span!("get the swapchain extent").entered();
         if swapchain_capabilities.current_extent.width != u32::MAX {
