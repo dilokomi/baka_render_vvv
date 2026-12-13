@@ -7,7 +7,7 @@ use strum_macros::{EnumCount, EnumIter};
 use crate::vulkan::render::MAX_FRAMES_IN_FLIGHT;
 
 #[repr(usize)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, EnumCount, EnumIter)]
+#[derive(Clone, Copy, EnumCount, EnumIter)]
 enum DescriptorSetLayoutId {
     Camera,
 }
