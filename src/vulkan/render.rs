@@ -4,7 +4,6 @@ use bitflags::bitflags;
 use glam::{Mat4, Vec2, Vec3, camera::rh};
 use half::{f16, vec::HalfFloatVecExt};
 use image::DynamicImage;
-use sdl3::properties::Getter;
 use std::ffi::c_char;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -17,6 +16,7 @@ use crate::vulkan::graphics_shader_backend::{FragmentShader, VertexShader, choos
 use super::graphics_shader_backend::{
     ColorFormatsId, GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey, descriptor_pool_requirements,
 };
+use super::swapchain::Swapchain;
 use super::{INDICES, VERTICES};
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
@@ -70,25 +70,17 @@ struct UniformBufferObject {
 pub struct BakaRender {
     window: Arc<sdl3::video::Window>,
     render_features: RenderFeatures,
-    frame_index: usize, //并行帧的index,不是交换链图像
-    swapchain_needs_recreation: bool,
-    _vulkan_entry: ash::Entry, // 这个变量必须保活 https://docs.rs/ash/latest/ash/struct.Entry.html#safety 
+    frame_index: usize,        //并行帧的index,不是交换链图像
+    _vulkan_entry: ash::Entry, // 这个变量必须保活 https://docs.rs/ash/latest/ash/struct.Entry.html#safety
     vulkan_instance: ash::Instance,
     vulkan_physical_device: ash::vk::PhysicalDevice,
     surface_loader: ash::khr::surface::Instance,
     vulkan_surface: ash::vk::SurfaceKHR,
     // queue_family_index: u32,
     vulkan_device: Arc<ash::Device>,
-    hdr_metadata_loader: Option<ash::ext::hdr_metadata::Device>,
     queue: vk::Queue, //可能存在渲染和呈现并不是同一个队列族,但是等遇到了再写适配(
     // present_queue: vk::Queue,
-    swapchain_loader: ash::khr::swapchain::Device,
-    swapchain_format: vk::SurfaceFormatKHR,
-    swapchain_extent: vk::Extent2D,
-    swapchain_present_mode: vk::PresentModeKHR,
-    swapchain: ash::vk::SwapchainKHR,
-    swapchain_images: Vec<vk::Image>,
-    swapchain_image_views: Vec<vk::ImageView>,
+    swapchain: Swapchain,
     shader_backend: Box<dyn GraphicsShaderBackend>,
 
     command_pool: vk::CommandPool,
@@ -104,7 +96,6 @@ pub struct BakaRender {
     descriptor_sets: [Box<[vk::DescriptorSet]>; MAX_FRAMES_IN_FLIGHT],
 
     image_available_semaphores: [vk::Semaphore; MAX_FRAMES_IN_FLIGHT],
-    render_finished_semaphores: Vec<vk::Semaphore>,
     in_flight_fences: [vk::Fence; MAX_FRAMES_IN_FLIGHT],
 }
 impl BakaRender {
@@ -135,50 +126,17 @@ impl BakaRender {
             queue_family_index,
             &mut render_features,
         ));
-        let hdr_metadata_loader = render_features
-            .contains(RenderFeatures::HDRMetadata)
-            .then(|| ash::ext::hdr_metadata::Device::new(&vulkan_instance, &vulkan_device));
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
-        let swapchain_loader = ash::khr::swapchain::Device::new(&vulkan_instance, &vulkan_device);
-
-        let swapchain_capabilities = unsafe {
-            surface_loader
-                .get_physical_device_surface_capabilities(vulkan_physical_device, vulkan_surface)
-                .unwrap()
-        };
-
-        let swapchain_format = Self::choose_swapchain_format(
+        let swapchain = Swapchain::new(
+            &vulkan_instance,
+            Arc::clone(&vulkan_device),
             vulkan_physical_device,
             &surface_loader,
-            &vulkan_surface,
-            &mut render_features,
+            vulkan_surface,
             &window,
+            &mut render_features,
         );
-        info!("swapchain format: {swapchain_format:?}");
-        let swapchain_extent = Self::get_swapchain_extent(&window, &swapchain_capabilities);
-        info!("swapchain extent: {swapchain_extent:?}");
-        let swapchain_present_mode =
-            Self::choose_swapchain_present_mode(vulkan_physical_device, &surface_loader, &vulkan_surface);
-        info!("swapchain present mode: {swapchain_present_mode:?}");
-        let swapchain = Self::create_swapchain(
-            &vulkan_surface,
-            &swapchain_loader,
-            &swapchain_capabilities,
-            &swapchain_format,
-            &swapchain_extent,
-            &swapchain_present_mode,
-            vk::SwapchainKHR::null(),
-        );
-        if render_features.contains(RenderFeatures::ColorSpaceSCRGB) {
-            Self::set_hdr_metadata(&hdr_metadata_loader, swapchain);
-        }
-        let swapchain_images = unsafe {
-            swapchain_loader
-                .get_swapchain_images(swapchain)
-                .expect("Failed to get swapchain images")
-        };
-        let swapchain_image_views = Self::create_swapchain_image_views(&vulkan_device, &swapchain_format, &swapchain_images);
         let shader_backend = choose_backend(Arc::clone(&vulkan_device), &render_features);
 
         let command_pool = unsafe {
@@ -225,14 +183,12 @@ impl BakaRender {
         .expect("Failed to allocate Vulkan Command Buffers")
         .try_into()
         .expect("Failed to convert the Vulkan Command Buffers to a fixed-size array");
-        let (image_available_semaphores, render_finished_semaphores, in_flight_fences) =
-            Self::create_sync_objects(swapchain_images.len(), &vulkan_device);
+        let (image_available_semaphores, in_flight_fences) = Self::create_frame_sync_objects(&vulkan_device);
         info!("Vulkan initialized successfully with features: {:?}", render_features);
         BakaRender {
             window,
             render_features,
             frame_index: 0,
-            swapchain_needs_recreation: false,
             _vulkan_entry: vulkan_entry,
             vulkan_instance,
             vulkan_physical_device,
@@ -240,17 +196,9 @@ impl BakaRender {
             vulkan_surface,
             // queue_family_index,
             vulkan_device,
-            hdr_metadata_loader,
             queue,
             // present_queue,
-            swapchain_loader,
-            swapchain_format,
-            swapchain_extent,
-            swapchain_present_mode,
             swapchain,
-            swapchain_images,
-            swapchain_image_views,
-            // descriptor_set_layout,
             shader_backend,
             command_pool,
             vertex_buffer,
@@ -264,7 +212,6 @@ impl BakaRender {
             descriptor_sets,
             command_buffers,
             image_available_semaphores,
-            render_finished_semaphores,
             in_flight_fences,
         }
     }
@@ -571,195 +518,6 @@ impl BakaRender {
                 .expect("Failed to create a logical device")
         }
     }
-    fn choose_swapchain_format(
-        physical_device: vk::PhysicalDevice,
-        surface_loader: &ash::khr::surface::Instance,
-        surface: &vk::SurfaceKHR,
-        render_features: &mut RenderFeatures,
-        window: &sdl3::video::Window,
-    ) -> vk::SurfaceFormatKHR {
-        let _span = tracing::info_span!("get swapchain formats").entered();
-        /*
-        关闭hdr时,仍然可以使用scrgb和hdr10pq,但是windows会截断大于1的亮度.kwin会正常色调映射.
-
-         */
-        let window_hdr_enabled = window
-            .properties()
-            .expect("Failed to get window properties")
-            .get(sdl3::properties::names::WINDOW_HDR_ENABLED_BOOLEAN.value, false)
-            .expect("Failed to get window properties");
-
-        let formats = unsafe {
-            surface_loader
-                .get_physical_device_surface_formats(physical_device, *surface)
-                .unwrap()
-        };
-        //EXTENDED_SRGB_LINEAR 依赖 VK_EXT_swapchain_colorspace,未启用时不去查询
-        if render_features.contains(RenderFeatures::ColorSpace) && window_hdr_enabled {
-            let swapchain_format = formats.iter().find(|f| {
-                f.format == vk::Format::R16G16B16A16_SFLOAT && f.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
-            });
-            if let Some(f) = swapchain_format {
-                render_features.insert(RenderFeatures::ColorSpaceSCRGB);
-                return *f;
-            }
-        }
-        render_features.remove(RenderFeatures::ColorSpaceSCRGB);
-        let swapchain_format = formats.iter().find(|f| {
-            //srgb是非线性的格式,因为人眼对颜色的感知是非线性的.B8G8R8A8_SRGB驱动会自动进行伽马校正,所以需要传入线性数据
-            f.format == vk::Format::B8G8R8A8_SRGB && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
-        });
-        //TODO: 某些平台可能只支持UNORM
-        *swapchain_format.expect("The required swapchain format is not supported")
-    }
-    fn get_swapchain_extent(window: &sdl3::video::Window, swapchain_capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Extent2D {
-        let _span = tracing::info_span!("get the swapchain extent").entered();
-        if swapchain_capabilities.current_extent.width != u32::MAX {
-            swapchain_capabilities.current_extent
-        } else {
-            let (width, height) = window.size_in_pixels();
-            vk::Extent2D {
-                width: width.clamp(
-                    swapchain_capabilities.min_image_extent.width,
-                    swapchain_capabilities.max_image_extent.width,
-                ),
-                height: height.clamp(
-                    swapchain_capabilities.min_image_extent.height,
-                    swapchain_capabilities.max_image_extent.height,
-                ),
-            }
-        }
-    }
-    fn choose_swapchain_present_mode(
-        physical_device: vk::PhysicalDevice,
-        surface_loader: &ash::khr::surface::Instance,
-        surface: &vk::SurfaceKHR,
-    ) -> vk::PresentModeKHR {
-        let _span = tracing::info_span!("choose a swapchain present mode").entered();
-        let available_present_modes = unsafe {
-            surface_loader
-                .get_physical_device_surface_present_modes(physical_device, *surface)
-                .unwrap()
-        };
-        if available_present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
-            return vk::PresentModeKHR::MAILBOX;
-        }
-        vk::PresentModeKHR::FIFO
-    }
-    fn create_swapchain(
-        surface: &vk::SurfaceKHR,
-        swapchain_loader: &ash::khr::swapchain::Device,
-        swapchain_capabilities: &vk::SurfaceCapabilitiesKHR,
-        swapchain_format: &vk::SurfaceFormatKHR,
-        swapchain_extent: &vk::Extent2D,
-        swapchain_present_mode: &vk::PresentModeKHR,
-        old_swapchain: vk::SwapchainKHR, //重建时传旧交换链,让驱动复用资源;首次创建传null
-    ) -> vk::SwapchainKHR {
-        let _span = tracing::info_span!("create a swapchain").entered();
-
-        let preferred_image_count = if swapchain_present_mode == &vk::PresentModeKHR::MAILBOX {
-            3
-        } else {
-            2
-        };
-        let image_count = if swapchain_capabilities.max_image_count > 0 {
-            preferred_image_count.clamp(swapchain_capabilities.min_image_count, swapchain_capabilities.max_image_count)
-        } else {
-            preferred_image_count.max(swapchain_capabilities.min_image_count)
-        };
-        let image_sharing_mode = vk::SharingMode::EXCLUSIVE;
-        let queue_family_indices = []; //EXCLUSIVE模式这里传入空列表
-        let supported_alpha_modes = swapchain_capabilities.supported_composite_alpha;
-        //vulkan只保证至少存在其中一个
-        //保证着色器输出alpha 1.0这里就没有区别
-        //按这个顺序查找
-        let composite_alpha = [
-            vk::CompositeAlphaFlagsKHR::OPAQUE,          //窗口不透明
-            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,  //应用程序预乘alpha(着色器仍然需要把alpha原始值传出去)
-            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED, //合成器后乘alpha,着色器不要乘
-            vk::CompositeAlphaFlagsKHR::INHERIT,         //继承合成器的alpha处理方式,不能保证是否需要预乘
-        ]
-        .into_iter()
-        .find(|&alpha| supported_alpha_modes.contains(alpha))
-        .expect("No supported composite alpha mode found");
-        let swapchain_create_info = vk::SwapchainCreateInfoKHR::default()
-            .surface(*surface)
-            .min_image_count(image_count)
-            .image_format(swapchain_format.format)
-            .image_color_space(swapchain_format.color_space)
-            .image_extent(*swapchain_extent)
-            .image_array_layers(1) //vr需要2
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-            .queue_family_indices(&queue_family_indices) //作为颜色附件,允许绘制像素点.离屏渲染需要把这里改成TransferDst
-            .image_sharing_mode(image_sharing_mode) //独占模式,只有一个队列族可以访问.多队列族需要改成CONCURRENT
-            .pre_transform(swapchain_capabilities.current_transform) //使用当前的预变换(屏幕旋转)
-            .composite_alpha(composite_alpha) //窗口不透明,需要透明改成别的
-            .present_mode(*swapchain_present_mode)
-            .old_swapchain(old_swapchain)
-            .clipped(true); //裁剪掉,不渲染看不见的区域
-        unsafe {
-            swapchain_loader
-                .create_swapchain(&swapchain_create_info, None)
-                .expect("Failed to create a swapchain")
-        }
-    }
-    fn set_hdr_metadata(loader: &Option<ash::ext::hdr_metadata::Device>, swapchain: vk::SwapchainKHR) {
-        let Some(loader) = loader else {
-            return;
-        };
-        let metadata = vk::HdrMetadataEXT::default()
-            // .display_primary_red(vk::XYColorEXT { x: 0.708, y: 0.292 })
-            // .display_primary_green(vk::XYColorEXT { x: 0.170, y: 0.797 })
-            // .display_primary_blue(vk::XYColorEXT { x: 0.131, y: 0.046 })
-            //不设置白点kwin会崩溃.https://bugs.kde.org/show_bug.cgi?id=528428
-            .white_point(vk::XYColorEXT { x: 0.3127, y: 0.3290 })
-            /*  
-                max_luminance 是母版显示器峰值,不是用户显示器峰值;
-                MaxCLL > max_luminance 时驱动会丢弃整份 mastering metadata,退回 SDR 范围。
-                有MaxCLL的情况下色调映射会使用MaxCLL,否则使用max_luminance
-
-                https://github.com/KDE/kwin/blob/f213b9afd80bfaaca1d7c4cb74250dbf4a0cc714/src/wayland/colormanagement_v1.cpp#L307
-                kwin只认为10000以内的亮度是有效的元数据,超过会设置max_luminance1000.
-
-            */
-            .max_luminance(10000.0)
-            // .min_luminance(0.0001)
-            .max_content_light_level(10000.0)//内容峰值亮度,驱动会根据这个值来判断是否需要色调映射
-            // .max_frame_average_light_level(400.0)
-            ;
-        unsafe {
-            loader.set_hdr_metadata(&[swapchain], &[metadata]);
-        }
-    }
-    fn create_swapchain_image_views(
-        vulkan_device: &ash::Device,
-        swapchain_format: &vk::SurfaceFormatKHR,
-        swapchain_images: &[vk::Image],
-    ) -> Vec<vk::ImageView> {
-        let swapchain_image_views: Vec<vk::ImageView> = swapchain_images
-            .iter()
-            .map(|&image| {
-                let swapchain_image_view_create_info = vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(swapchain_format.format)
-                    .subresource_range(
-                        vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .base_mip_level(0)
-                            .level_count(1)
-                            .base_array_layer(0)
-                            .layer_count(1),
-                    );
-                unsafe {
-                    vulkan_device
-                        .create_image_view(&swapchain_image_view_create_info, None)
-                        .expect("Failed to create a swapchain image view")
-                }
-            })
-            .collect();
-        swapchain_image_views
-    }
     fn transition_image_layout(
         &self,
         image: &vk::Image,
@@ -795,16 +553,10 @@ impl BakaRender {
             );
         }
     }
-    fn create_sync_objects(
-        swapchain_image_count: usize,
+    fn create_frame_sync_objects(
         device: &ash::Device,
-    ) -> (
-        [vk::Semaphore; MAX_FRAMES_IN_FLIGHT],
-        Vec<vk::Semaphore>,
-        [vk::Fence; MAX_FRAMES_IN_FLIGHT],
-    ) {
+    ) -> ([vk::Semaphore; MAX_FRAMES_IN_FLIGHT], [vk::Fence; MAX_FRAMES_IN_FLIGHT]) {
         let mut image_available_semaphores = [vk::Semaphore::null(); MAX_FRAMES_IN_FLIGHT];
-        let mut render_finished_semaphores = Vec::with_capacity(swapchain_image_count);
         let mut in_flight_fences = [vk::Fence::null(); MAX_FRAMES_IN_FLIGHT];
 
         let semaphore_info = vk::SemaphoreCreateInfo::default();
@@ -824,15 +576,7 @@ impl BakaRender {
             image_available_semaphores[i] = image_available_semaphore;
             in_flight_fences[i] = in_flight_fence;
         }
-        for _ in 0..swapchain_image_count {
-            let render_finished_semaphore = unsafe {
-                device
-                    .create_semaphore(&semaphore_info, None)
-                    .expect("Failed to create a render-finished semaphore")
-            };
-            render_finished_semaphores.push(render_finished_semaphore);
-        }
-        (image_available_semaphores, render_finished_semaphores, in_flight_fences)
+        (image_available_semaphores, in_flight_fences)
     }
     fn find_memory_type_index(
         instance: &ash::Instance,
@@ -1146,7 +890,7 @@ impl BakaRender {
     }
     fn record_command_buffer(&mut self, image_index: usize) {
         let _span = tracing::info_span!("vulkan record_command_buffer").entered();
-        let image = self.swapchain_images[image_index];
+        let image = self.swapchain.images[image_index];
         let device = &self.vulkan_device;
         let command_buffer = self.command_buffers[self.frame_index];
         unsafe {
@@ -1172,7 +916,7 @@ impl BakaRender {
         };
 
         let attachment_infos = [vk::RenderingAttachmentInfo::default()
-            .image_view(self.swapchain_image_views[image_index])
+            .image_view(self.swapchain.image_views[image_index])
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
@@ -1180,7 +924,7 @@ impl BakaRender {
         let rendering_info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.swapchain_extent,
+                extent: self.swapchain.extent,
             })
             .layer_count(1)
             .color_attachments(&attachment_infos);
@@ -1192,7 +936,7 @@ impl BakaRender {
             } else {
                 FragmentShader::fragMainSdr
             };
-            let color_formats = if self.swapchain_format.format == vk::Format::R16G16B16A16_SFLOAT {
+            let color_formats = if self.swapchain.format.format == vk::Format::R16G16B16A16_SFLOAT {
                 ColorFormatsId::HDRSwapchain
             } else {
                 ColorFormatsId::SDRSwapchain
@@ -1215,8 +959,8 @@ impl BakaRender {
                 &[vk::Viewport::default()
                     .x(0.0)
                     .y(0.0)
-                    .width(self.swapchain_extent.width as f32)
-                    .height(self.swapchain_extent.height as f32)
+                    .width(self.swapchain.extent.width as f32)
+                    .height(self.swapchain.extent.height as f32)
                     .min_depth(0.0)
                     .max_depth(1.0)],
             );
@@ -1226,8 +970,8 @@ impl BakaRender {
             //     &[vk::Viewport::default()
             //         .x(0.0)
             //         .y(0.0)
-            //         .width(self.swapchain_extent.width as f32)
-            //         .height(self.swapchain_extent.height as f32)
+            //         .width(self.swapchain.extent.width as f32)
+            //         .height(self.swapchain.extent.height as f32)
             //         .min_depth(0.0)
             //         .max_depth(1.0)],
             // );
@@ -1235,7 +979,7 @@ impl BakaRender {
                 command_buffer,
                 &[vk::Rect2D::default()
                     .offset(vk::Offset2D { x: 0, y: 0 })
-                    .extent(self.swapchain_extent)],
+                    .extent(self.swapchain.extent)],
             );
             device.cmd_set_primitive_topology(command_buffer, vk::PrimitiveTopology::TRIANGLE_LIST); // 每3个顶点组成三角形，不复用
             device.cmd_set_primitive_restart_enable(command_buffer, false); //复用顶点的格式需要这个
@@ -1291,7 +1035,7 @@ impl BakaRender {
         let proj = rh::proj::vulkan::perspective(
             //这里要用vulkan的perspective,和opengl的y轴方向相反
             45f32.to_radians(),
-            self.swapchain_extent.width as f32 / self.swapchain_extent.height as f32,
+            self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32,
             0.1,
             10.0,
         );
@@ -1310,28 +1054,15 @@ impl BakaRender {
                 .expect("Failed to wait for the frame fence");
         };
         self.shader_backend.release_frame(self.frame_index);
-        let acquire_result = unsafe {
-            self.swapchain_loader.acquire_next_image2(
-                &vk::AcquireNextImageInfoKHR::default()
-                    .swapchain(self.swapchain)
-                    .timeout(time::Duration::from_millis(20).as_nanos() as u64)
-                    .semaphore(self.image_available_semaphores[self.frame_index])
-                    .device_mask(1),
-            )
-        };
-        let image_index = match acquire_result {
-            Ok((index, false)) => index as usize,
-            Ok((index, true)) => {
-                info!("acquire_next_image: the swapchain is suboptimal. It will be recreated after presentation.");
-                self.swapchain_needs_recreation = true; //不要在这里直接重建
-                index as usize
-            }
+        let image_index = match self
+            .swapchain
+            .acquire_next_image(self.image_available_semaphores[self.frame_index])
+        {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                info!("acquire_next_image: the swapchain is out of date. Recreating it...");
                 self.recreate_swapchain();
                 return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
             }
-            Err(e) => return Err(e),
+            result => result?,
         };
         unsafe {
             self.vulkan_device
@@ -1344,7 +1075,7 @@ impl BakaRender {
         let _span = tracing::info_span!("vulkan draw_frame").entered();
         self.update_uniform_buffer(self.frame_index);
         let command_buffer = self.command_buffers[self.frame_index];
-        let render_finished_semaphore = self.render_finished_semaphores[image_index];
+        let render_finished_semaphore = self.swapchain.render_finished_semaphores[image_index];
         self.record_command_buffer(image_index);
 
         //提交
@@ -1365,111 +1096,26 @@ impl BakaRender {
                 .expect("Failed to submit the draw command buffer");
         }
 
-        //呈现
-        let image_indices = [image_index as u32];
-        let present_info = vk::PresentInfoKHR::default()
-            .wait_semaphores(std::slice::from_ref(&render_finished_semaphore))
-            .swapchains(std::slice::from_ref(&self.swapchain))
-            .image_indices(&image_indices);
-        // let present_result = unsafe { self.swapchain_loader.queue_present(self.present_queue, &present_info) };
-        let present_result = unsafe { self.swapchain_loader.queue_present(self.queue, &present_info) };
-
-        match present_result {
-            Ok(false) => {}
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                info!("queue_present: the swapchain is out of date or suboptimal. Recreating it...");
-                self.recreate_swapchain();
-            }
-            Err(e) => panic!("Failed to present the swapchain image: {e:?}"),
-        }
+        self.swapchain.present(self.queue, image_index);
         self.frame_index = (self.frame_index + 1) % MAX_FRAMES_IN_FLIGHT;
 
-        if self.swapchain_needs_recreation {
+        if self.swapchain.needs_recreation {
             self.recreate_swapchain();
         }
     }
     fn recreate_swapchain(&mut self) {
         let _span = tracing::info_span!("vulkan recreate_swapchain").entered();
         if !self.should_render() {
-            self.swapchain_needs_recreation = true;
+            self.swapchain.needs_recreation = true;
             return;
         }
-        let swapchain_capabilities = unsafe {
-            self.surface_loader
-                .get_physical_device_surface_capabilities(self.vulkan_physical_device, self.vulkan_surface)
-                .unwrap()
-        };
-        if swapchain_capabilities.current_extent.width == 0 || swapchain_capabilities.current_extent.height == 0 {
-            self.swapchain_needs_recreation = true;
-            return;
-        }
-        unsafe { self.vulkan_device.device_wait_idle().unwrap() };
-
-        let swapchain_format = Self::choose_swapchain_format(
+        self.swapchain.recreate(
             self.vulkan_physical_device,
             &self.surface_loader,
-            &self.vulkan_surface,
-            &mut self.render_features,
+            self.vulkan_surface,
             &self.window,
+            &mut self.render_features,
         );
-        if self.swapchain_format != swapchain_format {
-            info!("Swapchain format changed to {swapchain_format:?}");
-        }
-        self.swapchain_format = swapchain_format;
-
-        let swapchain_extent = Self::get_swapchain_extent(&self.window, &swapchain_capabilities);
-        if self.swapchain_extent != swapchain_extent {
-            info!("Swapchain extent changed to {swapchain_extent:?}");
-        }
-        self.swapchain_extent = swapchain_extent;
-
-        let swapchain_present_mode =
-            Self::choose_swapchain_present_mode(self.vulkan_physical_device, &self.surface_loader, &self.vulkan_surface);
-        if self.swapchain_present_mode != swapchain_present_mode {
-            info!("Swapchain present mode changed to {swapchain_present_mode:?}");
-        }
-        self.swapchain_present_mode = swapchain_present_mode;
-
-        //先把新交换链建出来(传入旧链让驱动复用资源),再销毁旧链
-        let old_swapchain = self.swapchain;
-        let new_swapchain = Self::create_swapchain(
-            &self.vulkan_surface,
-            &self.swapchain_loader,
-            &swapchain_capabilities,
-            &self.swapchain_format,
-            &self.swapchain_extent,
-            &self.swapchain_present_mode,
-            old_swapchain,
-        );
-        //新链创建后旧链已经 retired,此时销毁它的 image view 和句柄是安全的(前面已 wait_idle)
-        for image_view in &self.swapchain_image_views {
-            //image view需要手动清理,因为是实现了copy的对象
-            unsafe { self.vulkan_device.destroy_image_view(*image_view, None) };
-        }
-        self.swapchain_image_views.clear();
-        unsafe { self.swapchain_loader.destroy_swapchain(old_swapchain, None) };
-        self.swapchain = new_swapchain;
-
-        Self::set_hdr_metadata(&self.hdr_metadata_loader, self.swapchain);
-        self.swapchain_images = unsafe { self.swapchain_loader.get_swapchain_images(self.swapchain).unwrap() };
-        self.swapchain_image_views =
-            Self::create_swapchain_image_views(&self.vulkan_device, &self.swapchain_format, &self.swapchain_images);
-        //render_finished_semaphores是跟交换链图像的数量走的,更改显示器可能会fifo<-> mailbox,交换链图像数量会2<->3
-        //present_complete_semaphores和in_flight_fences是跟并行帧的数量走的
-        for render_finished_semaphore in &self.render_finished_semaphores {
-            unsafe { self.vulkan_device.destroy_semaphore(*render_finished_semaphore, None) };
-        }
-        self.render_finished_semaphores.clear();
-        let semaphore_info = vk::SemaphoreCreateInfo::default();
-        for _ in 0..self.swapchain_images.len() {
-            let render_finished_semaphore = unsafe {
-                self.vulkan_device
-                    .create_semaphore(&semaphore_info, None)
-                    .expect("Failed to create a render-finished semaphore")
-            };
-            self.render_finished_semaphores.push(render_finished_semaphore);
-        }
-        self.swapchain_needs_recreation = false;
     }
     pub fn handle_window_move(&mut self) {
         static LAST_DISPLAY_ID: AtomicI64 = AtomicI64::new(-1); //display_id是u32,所以i32不够
@@ -1481,11 +1127,11 @@ impl BakaRender {
         let old_display_id = LAST_DISPLAY_ID.swap(display_id.0 as i64, Ordering::SeqCst);
         if old_display_id != display_id.0 as i64 && old_display_id != -1 {
             info!("Window moved to a new display: {display_id:?}");
-            self.swapchain_needs_recreation = true;
+            self.swapchain.needs_recreation = true;
         }
     }
     pub fn request_swapchain_recreation(&mut self) {
-        self.swapchain_needs_recreation = true;
+        self.swapchain.needs_recreation = true;
     }
     pub fn render_features(&self) -> &RenderFeatures {
         &self.render_features
@@ -1515,10 +1161,6 @@ impl Drop for BakaRender {
             for semaphore in &self.image_available_semaphores {
                 self.vulkan_device.destroy_semaphore(*semaphore, None);
             }
-            for semaphore in &self.render_finished_semaphores {
-                self.vulkan_device.destroy_semaphore(*semaphore, None);
-            }
-
             //descriptor set是从池里分配的,销毁池会一并释放它们,
             //所以必须在销毁descriptor set layout之前
             self.vulkan_device.destroy_descriptor_pool(self.descriptor_pool, None);
@@ -1540,11 +1182,7 @@ impl Drop for BakaRender {
             //命令池会一并释放从它分配的命令缓冲区
             self.vulkan_device.destroy_command_pool(self.command_pool, None);
 
-            //交换链图像由交换链自身持有,只有image view需要手动销毁
-            for image_view in self.swapchain_image_views.drain(..) {
-                self.vulkan_device.destroy_image_view(image_view, None);
-            }
-            self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+            self.swapchain.destroy();
 
             //surface必须在窗口销毁之前销毁
             self.surface_loader.destroy_surface(self.vulkan_surface, None);
