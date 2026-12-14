@@ -107,7 +107,7 @@ pub(super) trait GraphicsShaderBackend {
 
 pub(super) fn choose_backend(
     vulkan_device: Arc<ash::Device>,
-    _render_features: &RenderFeatures,
+    render_features: &RenderFeatures,
 ) -> Box<dyn GraphicsShaderBackend> {
-    Box::new(PipelineBackend::new(vulkan_device))
+    Box::new(PipelineBackend::new(vulkan_device, *render_features))
 }
