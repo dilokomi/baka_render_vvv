@@ -79,5 +79,5 @@ float linearToSrgb(float value)
 float4 fragMainSRGBUnorm(VertexOutput inVert) : SV_Target
 {
     float4 color = fragMainSRGB(inVert);
-    return float4(linearToSrgb(color.r), linearToSrgb(color.g), linearToSrgb(color.b), color.a);
+    return float4(linearToSrgb(color.r), linearToSrgb(color.g), linearToSrgb(color.b), 1.0);
 }
