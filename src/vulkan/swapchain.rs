@@ -306,7 +306,7 @@ impl Swapchain {
         };
         let image_sharing_mode = vk::SharingMode::EXCLUSIVE;
         let queue_family_indices = []; //EXCLUSIVE模式这里传入空列表
-        let supported_alpha_modes = swapchain_capabilities.supported_composite_alpha;
+
         //vulkan只保证至少存在其中一个
         //保证着色器输出alpha 1.0这里就没有区别
         //按这个顺序查找
@@ -317,7 +317,7 @@ impl Swapchain {
             vk::CompositeAlphaFlagsKHR::INHERIT,         //继承合成器的alpha处理方式,不能保证是否需要预乘
         ]
         .into_iter()
-        .find(|&alpha| supported_alpha_modes.contains(alpha))
+        .find(|&alpha| swapchain_capabilities.supported_composite_alpha.contains(alpha))
         .expect("No supported composite alpha mode found");
         let swapchain_create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(*surface)
