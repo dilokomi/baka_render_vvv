@@ -18,8 +18,11 @@ use super::{INDICES, VERTICES};
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 pub(super) const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
+// Fast Link 和优化链接的创建逻辑尚未接入。
+const ENABLE_GPL: bool = false;
+
 bitflags! {
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub(super) struct RenderFeatures: u64 {
         const ColorSpace                = 1<<0;
         const HDRMetadata               = 1<<1;
@@ -359,7 +362,8 @@ impl BakaRender {
             {
                 render_features.insert(RenderFeatures::ShaderObject);
             }
-            if Self::has_extension(&available_extensions, vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME)
+            if ENABLE_GPL
+                && Self::has_extension(&available_extensions, vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME)
                 && Self::has_extension(&available_extensions, vk::KHR_PIPELINE_LIBRARY_NAME)//GRAPHICS_PIPELINE_LIBRARY必须要启用PIPELINE_LIBRARY
                 && supported_graphics_pipeline_library.graphics_pipeline_library == vk::TRUE
             {
