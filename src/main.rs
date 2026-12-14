@@ -36,9 +36,10 @@ fn with_main_window<R>(f: impl FnOnce(&Window) -> R) -> R {
 static EVENT_LOOP_RUNNING: AtomicBool = AtomicBool::new(false); //运行之前是false
 #[tokio::main]
 async fn main() {
-    let log_file = File::create("app.log").unwrap();
+    File::create("app.log").unwrap();
+    let log_file = File::options().append(true).open("app.log").unwrap();
     let stdout_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stdout);
-    let file_layer = tracing_subscriber::fmt::layer().with_writer(log_file);
+    let file_layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(log_file);
     tracing_subscriber::registry().with(stdout_layer).with(file_layer).init();
     install_panic_hook();
     let sdl_context = sdl3::init().unwrap();
@@ -74,12 +75,8 @@ async fn main() {
 
     info!("Starting the main loop");
     'events: while EVENT_LOOP_RUNNING.load(Ordering::Acquire) {
-        // 仅在暂停渲染时等待，先处理唤醒主线程的事件。
-        let mut first_event = if window_tx.borrow().should_render() {
-            None
-        } else {
-            Some(event_pump.wait_event())
-        };
+        // 等待首个事件，再处理队列中已有的事件。
+        let mut first_event = Some(event_pump.wait_event());
         let mut refresh_window = false;
         while let Some(event) = first_event.take().or_else(|| event_pump.poll_event()) {
             match event {
@@ -105,7 +102,9 @@ async fn main() {
                     repeat,
                     ..
                 } => {
-                    input.set_key(key, true);
+                    if !repeat {
+                        input.set_key(key, true);
+                    }
                     handle_key_down_event(key, keymod, repeat);
                 }
                 _ => {}

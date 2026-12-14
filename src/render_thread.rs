@@ -42,6 +42,7 @@ fn run(mut window_rx: watch::Receiver<WindowState>, input: &InputState) {
     let mut renderer = BakaRender::new(&previous);
     pacer.reset();
 
+    let _span = tracing::info_span!("render loop").entered();
     while let Some(state) = next_window_state(&mut window_rx, &mut pacer) {
         if state.requires_recreation(previous) {
             renderer.request_swapchain_recreation();
