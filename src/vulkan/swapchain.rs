@@ -233,6 +233,7 @@ impl Swapchain {
 
     fn choose_sdr_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
         // 优先使用硬件 sRGB 编码，只有 UNORM 可用时由片元着色器编码。
+        //无论这里选什么格式,着色器内部都是rgba
         [
             vk::Format::B8G8R8A8_SRGB,
             vk::Format::R8G8B8A8_SRGB,
