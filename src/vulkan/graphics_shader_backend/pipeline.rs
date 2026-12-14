@@ -43,7 +43,7 @@ enum PipelineSlot {
 struct PipelineStore {
     vulkan_device: Arc<ash::Device>,
     pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
-    last_cache_size: AtomicUsize,              //这里要用有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
+    last_cache_size: AtomicUsize,//有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
     // 前台编译长期持锁,保证Compiling(None)只会来自后台任务,避免前后台同时发布结果的竞争
@@ -115,12 +115,7 @@ impl PipelineStore {
                 }
             }
         };
-        let last_cache_size = AtomicUsize::new(
-            unsafe { vulkan_device.get_pipeline_cache_data(pipeline_cache) }
-                .unwrap()
-                .len(),
-        );
-
+        let last_cache_size = AtomicUsize::new(Self::cache_size(&vulkan_device, pipeline_cache));
         let shader_module = unsafe {
             let mut cursor = std::io::Cursor::new(SHADER_SPV);
             let shader_code = ash::util::read_spv(&mut cursor).expect("embedded SPIR-V is invalid");
@@ -266,20 +261,33 @@ impl PipelineStore {
         })
     }
 
+    // ash只能获取数据不能获取大小,vulkan原始api传入null会返回大小少一次堆分配
+    fn cache_size(device: &ash::Device, cache: vk::PipelineCache) -> usize {
+        let mut size = 0;
+        unsafe {
+            (device.fp_v1_0().get_pipeline_cache_data)(device.handle(), cache, &mut size, std::ptr::null_mut())
+                .result()
+                .expect("Failed to query pipeline cache size");
+        }
+        size
+    }
+
     /// 阻塞等待写锁；调用方必须是阻塞线程
     fn flush_cache(&self) {
+        let last_cache_size = self.last_cache_size.load(Ordering::Relaxed);
         let cache_data = {
             //这里的写锁是为了和创建管线时的读锁互斥,vulkan不保证创建管线和获取缓存数据之间的同步
             #[allow(clippy::readonly_write_lock)]
             let cache = self.pipeline_cache.write().unwrap();
+            if Self::cache_size(&self.vulkan_device, *cache) <= last_cache_size {
+                return;
+            }
             unsafe { self.vulkan_device.get_pipeline_cache_data(*cache) }.expect("Failed to get pipeline cache data")
         };
 
-        let old_size = self.last_cache_size.load(Ordering::Relaxed);
-        //第一次写盘的时候如果旧的缓存失效这里就会是小于
-        //驱动可能重新组织缓存数据,导致大小变小,但是考虑兼容这种情况就太麻烦了
-        if cache_data.len() <= old_size {
-            return; //不需要写盘
+        // 驱动可能重新组织缓存，仍按实际导出的字节数判断是否写盘。
+        if cache_data.len() <= last_cache_size {
+            return;
         }
         //使用进程ID作为临时文件名的一部分,避免多个实例同时写入时冲突
         //根本就不应该支持多实例
@@ -296,7 +304,7 @@ impl PipelineStore {
             let _ = fs::remove_file(&tmp_path); // 不留下半截临时文件
             error!("Failed to flush the pipeline cache: {}", e);
             return;
-        };
+        }
 
         self.last_cache_size.store(cache_data.len(), Ordering::Relaxed);
     }
@@ -372,16 +380,19 @@ async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: mpsc
         // 这里不要用 occupied_slots.is_multiple_of(cache_flush_interval) 判断, 因为get_or_create_pipeline会创建fast link管线,可能会跳过整除
         if occupied_slots - slot_count_at_last_flush >= cache_flush_interval {
             let flush_store = Arc::clone(&store);
-            let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
+            task::spawn_blocking(move || flush_store.flush_cache())
+                .await
+                .expect("Pipeline cache flush task failed");
             slot_count_at_last_flush = occupied_slots;
         }
     }
 
     //关停: 等所有阻塞任务结束,再落最后一次
     let _all_permits = prewarm_permits.acquire_many(concurrency as u32).await;
-    let flush_store = Arc::clone(&store);
     // occupied_slot_count 在编译开始时增加，无法判断上次保存后是否又有管线编译完成。
-    let _ = task::spawn_blocking(move || flush_store.flush_cache()).await;
+    task::spawn_blocking(move || store.flush_cache())
+        .await
+        .expect("Final pipeline cache flush task failed");
 
     priority_rx.close();
 }

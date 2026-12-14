@@ -11,6 +11,16 @@ fn show_message_box_on_main(flag: MessageBoxFlag, title: &str, message: &str) {
 
 pub(super) fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
+        let is_main = unsafe { sdl3::sys::init::SDL_IsMainThread() };
+        if PANIC_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+            // 首次 panic 可能正在等待主线程弹窗，主线程不能再阻塞。
+            if is_main {
+                std::process::abort();
+            }
+            loop {
+                std::thread::park();
+            }
+        }
         let msg = format!("{info}\nbacktrace:\n{}", std::backtrace::Backtrace::force_capture());
         //自定义钩子会顶掉默认的 panic 打印，所以这里要自己把原因写出来
         eprintln!("{msg}");
@@ -19,15 +29,7 @@ pub(super) fn install_panic_hook() {
             .append(true)
             .open("app.log")
             .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
-        // 只处理第一次 panic
-        if PANIC_IN_PROGRESS.swap(true, Ordering::SeqCst) {
-            loop {
-                //这里不能直接返回,因为写了panic = "abort"
-                std::thread::park();
-            }
-        }
         let summary = info.to_string();
-        let is_main = unsafe { sdl3::sys::init::SDL_IsMainThread() };
         if is_main {
             show_message_box_on_main(MessageBoxFlag::ERROR, "Panic", &summary);
             return;

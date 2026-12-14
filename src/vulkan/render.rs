@@ -23,9 +23,8 @@ bitflags! {
     pub(super) struct RenderFeatures: u64 {
         const ColorSpace                = 1<<0;
         const HDRMetadata               = 1<<1;
-        const ColorSpaceSCRGB           = 1<<2;
-        const GraphicsPipelineLibrary   = 1<<3;
-        const ShaderObject              = 1<<4;
+        const GraphicsPipelineLibrary   = 1<<2;
+        const ShaderObject              = 1<<3;
     }
 }
 #[repr(C)]
@@ -131,7 +130,7 @@ impl BakaRender {
             &surface_loader,
             vulkan_surface,
             window,
-            &mut render_features,
+            &render_features,
         );
         let shader_backend = choose_backend(Arc::clone(&vulkan_device), &render_features);
 
@@ -875,13 +874,15 @@ impl BakaRender {
             .expect("Failed to create a staging buffer");
     }
     fn record_command_buffer(&mut self, image_index: usize) {
-        let _span = tracing::info_span!("vulkan record_command_buffer").entered();
         let image = self.swapchain.images[image_index];
         let device = &self.vulkan_device;
         let command_buffer = self.command_buffers[self.frame_index];
         unsafe {
             device
-                .begin_command_buffer(command_buffer, &vk::CommandBufferBeginInfo::default())
+                .begin_command_buffer(
+                    command_buffer,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
                 .expect("Failed to begin recording the command buffer");
         }
 
@@ -1018,15 +1019,13 @@ impl BakaRender {
         }
     }
     pub(crate) fn acquire_next_image(&mut self, window: &WindowState) -> Result<usize, vk::Result> {
-        let _span = tracing::info_span!("vulkan acquire_next_image").entered();
-
         if self.swapchain.needs_recreation {
             self.swapchain.recreate(
                 self.vulkan_physical_device,
                 &self.surface_loader,
                 self.vulkan_surface,
                 window,
-                &mut self.render_features,
+                &self.render_features,
             );
             if self.swapchain.needs_recreation {
                 // 平台尚未恢复可用尺寸，避免忙轮询失效的交换链。
@@ -1044,7 +1043,6 @@ impl BakaRender {
             .acquire_next_image(self.image_available_semaphores[self.frame_index])
     }
     pub(crate) fn draw_frame(&mut self, image_index: usize) {
-        let _span = tracing::info_span!("vulkan draw_frame").entered();
         self.update_uniform_buffer(self.frame_index);
         let command_buffer = self.command_buffers[self.frame_index];
         let render_finished_semaphore = self.swapchain.render_finished_semaphores[image_index];

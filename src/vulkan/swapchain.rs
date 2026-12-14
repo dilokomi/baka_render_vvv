@@ -27,7 +27,7 @@ impl Swapchain {
         surface_loader: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
         window: &WindowState,
-        features: &mut RenderFeatures,
+        features: &RenderFeatures,
     ) -> Self {
         let loader = ash::khr::swapchain::Device::new(instance, &vulkan_device);
         let hdr_metadata_loader = features
@@ -57,7 +57,7 @@ impl Swapchain {
         surface_loader: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
         window: &WindowState,
-        features: &mut RenderFeatures,
+        features: &RenderFeatures,
     ) {
         let capabilities = unsafe {
             surface_loader
@@ -75,7 +75,7 @@ impl Swapchain {
         }
         // NVIDIA 在 Wayland 上查询格式和创建交换链时都会协商色彩管理。
         // 避免 SDL 在另一线程同时分发事件，导致驱动丢失色彩能力通知。
-        let mut create = || {
+        let create = || {
             let format = Self::choose_swapchain_format(physical_device, surface_loader, &surface, features, window);
             let present_mode = Self::choose_swapchain_present_mode(physical_device, surface_loader, &surface);
             // 先把旧句柄交给驱动复用资源，新交换链创建成功后再释放旧资源。
@@ -112,7 +112,7 @@ impl Swapchain {
         self.format = format;
         self.extent = extent;
         self.present_mode = present_mode;
-        if features.contains(RenderFeatures::ColorSpaceSCRGB) {
+        if self.format.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT {
             Self::set_hdr_metadata(&self.hdr_metadata_loader, self.handle);
         }
         self.create_image_resources();
@@ -206,7 +206,7 @@ impl Swapchain {
         physical_device: vk::PhysicalDevice,
         surface_loader: &ash::khr::surface::Instance,
         surface: &vk::SurfaceKHR,
-        render_features: &mut RenderFeatures,
+        render_features: &RenderFeatures,
         window: &WindowState,
     ) -> vk::SurfaceFormatKHR {
         let _span = tracing::info_span!("get swapchain formats").entered();
@@ -225,11 +225,9 @@ impl Swapchain {
                 f.format == vk::Format::R16G16B16A16_SFLOAT && f.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
             });
             if let Some(f) = swapchain_format {
-                render_features.insert(RenderFeatures::ColorSpaceSCRGB);
                 return *f;
             }
         }
-        render_features.remove(RenderFeatures::ColorSpaceSCRGB);
         Self::choose_sdr_format(&formats).expect("No supported SDR swapchain format was found")
     }
 
