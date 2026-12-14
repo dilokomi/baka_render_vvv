@@ -85,7 +85,7 @@ impl FramePacer {
         }
 
         if self.deadline > frame_end {
-            spin_sleep::sleep(self.deadline - frame_end);
+            spin_sleep::sleep_until(self.deadline);
         }
     }
 }
