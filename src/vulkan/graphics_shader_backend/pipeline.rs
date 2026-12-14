@@ -1,8 +1,9 @@
 use ash::vk;
 use std::ffi::CString;
 use std::fs;
+use std::hash::{DefaultHasher, Hasher};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tracing::{error, warn};
 
@@ -26,7 +27,7 @@ struct FastLink {
 struct PipelineStore {
     vulkan_device: Arc<ash::Device>,
     pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
-    last_cache_size: AtomicUsize,              //有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
+    last_cache_hash: AtomicU64,
     shader_module: vk::ShaderModule,
     pipeline_layouts_manager: PipelineLayoutsManager,
     // 每个槽位只发布一次最终管线，直到 GPU 空闲且预热结束后统一销毁。
@@ -39,9 +40,11 @@ struct PipelineStore {
 
 impl PipelineStore {
     fn new(vulkan_device: Arc<ash::Device>) -> Self {
+        let initial_data = fs::read(PIPELINE_CACHE_PATH).ok();
+        let last_cache_hash = AtomicU64::new(initial_data.as_deref().map_or(0, Self::cache_hash));
         let pipeline_cache = unsafe {
             match vulkan_device.create_pipeline_cache(
-                &vk::PipelineCacheCreateInfo::default().initial_data(&fs::read(PIPELINE_CACHE_PATH).unwrap_or_default()),
+                &vk::PipelineCacheCreateInfo::default().initial_data(initial_data.as_deref().unwrap_or_default()),
                 None,
             ) {
                 Ok(cache) => cache,
@@ -53,7 +56,7 @@ impl PipelineStore {
                 }
             }
         };
-        let last_cache_size = AtomicUsize::new(Self::cache_size(&vulkan_device, pipeline_cache));
+        drop(initial_data);
         let shader_module = unsafe {
             let mut cursor = std::io::Cursor::new(SHADER_SPV);
             let shader_code = ash::util::read_spv(&mut cursor).expect("embedded SPIR-V is invalid");
@@ -66,7 +69,7 @@ impl PipelineStore {
         Self {
             vulkan_device,
             pipeline_cache: RwLock::new(pipeline_cache),
-            last_cache_size,
+            last_cache_hash,
             shader_module,
             pipeline_layouts_manager,
             pipelines: [const { OnceLock::new() }; PipelineKey::COUNT],
@@ -162,32 +165,22 @@ impl PipelineStore {
         }
     }
 
-    // ash只能获取数据不能获取大小,vulkan原始api传入null会返回大小少一次堆分配
-    fn cache_size(device: &ash::Device, cache: vk::PipelineCache) -> usize {
-        let mut size = 0;
-        unsafe {
-            (device.fp_v1_0().get_pipeline_cache_data)(device.handle(), cache, &mut size, std::ptr::null_mut())
-                .result()
-                .expect("Failed to query pipeline cache size");
-        }
-        size
+    fn cache_hash(data: &[u8]) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        hasher.write(data);
+        hasher.finish()
     }
 
-    /// 阻塞等待写锁；调用方必须是阻塞线程
     fn flush_cache(&self) {
-        let last_cache_size = self.last_cache_size.load(Ordering::Relaxed);
         let cache_data = {
             //这里的写锁是为了和创建管线时的读锁互斥,vulkan不保证创建管线和获取缓存数据之间的同步
             #[allow(clippy::readonly_write_lock)]
             let cache = self.pipeline_cache.write().unwrap();
-            if Self::cache_size(&self.vulkan_device, *cache) <= last_cache_size {
-                return;
-            }
             unsafe { self.vulkan_device.get_pipeline_cache_data(*cache) }.expect("Failed to get pipeline cache data")
         };
 
-        // 驱动可能重新组织缓存，仍按实际导出的字节数判断是否写盘。
-        if cache_data.len() <= last_cache_size {
+        let hash = Self::cache_hash(&cache_data);
+        if self.last_cache_hash.load(Ordering::Relaxed) == hash {
             return;
         }
         //使用进程ID作为临时文件名的一部分,避免多个实例同时写入时冲突
@@ -207,7 +200,7 @@ impl PipelineStore {
             return;
         }
 
-        self.last_cache_size.store(cache_data.len(), Ordering::Relaxed);
+        self.last_cache_hash.store(hash, Ordering::Relaxed);
     }
 
     fn all_pipeline_keys() -> impl Iterator<Item = PipelineKey> {
