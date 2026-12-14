@@ -87,9 +87,8 @@ impl InputState {
     pub(super) fn set_key(&self, key: Keycode, down: bool) {
         let mut input = self.0.lock().unwrap();
         if down {
-            if !input.pressed_keys().contains(&key) {
-                let count = input.key_count;
-                assert!(count < input.keys.len(), "Too many keys pressed simultaneously");
+            let count = input.key_count;
+            if count < input.keys.len() && !input.pressed_keys().contains(&key) {
                 input.keys[count] = key;
                 input.key_count += 1;
             }
