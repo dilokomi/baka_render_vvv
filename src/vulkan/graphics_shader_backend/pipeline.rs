@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use tracing::{error, warn};
 
 use strum::IntoEnumIterator;
@@ -24,7 +24,6 @@ struct FastLink {
 }
 
 struct PipelineStore {
-    render_features: RenderFeatures,
     vulkan_device: Arc<ash::Device>,
     pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
     last_cache_size: AtomicUsize,              //有效数据的长度而不是文件的长度,驱动更新可能会导致缓存失效
@@ -32,10 +31,6 @@ struct PipelineStore {
     pipeline_layouts_manager: PipelineLayoutsManager,
     // 每个槽位只发布一次最终管线，直到 GPU 空闲且预热结束后统一销毁。
     pipelines: [OnceLock<vk::Pipeline>; PipelineKey::COUNT],
-    fast_links: [Mutex<Option<FastLink>>; PipelineKey::COUNT],
-    // 仅渲染线程登记和回收 Fast Link，数量为零时跳过整表扫描。
-    fast_link_count: AtomicUsize,
-    priority_tx: Option<mpsc::UnboundedSender<PipelineKey>>,
     occupied_slot_count: AtomicUsize, // 已占用的槽位数，包含编译中的管线
 
     /// 置位后不再分配新的编译任务，销毁前由 destroy() 设置
@@ -43,11 +38,7 @@ struct PipelineStore {
 }
 
 impl PipelineStore {
-    fn new(
-        vulkan_device: Arc<ash::Device>,
-        render_features: RenderFeatures,
-        priority_tx: Option<mpsc::UnboundedSender<PipelineKey>>,
-    ) -> Self {
+    fn new(vulkan_device: Arc<ash::Device>) -> Self {
         let pipeline_cache = unsafe {
             match vulkan_device.create_pipeline_cache(
                 &vk::PipelineCacheCreateInfo::default().initial_data(&fs::read(PIPELINE_CACHE_PATH).unwrap_or_default()),
@@ -73,77 +64,14 @@ impl PipelineStore {
 
         let pipeline_layouts_manager = PipelineLayoutsManager::new(Arc::clone(&vulkan_device));
         Self {
-            render_features,
             vulkan_device,
             pipeline_cache: RwLock::new(pipeline_cache),
             last_cache_size,
             shader_module,
             pipeline_layouts_manager,
             pipelines: [const { OnceLock::new() }; PipelineKey::COUNT],
-            fast_links: [const { Mutex::new(None) }; PipelineKey::COUNT],
-            fast_link_count: AtomicUsize::new(0),
-            priority_tx,
             occupied_slot_count: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
-        }
-    }
-
-    fn get_or_create_pipeline(&self, key: PipelineKey, frame_index: usize) -> vk::Pipeline {
-        let index = usize::from(key);
-        if let Some(&handle) = self.pipelines[index].get() {
-            return handle;
-        }
-        if self.render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
-            if let Some(fast_link) = self.fast_links[index].lock().unwrap().as_mut() {
-                fast_link.last_used_frame_index = frame_index;
-                return fast_link.handle;
-            }
-            // GPL 接入后在此创建 Fast Link，再调用 register_fast_link。
-        }
-        self.get_or_create_final_pipeline(key)
-    }
-
-    fn register_fast_link(&self, key: PipelineKey, handle: vk::Pipeline, frame_index: usize) -> vk::Pipeline {
-        let index = usize::from(key);
-        let mut fast_link_slot = self.fast_links[index].lock().unwrap();
-        // 创建期间后台可能已经发布最终管线，此时新句柄还没有绑定过。
-        if let Some(&ready) = self.pipelines[index].get() {
-            drop(fast_link_slot);
-            unsafe { self.vulkan_device.destroy_pipeline(handle, None) };
-            return ready;
-        }
-        assert!(fast_link_slot.is_none(), "Fast Link already registered");
-        *fast_link_slot = Some(FastLink {
-            handle,
-            last_used_frame_index: frame_index,
-        });
-        self.fast_link_count.fetch_add(1, Ordering::Relaxed);
-        drop(fast_link_slot);
-        let _ = self.priority_tx.as_ref().expect("Fast Link requires GPL").send(key);
-        handle
-    }
-    //释放帧槽的 Fast Link
-    fn release_frame(&self, frame_index: usize) {
-        if !self.render_features.contains(RenderFeatures::GraphicsPipelineLibrary)
-            || self.fast_link_count.load(Ordering::Relaxed) == 0
-        {
-            return;
-        }
-        // 帧槽的 Fence 已完成。只回收最终管线已就绪且最后一次使用属于该帧槽的 Fast Link。
-        for (slot, fast_link_slot) in self.pipelines.iter().zip(&self.fast_links) {
-            if slot.get().is_none() {
-                continue;
-            }
-            let link = fast_link_slot
-                .lock()
-                .unwrap() //这里解包的是mutexguard不是option
-                .take_if(|link| link.last_used_frame_index == frame_index);
-            if let Some(link) = link {
-                unsafe { self.vulkan_device.destroy_pipeline(link.handle, None) };
-                if self.fast_link_count.fetch_sub(1, Ordering::Relaxed) == 1 {
-                    break;
-                }
-            }
         }
     }
 
@@ -288,10 +216,7 @@ impl PipelineStore {
 
     /// 调用前必须等待 GPU 空闲和所有编译任务退出。
     fn destroy(&mut self) {
-        for (fast_link_slot, slot) in self.fast_links.iter_mut().zip(&mut self.pipelines) {
-            if let Some(link) = fast_link_slot.get_mut().unwrap().take() {
-                unsafe { self.vulkan_device.destroy_pipeline(link.handle, None) };
-            }
+        for slot in &mut self.pipelines {
             if let Some(pipeline) = slot.take() {
                 unsafe { self.vulkan_device.destroy_pipeline(pipeline, None) };
             }
@@ -366,17 +291,58 @@ async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: Opti
 pub(super) struct PipelineBackend {
     store: Arc<PipelineStore>,
     dispatcher: task::JoinHandle<()>,
+    fast_links: Option<Box<[Option<FastLink>]>>,
+    fast_link_count: usize,
+    priority_tx: Option<mpsc::UnboundedSender<PipelineKey>>,
 }
 
 impl PipelineBackend {
     pub(super) fn new(vulkan_device: Arc<ash::Device>, render_features: RenderFeatures) -> Self {
-        let (priority_tx, priority_rx) = render_features
-            .contains(RenderFeatures::GraphicsPipelineLibrary)
-            .then(mpsc::unbounded_channel)
-            .unzip();
-        let store = Arc::new(PipelineStore::new(vulkan_device, render_features, priority_tx));
+        let gpl = render_features.contains(RenderFeatures::GraphicsPipelineLibrary);
+        let (priority_tx, priority_rx) = gpl.then(mpsc::unbounded_channel).unzip();
+        let fast_links = gpl.then(|| std::iter::repeat_with(|| None).take(PipelineKey::COUNT).collect());
+        let store = Arc::new(PipelineStore::new(vulkan_device));
         let dispatcher = tokio::spawn(run_prewarm_dispatcher(Arc::clone(&store), priority_rx));
-        Self { store, dispatcher }
+        Self {
+            store,
+            dispatcher,
+            fast_links,
+            fast_link_count: 0,
+            priority_tx,
+        }
+    }
+
+    fn get_or_create_pipeline(&mut self, key: PipelineKey, frame_index: usize) -> vk::Pipeline {
+        let index = usize::from(key);
+        if let Some(&handle) = self.store.pipelines[index].get() {
+            return handle;
+        }
+        if let Some(fast_links) = &mut self.fast_links {
+            if let Some(fast_link) = fast_links[index].as_mut() {
+                fast_link.last_used_frame_index = frame_index;
+                return fast_link.handle;
+            }
+            // GPL 接入后在此创建 Fast Link，再调用 register_fast_link。
+        }
+        self.store.get_or_create_final_pipeline(key)
+    }
+
+    fn register_fast_link(&mut self, key: PipelineKey, handle: vk::Pipeline, frame_index: usize) -> vk::Pipeline {
+        let index = usize::from(key);
+        // 创建期间后台可能已经发布最终管线，此时新句柄还没有绑定过。
+        if let Some(&ready) = self.store.pipelines[index].get() {
+            unsafe { self.store.vulkan_device.destroy_pipeline(handle, None) };
+            return ready;
+        }
+        let fast_link_slot = &mut self.fast_links.as_mut().expect("Fast Link requires GPL")[index];
+        assert!(fast_link_slot.is_none(), "Fast Link already registered");
+        *fast_link_slot = Some(FastLink {
+            handle,
+            last_used_frame_index: frame_index,
+        });
+        self.fast_link_count += 1;
+        let _ = self.priority_tx.as_ref().expect("Fast Link requires GPL").send(key);
+        handle
     }
 }
 
@@ -388,7 +354,7 @@ impl GraphicsShaderBackend for PipelineBackend {
         self.store.pipeline_layouts_manager.pipeline_layout(id)
     }
     fn bind_pipeline(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: usize) {
-        let pipeline = self.store.get_or_create_pipeline(pipeline_key, frame_index);
+        let pipeline = self.get_or_create_pipeline(pipeline_key, frame_index);
         unsafe {
             self.store
                 .vulkan_device
@@ -397,7 +363,29 @@ impl GraphicsShaderBackend for PipelineBackend {
     }
 
     fn release_frame(&mut self, frame_index: usize) {
-        self.store.release_frame(frame_index);
+        let Some(fast_links) = &mut self.fast_links else {
+            return;
+        };
+        // 帧槽的 Fence 已完成，只回收已有最终管线且最后一次使用属于该帧槽的 Fast Link。
+        if self.fast_link_count != 0 {
+            for (link, slot) in fast_links.iter_mut().zip(&self.store.pipelines) {
+                if let Some(link) = link.take_if(|link| link.last_used_frame_index == frame_index && slot.get().is_some()) {
+                    unsafe { self.store.vulkan_device.destroy_pipeline(link.handle, None) };
+                    self.fast_link_count -= 1;
+                    if self.fast_link_count == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        // 并非所有下标组合都是有效管线，只检查全量预热覆盖的 key。
+        if self.fast_link_count == 0
+            && self.dispatcher.is_finished()
+            && PipelineStore::all_pipeline_keys().all(|key| self.store.pipelines[usize::from(key)].get().is_some())
+        {
+            self.fast_links = None;
+            self.priority_tx = None;
+        }
     }
 
     fn request_shutdown(&self) {
@@ -410,6 +398,13 @@ impl GraphicsShaderBackend for PipelineBackend {
             .block_on(&mut self.dispatcher)
             .expect("Pipeline prewarming failed");
 
+        if let Some(fast_links) = self.fast_links.take() {
+            for link in fast_links.into_iter().flatten() {
+                unsafe { self.store.vulkan_device.destroy_pipeline(link.handle, None) };
+            }
+            self.fast_link_count = 0;
+        }
+        self.priority_tx = None;
         Arc::get_mut(&mut self.store)
             .expect("Pipeline store is still shared after prewarming")
             .destroy();
