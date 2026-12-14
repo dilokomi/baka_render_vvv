@@ -291,7 +291,7 @@ async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: Opti
 pub(super) struct PipelineBackend {
     store: Arc<PipelineStore>,
     dispatcher: task::JoinHandle<()>,
-    fast_links: Option<Box<[Option<FastLink>]>>,
+    fast_links: Box<[Option<FastLink>]>,
     fast_link_count: usize,
     priority_tx: Option<mpsc::UnboundedSender<PipelineKey>>,
 }
@@ -300,7 +300,11 @@ impl PipelineBackend {
     pub(super) fn new(vulkan_device: Arc<ash::Device>, render_features: RenderFeatures) -> Self {
         let gpl = render_features.contains(RenderFeatures::GraphicsPipelineLibrary);
         let (priority_tx, priority_rx) = gpl.then(mpsc::unbounded_channel).unzip();
-        let fast_links = gpl.then(|| std::iter::repeat_with(|| None).take(PipelineKey::COUNT).collect());
+        let fast_links = if gpl {
+            std::iter::repeat_with(|| None).take(PipelineKey::COUNT).collect()
+        } else {
+            Box::default()
+        };
         let store = Arc::new(PipelineStore::new(vulkan_device));
         let dispatcher = tokio::spawn(run_prewarm_dispatcher(Arc::clone(&store), priority_rx));
         Self {
@@ -317,8 +321,8 @@ impl PipelineBackend {
         if let Some(&handle) = self.store.pipelines[index].get() {
             return handle;
         }
-        if let Some(fast_links) = &mut self.fast_links {
-            if let Some(fast_link) = fast_links[index].as_mut() {
+        if !self.fast_links.is_empty() {
+            if let Some(fast_link) = self.fast_links[index].as_mut() {
                 fast_link.last_used_frame_index = frame_index;
                 return fast_link.handle;
             }
@@ -334,7 +338,7 @@ impl PipelineBackend {
             unsafe { self.store.vulkan_device.destroy_pipeline(handle, None) };
             return ready;
         }
-        let fast_link_slot = &mut self.fast_links.as_mut().expect("Fast Link requires GPL")[index];
+        let fast_link_slot = &mut self.fast_links[index];
         assert!(fast_link_slot.is_none(), "Fast Link already registered");
         *fast_link_slot = Some(FastLink {
             handle,
@@ -363,12 +367,12 @@ impl GraphicsShaderBackend for PipelineBackend {
     }
 
     fn release_frame(&mut self, frame_index: usize) {
-        let Some(fast_links) = &mut self.fast_links else {
+        if self.fast_links.is_empty() {
             return;
-        };
+        }
         // 帧槽的 Fence 已完成，只回收已有最终管线且最后一次使用属于该帧槽的 Fast Link。
         if self.fast_link_count != 0 {
-            for (link, slot) in fast_links.iter_mut().zip(&self.store.pipelines) {
+            for (link, slot) in self.fast_links.iter_mut().zip(&self.store.pipelines) {
                 if let Some(link) = link.take_if(|link| link.last_used_frame_index == frame_index && slot.get().is_some()) {
                     unsafe { self.store.vulkan_device.destroy_pipeline(link.handle, None) };
                     self.fast_link_count -= 1;
@@ -383,7 +387,7 @@ impl GraphicsShaderBackend for PipelineBackend {
             && self.dispatcher.is_finished()
             && PipelineStore::all_pipeline_keys().all(|key| self.store.pipelines[usize::from(key)].get().is_some())
         {
-            self.fast_links = None;
+            self.fast_links = Box::default();
             self.priority_tx = None;
         }
     }
@@ -398,12 +402,10 @@ impl GraphicsShaderBackend for PipelineBackend {
             .block_on(&mut self.dispatcher)
             .expect("Pipeline prewarming failed");
 
-        if let Some(fast_links) = self.fast_links.take() {
-            for link in fast_links.into_iter().flatten() {
-                unsafe { self.store.vulkan_device.destroy_pipeline(link.handle, None) };
-            }
-            self.fast_link_count = 0;
+        for link in std::mem::take(&mut self.fast_links).into_iter().flatten() {
+            unsafe { self.store.vulkan_device.destroy_pipeline(link.handle, None) };
         }
+        self.fast_link_count = 0;
         self.priority_tx = None;
         Arc::get_mut(&mut self.store)
             .expect("Pipeline store is still shared after prewarming")
