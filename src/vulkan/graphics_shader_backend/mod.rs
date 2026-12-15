@@ -8,7 +8,7 @@ use strum::EnumCount;
 use strum_macros::{EnumCount, EnumIter, IntoStaticStr};
 mod pipeline_layouts_manager;
 
-use super::render::RenderFeatures;
+use super::context::RenderFeatures;
 pub(super) use pipeline_layouts_manager::PipelineDescriptorSetId;
 use pipeline_layouts_manager::PipelineLayoutsManager;
 pub(super) use pipeline_layouts_manager::descriptor_pool_requirements;
@@ -102,7 +102,6 @@ pub(super) trait GraphicsShaderBackend {
 
     fn release_frame(&mut self, frame_index: usize);
     fn request_shutdown(&self);
-    fn destroy(&mut self); //drop没办法控制销毁顺序
 }
 
 pub(super) fn choose_backend(

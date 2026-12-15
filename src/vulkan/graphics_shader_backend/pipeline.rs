@@ -34,7 +34,7 @@ struct PipelineStore {
     pipelines: [OnceLock<vk::Pipeline>; PipelineKey::COUNT],
     occupied_slot_count: AtomicUsize, // 已占用的槽位数，包含编译中的管线
 
-    /// 置位后不再分配新的编译任务，销毁前由 destroy() 设置
+    /// 置位后不再分配新的编译任务
     shutting_down: AtomicBool,
 }
 
@@ -206,15 +206,15 @@ impl PipelineStore {
     fn all_pipeline_keys() -> impl Iterator<Item = PipelineKey> {
         ColorFormatsId::iter().map(PipelineKey::main)
     }
+}
 
-    /// 调用前必须等待 GPU 空闲和所有编译任务退出。
-    fn destroy(&mut self) {
+impl Drop for PipelineStore {
+    fn drop(&mut self) {
         for slot in &mut self.pipelines {
             if let Some(pipeline) = slot.take() {
                 unsafe { self.vulkan_device.destroy_pipeline(pipeline, None) };
             }
         }
-        self.pipeline_layouts_manager.destroy();
         unsafe {
             self.vulkan_device.destroy_shader_module(self.shader_module, None);
             self.vulkan_device
@@ -388,8 +388,11 @@ impl GraphicsShaderBackend for PipelineBackend {
     fn request_shutdown(&self) {
         self.store.shutting_down.store(true, Ordering::Release);
     }
+}
 
-    fn destroy(&mut self) {
+impl Drop for PipelineBackend {
+    fn drop(&mut self) {
+        self.request_shutdown();
         // 渲染线程已进入共享的 Runtime，等待在飞编译和缓存落盘完成。
         tokio::runtime::Handle::current()
             .block_on(&mut self.dispatcher)
@@ -398,11 +401,6 @@ impl GraphicsShaderBackend for PipelineBackend {
         for link in std::mem::take(&mut self.fast_links).into_iter().flatten() {
             unsafe { self.store.vulkan_device.destroy_pipeline(link.handle, None) };
         }
-        self.fast_link_count = 0;
-        self.priority_tx = None;
-        Arc::get_mut(&mut self.store)
-            .expect("Pipeline store is still shared after prewarming")
-            .destroy();
     }
 }
 

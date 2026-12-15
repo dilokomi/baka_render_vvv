@@ -130,7 +130,10 @@ impl PipelineLayoutsManager {
     pub(super) fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.pipeline_layouts[id as usize]
     }
-    pub(super) fn destroy(&self) {
+}
+
+impl Drop for PipelineLayoutsManager {
+    fn drop(&mut self) {
         unsafe {
             for pipeline_layout in self.pipeline_layouts {
                 self.vulkan_device.destroy_pipeline_layout(pipeline_layout, None);
