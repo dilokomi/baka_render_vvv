@@ -16,6 +16,7 @@ bitflags! {
         const HDRMetadata               = 1<<1;
         const GraphicsPipelineLibrary   = 1<<2;
         const ShaderObject              = 1<<3;
+        const GraphicsPipelineLibraryFastLinking = 1<<4;
     }
 }
 
@@ -230,7 +231,11 @@ impl VulkanContext {
             }
         }
         {
+            let mut gpl_properties = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
             let mut properties = vk::PhysicalDeviceProperties2::default();
+            if render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
+                properties = properties.push_next(&mut gpl_properties);
+            }
             let api_version = {
                 unsafe { vulkan_instance.get_physical_device_properties2(physical_device, &mut properties) };
                 properties.properties.api_version
@@ -249,6 +254,9 @@ impl VulkanContext {
             };
 
             info!("Selected Physical Device: {:?}", physical_device_name);
+            if gpl_properties.graphics_pipeline_library_fast_linking == vk::TRUE {
+                render_features.insert(RenderFeatures::GraphicsPipelineLibraryFastLinking);
+            }
         }
         (physical_device, queue_family_index)
     }
