@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 use tracing::{error, warn};
 
 use strum::IntoEnumIterator;
-use tokio::sync::{Semaphore, mpsc};
-use tokio::task;
+use tokio::sync::mpsc;
+use tokio::task::{self, JoinSet};
 
 use super::{
     ColorFormatsId, GraphicsShaderBackend, PIPELINE_CACHE_PATH, PipelineDescriptorSetId, PipelineKey, PipelineLayoutsManager,
@@ -260,8 +260,7 @@ async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: Opti
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let concurrency = cores.max(2) - 1; //给渲染线程留一个核
 
-    //同时在编译的管线数量上限
-    let prewarm_permits = Arc::new(Semaphore::new(concurrency));
+    let mut tasks = JoinSet::new();
 
     //每创建多少条管线落一次盘
     let cache_flush_interval = cores * 8;
@@ -269,14 +268,11 @@ async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: Opti
     let mut slot_count_at_last_flush = 0;
 
     loop {
-        if store.shutting_down.load(Ordering::Acquire) {
-            break;
+        // 先等出空位，再读取等待期间到达的优先任务。
+        if tasks.len() >= concurrency {
+            //等待任意一个任务完成
+            tasks.join_next().await.unwrap().expect("Pipeline compilation failed");
         }
-
-        // 先取得许可，等待期间收到的优先任务也可以抢在普通任务前面。
-        let Ok(permit) = Arc::clone(&prewarm_permits).acquire_owned().await else {
-            break;
-        };
         if store.shutting_down.load(Ordering::Acquire) {
             break;
         }
@@ -284,11 +280,8 @@ async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: Opti
             break;
         };
         let task_store = Arc::clone(&store);
-        task::spawn_blocking(move || {
-            let _permit = permit;
+        tasks.spawn_blocking(move || {
             task_store.get_or_create_final_pipeline(key);
-            // 归还许可前释放引用，确保调度器结束后后端独占 PipelineStore。
-            drop(task_store);
         });
 
         let occupied_slots = store.occupied_slot_count.load(Ordering::Relaxed);
@@ -302,8 +295,10 @@ async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: Opti
         }
     }
 
-    //关停: 等所有阻塞任务结束,再落最后一次
-    let _all_permits = prewarm_permits.acquire_many(concurrency as u32).await;
+    // 关停等待已提交的编译任务结束后再落盘。
+    while let Some(result) = tasks.join_next().await {
+        result.expect("Pipeline compilation failed");
+    }
     // occupied_slot_count 在编译开始时增加，无法判断上次保存后是否又有管线编译完成。
     task::spawn_blocking(move || store.flush_cache())
         .await
