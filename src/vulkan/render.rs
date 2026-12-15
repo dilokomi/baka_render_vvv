@@ -663,6 +663,10 @@ impl BakaRender {
             self.mapped_uniform_buffers[frame_index].copy_from_nonoverlapping(&uniform_buffer_object, 1);
         }
     }
+    pub(crate) fn libraries_ready(&self) -> bool {
+        self.shader_backend.libraries_ready()
+    }
+
     pub(crate) fn acquire_next_image(&mut self, window: &WindowState) -> Result<usize, vk::Result> {
         if self.swapchain.needs_recreation {
             self.swapchain.recreate(&self.context, window);

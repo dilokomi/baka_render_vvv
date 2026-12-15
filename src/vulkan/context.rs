@@ -6,8 +6,6 @@ use std::sync::Arc;
 use tracing::info;
 
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
-// Fast Link 和优化链接的创建逻辑尚未接入。
-const ENABLE_GPL: bool = false;
 
 bitflags! {
     #[derive(Debug, Clone, Copy)]
@@ -222,8 +220,7 @@ impl VulkanContext {
             {
                 render_features.insert(RenderFeatures::ShaderObject);
             }
-            if ENABLE_GPL
-                && Self::has_extension(&available_extensions, vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME)
+            if Self::has_extension(&available_extensions, vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME)
                 && Self::has_extension(&available_extensions, vk::KHR_PIPELINE_LIBRARY_NAME)//GRAPHICS_PIPELINE_LIBRARY必须要启用PIPELINE_LIBRARY
                 && supported_graphics_pipeline_library.graphics_pipeline_library == vk::TRUE
             {

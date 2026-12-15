@@ -1,5 +1,4 @@
 use ash::vk;
-use std::ffi::CString;
 use std::fs;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::Write;
@@ -11,6 +10,7 @@ use strum::IntoEnumIterator;
 use tokio::sync::mpsc;
 use tokio::task::{self, JoinSet};
 
+use super::pipeline_creation::{LibraryKey, PipelineLibraries};
 use super::{
     ColorFormatsId, GraphicsShaderBackend, PIPELINE_CACHE_PATH, PipelineDescriptorSetId, PipelineKey, PipelineLayoutsManager,
     RenderFeatures,
@@ -23,12 +23,13 @@ struct FastLink {
     last_used_frame_index: usize,
 }
 
-struct PipelineStore {
-    vulkan_device: Arc<ash::Device>,
-    pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
+pub(super) struct PipelineStore {
+    pub(super) vulkan_device: Arc<ash::Device>,
+    pub(super) pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
     last_cache_hash: AtomicU64,
-    shader_module: vk::ShaderModule,
-    pipeline_layouts_manager: PipelineLayoutsManager,
+    pub(super) shader_module: vk::ShaderModule,
+    pub(super) libraries: Option<Box<PipelineLibraries>>,
+    pub(super) pipeline_layouts_manager: PipelineLayoutsManager,
     // 每个槽位只发布一次最终管线，直到 GPU 空闲且预热结束后统一销毁。
     pipelines: [OnceLock<vk::Pipeline>; PipelineKey::COUNT],
     render_features: RenderFeatures,
@@ -66,7 +67,11 @@ impl PipelineStore {
         };
 
         let pipeline_layouts_manager = PipelineLayoutsManager::new(Arc::clone(&vulkan_device));
+        let libraries = render_features
+            .contains(RenderFeatures::GraphicsPipelineLibrary)
+            .then(|| Box::new(PipelineLibraries::new(Arc::clone(&vulkan_device))));
         Self {
+            libraries,
             vulkan_device,
             pipeline_cache: RwLock::new(pipeline_cache),
             last_cache_hash,
@@ -114,84 +119,6 @@ impl PipelineStore {
             unsafe { self.vulkan_device.destroy_pipeline(unused, None) };
         }
         Some(pipeline)
-    }
-
-    fn link_pipeline(&self, _key: PipelineKey, _flags: vk::PipelineCreateFlags) -> Result<vk::Pipeline, vk::Result> {
-        todo!("Graphics pipeline library linking")
-    }
-
-    fn compile_pipeline(&self, key: PipelineKey) -> vk::Pipeline {
-        let _span = tracing::info_span!("create_pipeline").entered();
-
-        let vertex_entry_point = CString::new(<&'static str>::from(key.vertex)).unwrap();
-        let fragment_entry_point = CString::new(<&'static str>::from(key.fragment)).unwrap();
-        let vert_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(self.shader_module)
-            .name(vertex_entry_point.as_c_str());
-        let frag_shader_stage_info = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(self.shader_module)
-            .name(fragment_entry_point.as_c_str());
-        let shader_stages = [vert_shader_stage_info, frag_shader_stage_info];
-
-        let vertex_input_info = key.vertex_input.state();
-        let input_assembly_info = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST)//虽然是动态状态但是还是需要指定,因为只允许动态同一种拓扑类别
-            ;
-        // 不用eds3的话仍然需要传入一个空结构体
-        let viewport_state_info = vk::PipelineViewportStateCreateInfo::default();
-        let rasterizer_info = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(false) //如果启用，超出近平面和远平面的部分会被夹紧到近平面和远平面上，而不是被丢弃。
-            .polygon_mode(vk::PolygonMode::FILL) //填充三角形,而不是只绘制边框或点
-            .line_width(1.0); //其他长度的线宽需要feature
-        //TODO 多重采样
-        let multisampling_info = vk::PipelineMultisampleStateCreateInfo::default()
-            .sample_shading_enable(false)
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-
-        //颜色混合
-        let color_blend_attachment = vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(
-                vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A,
-            )
-            .blend_enable(false);
-        let color_blend_attachments = [color_blend_attachment];
-        let color_blend_info = vk::PipelineColorBlendStateCreateInfo::default()
-            .logic_op_enable(false) //如果启用，使用逻辑位运算而不是混合
-            .attachments(&color_blend_attachments);
-        let mut pipeline_rendering_create_info =
-            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(key.color_formats.formats());
-
-        let dynamic_state_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[
-            vk::DynamicState::VIEWPORT_WITH_COUNT,
-            vk::DynamicState::SCISSOR_WITH_COUNT,
-            vk::DynamicState::PRIMITIVE_TOPOLOGY,
-            vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
-            vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
-            vk::DynamicState::CULL_MODE,
-            vk::DynamicState::FRONT_FACE,
-        ]);
-
-        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&shader_stages)
-            .vertex_input_state(&vertex_input_info)
-            .input_assembly_state(&input_assembly_info)
-            .viewport_state(&viewport_state_info)
-            .rasterization_state(&rasterizer_info)
-            .multisample_state(&multisampling_info)
-            .color_blend_state(&color_blend_info)
-            .dynamic_state(&dynamic_state_info)
-            .layout(self.pipeline_layouts_manager.pipeline_layout(key.descriptor_set_layouts))
-            .push_next(&mut pipeline_rendering_create_info);
-
-        // 读锁覆盖管线创建，避免与缓存导出并发。
-        let cache = self.pipeline_cache.read().unwrap();
-        unsafe {
-            self.vulkan_device
-                .create_graphics_pipelines(*cache, &[pipeline_info], None)
-                .expect("Failed to create a graphics pipeline")[0]
-        }
     }
 
     fn cache_hash(data: &[u8]) -> u64 {
@@ -244,6 +171,7 @@ impl Drop for PipelineStore {
                 unsafe { self.vulkan_device.destroy_pipeline(pipeline, None) };
             }
         }
+        drop(self.libraries.take());
         unsafe {
             self.vulkan_device.destroy_shader_module(self.shader_module, None);
             self.vulkan_device
@@ -261,6 +189,28 @@ async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: Opti
     let concurrency = cores.max(2) - 1; //给渲染线程留一个核
 
     let mut tasks = JoinSet::new();
+    if let Some(libraries) = &store.libraries {
+        for key in LibraryKey::all() {
+            if tasks.len() >= concurrency {
+                tasks.join_next().await.unwrap().expect("Pipeline library compilation failed");
+            }
+            if store.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            let task_store = Arc::clone(&store);
+            tasks.spawn_blocking(move || {
+                task_store.libraries.as_ref().unwrap().get_or_create(&task_store, key);
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.expect("Pipeline library compilation failed");
+        }
+        //如果关机上面会直接break,避免这里错误设置ready状态
+        if !store.shutting_down.load(Ordering::Acquire) {
+            libraries.ready.set(()).expect("Pipeline libraries already marked as ready");
+            tracing::info!("Graphics pipeline libraries are ready");
+        }
+    }
 
     //每创建多少条管线落一次盘
     let cache_flush_interval = cores * 8;
@@ -394,6 +344,13 @@ impl GraphicsShaderBackend for PipelineBackend {
                 .vulkan_device
                 .cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
         }
+    }
+
+    fn libraries_ready(&self) -> bool {
+        self.store
+            .libraries
+            .as_ref()
+            .is_none_or(|libraries| libraries.ready.get().is_some())
     }
 
     fn release_frame(&mut self, frame_index: usize) {
