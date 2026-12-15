@@ -11,7 +11,6 @@ use strum::IntoEnumIterator;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task;
 
-use super::super::Vertex;
 use super::{
     ColorFormatsId, GraphicsShaderBackend, PIPELINE_CACHE_PATH, PipelineDescriptorSetId, PipelineKey, PipelineLayoutsManager,
     RenderFeatures,
@@ -136,11 +135,7 @@ impl PipelineStore {
             .name(fragment_entry_point.as_c_str());
         let shader_stages = [vert_shader_stage_info, frag_shader_stage_info];
 
-        let binding_descriptions = [Vertex::binding_description()];
-        let attribute_descriptions = Vertex::attribute_descriptions();
-        let vertex_input_info = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&binding_descriptions)
-            .vertex_attribute_descriptions(&attribute_descriptions);
+        let vertex_input_info = key.vertex_input.state();
         let input_assembly_info = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST)//虽然是动态状态但是还是需要指定,因为只允许动态同一种拓扑类别
             ;

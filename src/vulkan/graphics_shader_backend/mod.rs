@@ -8,11 +8,28 @@ use strum::EnumCount;
 use strum_macros::{EnumCount, EnumIter, IntoStaticStr};
 mod pipeline_layouts_manager;
 
+use super::Vertex;
 use super::context::RenderFeatures;
 pub(super) use pipeline_layouts_manager::PipelineDescriptorSetId;
 use pipeline_layouts_manager::PipelineLayoutsManager;
 pub(super) use pipeline_layouts_manager::descriptor_pool_requirements;
 const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
+
+#[repr(usize)]
+#[derive(Clone, Copy, EnumCount, EnumIter)]
+pub(super) enum VertexInputId {
+    Mesh,
+}
+
+impl VertexInputId {
+    fn state(self) -> vk::PipelineVertexInputStateCreateInfo<'static> {
+        match self {
+            Self::Mesh => vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&Vertex::BINDINGS)
+                .vertex_attribute_descriptions(&Vertex::ATTRIBUTES),
+        }
+    }
+}
 
 #[allow(non_camel_case_types)]
 #[repr(usize)]
@@ -61,6 +78,7 @@ impl ColorFormatsId {
 }
 #[derive(Clone, Copy)]
 pub(super) struct PipelineKey {
+    pub(super) vertex_input: VertexInputId,
     pub(super) vertex: VertexShader,
     pub(super) fragment: FragmentShader,
     pub(super) descriptor_set_layouts: PipelineDescriptorSetId,
@@ -70,6 +88,7 @@ pub(super) struct PipelineKey {
 impl PipelineKey {
     pub(super) fn main(color_formats: ColorFormatsId) -> Self {
         Self {
+            vertex_input: VertexInputId::Mesh,
             vertex: VertexShader::vertMain,
             fragment: match color_formats {
                 ColorFormatsId::Rgba16Float => FragmentShader::fragMain,
@@ -81,14 +100,18 @@ impl PipelineKey {
         }
     }
 
-    /// 四个维度拍平后的槽位总数，维度顺序：[vertex][fragment][descriptor_set_layouts][color_formats]
-    const COUNT: usize = VertexShader::COUNT * FragmentShader::COUNT * PipelineDescriptorSetId::COUNT * ColorFormatsId::COUNT;
+    /// 五个维度拍平后的槽位总数，维度顺序：[vertex_input][vertex][fragment][descriptor_set_layouts][color_formats]
+    const COUNT: usize = VertexInputId::COUNT
+        * VertexShader::COUNT
+        * FragmentShader::COUNT
+        * PipelineDescriptorSetId::COUNT
+        * ColorFormatsId::COUNT;
 }
 
 impl From<PipelineKey> for usize {
     /// 拍平下标，顺序与 `PipelineKey::COUNT` 一致；这是唯一的下标计算入口，避免手写维度顺序时写错
     fn from(key: PipelineKey) -> usize {
-        let index = key.vertex as usize;
+        let index = key.vertex_input as usize * VertexShader::COUNT + key.vertex as usize;
         let index = index * FragmentShader::COUNT + key.fragment as usize;
         let index = index * PipelineDescriptorSetId::COUNT + key.descriptor_set_layouts as usize;
         index * ColorFormatsId::COUNT + key.color_formats as usize
