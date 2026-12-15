@@ -66,7 +66,7 @@ async fn main() {
     info!("Primary display: {}", display_name);
     let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
     let _display_modes = display.get_fullscreen_modes().unwrap();
-    sdl_context.mouse().set_relative_mouse_mode(&window, true);
+    // sdl_context.mouse().set_relative_mouse_mode(&window, true);
     let mut event_pump = sdl_context.event_pump().unwrap();
     let (window_tx, window_rx) = watch::channel(WindowState::from_window(&window));
     EVENT_LOOP_RUNNING.store(true, Ordering::Release);
