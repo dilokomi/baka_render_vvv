@@ -32,7 +32,7 @@ struct PipelineStore {
     pipeline_layouts_manager: PipelineLayoutsManager,
     // 每个槽位只发布一次最终管线，直到 GPU 空闲且预热结束后统一销毁。
     pipelines: [OnceLock<vk::Pipeline>; PipelineKey::COUNT],
-    gpl: bool,
+    render_features: RenderFeatures,
     occupied_slot_count: AtomicUsize, // 已占用的槽位数，包含编译中的管线
 
     /// 置位后不再分配新的编译任务
@@ -40,7 +40,7 @@ struct PipelineStore {
 }
 
 impl PipelineStore {
-    fn new(vulkan_device: Arc<ash::Device>, gpl: bool) -> Self {
+    fn new(vulkan_device: Arc<ash::Device>, render_features: RenderFeatures) -> Self {
         let initial_data = fs::read(PIPELINE_CACHE_PATH).ok();
         let last_cache_hash = AtomicU64::new(initial_data.as_deref().map_or(0, Self::cache_hash));
         let pipeline_cache = unsafe {
@@ -73,7 +73,7 @@ impl PipelineStore {
             last_cache_hash,
             shader_module,
             pipeline_layouts_manager,
-            gpl,
+            render_features,
             pipelines: [const { OnceLock::new() }; PipelineKey::COUNT],
             occupied_slot_count: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
@@ -85,7 +85,7 @@ impl PipelineStore {
         // get_or_init保证只执行一次(其他会阻塞)
         *self.pipelines[index].get_or_init(|| {
             self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
-            if !self.gpl {
+            if !self.render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
                 self.compile_pipeline(key)
             } else {
                 self.link_pipeline(key, vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT)
@@ -332,7 +332,7 @@ impl PipelineBackend {
         } else {
             Box::default()
         };
-        let store = Arc::new(PipelineStore::new(vulkan_device, gpl));
+        let store = Arc::new(PipelineStore::new(vulkan_device, render_features));
         let dispatcher = tokio::spawn(run_prewarm_dispatcher(Arc::clone(&store), priority_rx));
         Self {
             store,
@@ -381,7 +381,7 @@ impl PipelineBackend {
             last_used_frame_index: frame_index,
         });
         self.fast_link_count += 1;
-        let _ = self.priority_tx.as_ref().expect("Fast Link requires GPL").send(key);
+        let _ = self.priority_tx.as_ref().expect("Fast Link requires Graphics pipeline libraries").send(key);
         handle
     }
 }
