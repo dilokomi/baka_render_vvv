@@ -3,6 +3,8 @@ use std::sync::Arc;
 use ash::vk;
 
 mod pipeline;
+mod pipeline_creation;
+mod pipeline_state;
 use pipeline::PipelineBackend;
 use strum::EnumCount;
 use strum_macros::{EnumCount, EnumIter, IntoStaticStr};
@@ -123,6 +125,7 @@ pub(super) trait GraphicsShaderBackend {
     fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout];
     fn bind_pipeline(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: usize);
 
+    fn libraries_ready(&self) -> bool;
     fn release_frame(&mut self, frame_index: usize);
     fn request_shutdown(&self);
 }
