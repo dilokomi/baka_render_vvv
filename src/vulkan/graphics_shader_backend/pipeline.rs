@@ -325,9 +325,9 @@ pub(super) struct PipelineBackend {
 
 impl PipelineBackend {
     pub(super) fn new(vulkan_device: Arc<ash::Device>, render_features: RenderFeatures) -> Self {
-        let gpl = render_features.contains(RenderFeatures::GraphicsPipelineLibrary);
-        let (priority_tx, priority_rx) = gpl.then(mpsc::unbounded_channel).unzip();
-        let fast_links = if gpl {
+        let fast_linking = render_features.contains(RenderFeatures::GraphicsPipelineLibraryFastLinking);
+        let (priority_tx, priority_rx) = fast_linking.then(mpsc::unbounded_channel).unzip();
+        let fast_links = if fast_linking {
             std::iter::repeat_with(|| None).take(PipelineKey::COUNT).collect()
         } else {
             Box::default()
@@ -381,7 +381,11 @@ impl PipelineBackend {
             last_used_frame_index: frame_index,
         });
         self.fast_link_count += 1;
-        let _ = self.priority_tx.as_ref().expect("Fast Link requires Graphics pipeline libraries").send(key);
+        let _ = self
+            .priority_tx
+            .as_ref()
+            .expect("Fast Link requires Graphics pipeline libraries")
+            .send(key);
         handle
     }
 }
