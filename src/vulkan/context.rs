@@ -338,7 +338,8 @@ impl VulkanContext {
         let mut enabled_features_1_2 = vk::PhysicalDeviceVulkan12Features::default();
         let mut enabled_features_1_3 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
-            .synchronization2(true);
+            .synchronization2(true)
+            .pipeline_creation_cache_control(true);
 
         let mut enabled_features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut enabled_features_1_1)

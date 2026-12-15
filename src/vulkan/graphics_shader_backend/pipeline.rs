@@ -32,6 +32,7 @@ struct PipelineStore {
     pipeline_layouts_manager: PipelineLayoutsManager,
     // 每个槽位只发布一次最终管线，直到 GPU 空闲且预热结束后统一销毁。
     pipelines: [OnceLock<vk::Pipeline>; PipelineKey::COUNT],
+    gpl: bool,
     occupied_slot_count: AtomicUsize, // 已占用的槽位数，包含编译中的管线
 
     /// 置位后不再分配新的编译任务
@@ -39,7 +40,7 @@ struct PipelineStore {
 }
 
 impl PipelineStore {
-    fn new(vulkan_device: Arc<ash::Device>) -> Self {
+    fn new(vulkan_device: Arc<ash::Device>, gpl: bool) -> Self {
         let initial_data = fs::read(PIPELINE_CACHE_PATH).ok();
         let last_cache_hash = AtomicU64::new(initial_data.as_deref().map_or(0, Self::cache_hash));
         let pipeline_cache = unsafe {
@@ -72,6 +73,7 @@ impl PipelineStore {
             last_cache_hash,
             shader_module,
             pipeline_layouts_manager,
+            gpl,
             pipelines: [const { OnceLock::new() }; PipelineKey::COUNT],
             occupied_slot_count: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
@@ -83,8 +85,40 @@ impl PipelineStore {
         // get_or_init保证只执行一次(其他会阻塞)
         *self.pipelines[index].get_or_init(|| {
             self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
-            self.compile_pipeline(key)
+            if !self.gpl {
+                self.compile_pipeline(key)
+            } else {
+                self.link_pipeline(key, vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT)
+                    .expect("Failed to link an optimized pipeline")
+            }
         })
+    }
+
+    fn try_optimized_link(&self, key: PipelineKey) -> Option<vk::Pipeline> {
+        let flags =
+            vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+        let handle = match self.link_pipeline(key, flags) {
+            Ok(handle) => handle,
+            Err(vk::Result::PIPELINE_COMPILE_REQUIRED) => return None,
+            Err(err) => panic!("Failed to link an optimized pipeline: {err:?}"),
+        };
+
+        // 前后台同时对同一槽位调用 get_or_init() 时，前台会阻塞到后台发布完成。
+        // 因为共用缓存且前台已成功链接，预计等待时间应当非常短
+        let mut candidate = Some(handle);
+        let pipeline = *self.pipelines[usize::from(key)].get_or_init(|| {
+            self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
+            candidate.take().unwrap()
+        });
+        // 前台和后台同时创建了管线,销毁一个
+        if let Some(unused) = candidate {
+            unsafe { self.vulkan_device.destroy_pipeline(unused, None) };
+        }
+        Some(pipeline)
+    }
+
+    fn link_pipeline(&self, _key: PipelineKey, _flags: vk::PipelineCreateFlags) -> Result<vk::Pipeline, vk::Result> {
+        todo!("Graphics pipeline library linking")
     }
 
     fn compile_pipeline(&self, key: PipelineKey) -> vk::Pipeline {
@@ -298,7 +332,7 @@ impl PipelineBackend {
         } else {
             Box::default()
         };
-        let store = Arc::new(PipelineStore::new(vulkan_device));
+        let store = Arc::new(PipelineStore::new(vulkan_device, gpl));
         let dispatcher = tokio::spawn(run_prewarm_dispatcher(Arc::clone(&store), priority_rx));
         Self {
             store,
@@ -314,12 +348,21 @@ impl PipelineBackend {
         if let Some(&handle) = self.store.pipelines[index].get() {
             return handle;
         }
+        //这里判断的是数组长度,初始全都是None不是空数组
+        //销毁时清空
         if !self.fast_links.is_empty() {
             if let Some(fast_link) = self.fast_links[index].as_mut() {
                 fast_link.last_used_frame_index = frame_index;
                 return fast_link.handle;
             }
-            // GPL 接入后在此创建 Fast Link，再调用 register_fast_link。
+            if let Some(handle) = self.store.try_optimized_link(key) {
+                return handle;
+            }
+            let handle = self
+                .store
+                .link_pipeline(key, vk::PipelineCreateFlags::empty())
+                .expect("Failed to create a fast-linked pipeline");
+            return self.register_fast_link(key, handle, frame_index);
         }
         self.store.get_or_create_final_pipeline(key)
     }
