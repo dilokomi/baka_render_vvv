@@ -1,4 +1,4 @@
-use super::render::RenderFeatures;
+use super::context::{RenderFeatures, VulkanContext};
 use crate::window_state::WindowState;
 use ash::vk;
 use std::{sync::Arc, time};
@@ -20,19 +20,13 @@ pub(super) struct Swapchain {
 }
 
 impl Swapchain {
-    pub(super) fn new(
-        instance: &ash::Instance,
-        vulkan_device: Arc<ash::Device>,
-        physical_device: vk::PhysicalDevice,
-        surface_loader: &ash::khr::surface::Instance,
-        surface: vk::SurfaceKHR,
-        window: &WindowState,
-        features: &RenderFeatures,
-    ) -> Self {
-        let loader = ash::khr::swapchain::Device::new(instance, &vulkan_device);
-        let hdr_metadata_loader = features
+    pub(super) fn new(context: &VulkanContext, window: &WindowState) -> Self {
+        let vulkan_device = Arc::clone(&context.vulkan_device);
+        let loader = ash::khr::swapchain::Device::new(&context.vulkan_instance, &vulkan_device);
+        let hdr_metadata_loader = context
+            .render_features
             .contains(RenderFeatures::HDRMetadata)
-            .then(|| ash::ext::hdr_metadata::Device::new(instance, &vulkan_device));
+            .then(|| ash::ext::hdr_metadata::Device::new(&context.vulkan_instance, &vulkan_device));
         // 初始化和重建共用一条路径。窗口在初始化期间最小化时，延迟创建首条交换链。
         let mut swapchain = Self {
             vulkan_device,
@@ -47,18 +41,15 @@ impl Swapchain {
             image_views: Vec::new(),
             render_finished_semaphores: Vec::new(),
         };
-        swapchain.recreate(physical_device, surface_loader, surface, window, features);
+        swapchain.recreate(context, window);
         swapchain
     }
 
-    pub(super) fn recreate(
-        &mut self,
-        physical_device: vk::PhysicalDevice,
-        surface_loader: &ash::khr::surface::Instance,
-        surface: vk::SurfaceKHR,
-        window: &WindowState,
-        features: &RenderFeatures,
-    ) {
+    pub(super) fn recreate(&mut self, context: &VulkanContext, window: &WindowState) {
+        let physical_device = context.vulkan_physical_device;
+        let surface_loader = &context.surface_loader;
+        let surface = context.vulkan_surface;
+        let features = &context.render_features;
         let capabilities = unsafe {
             surface_loader
                 .get_physical_device_surface_capabilities(physical_device, surface)
@@ -106,7 +97,7 @@ impl Swapchain {
         }
 
         if !first {
-            self.destroy();
+            self.release_resources();
         }
         self.handle = handle;
         self.format = format;
@@ -139,7 +130,7 @@ impl Swapchain {
     }
 
     // 调用前等待设备空闲，调用后才能销毁 surface 和 device。
-    pub(super) fn destroy(&mut self) {
+    fn release_resources(&mut self) {
         //把self.handle取出并置为null，避免重复销毁
         let handle = std::mem::take(&mut self.handle);
         if handle == vk::SwapchainKHR::null() {
@@ -391,5 +382,11 @@ impl Swapchain {
                 }
             })
             .collect()
+    }
+}
+
+impl Drop for Swapchain {
+    fn drop(&mut self) {
+        self.release_resources();
     }
 }
