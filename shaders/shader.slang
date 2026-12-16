@@ -26,8 +26,7 @@ VertexOutput vertMain(VSInput input) {
 [shader("fragment")]
 float4 fragMain(VertexOutput inVert) : SV_Target
 {
-    float3 color = inVert.color;
-    return float4(color, 1.0);
+    return float4(inVert.color, 1.0);
 }
 
 //Khronos PBR Neutral 色调映射
@@ -52,12 +51,12 @@ float3 toneMapPbrNeutral(float3 color) {
         return color;
     }
 
-    float d = 1.0 - startCompression;
+    static const float d = 1.0 - startCompression;
     float newPeak = 1.0 - d * d / (peak + d - startCompression);
     color *= newPeak / peak;
 
     float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
-    return lerp(color, float3(newPeak, newPeak, newPeak), g);
+    return lerp(color, newPeak.xxx, g);
 }
 
 [shader("fragment")]
@@ -67,7 +66,7 @@ float4 fragMainSRGB(VertexOutput inVert) : SV_Target
     return float4(toneMapPbrNeutral(color), 1.0);
 }
 
-// UNORM 附件不会自动做 sRGB 编码。逐通道转换线性 RGB，保留 alpha。
+// UNORM 附件不会自动做 sRGB 编码。逐通道转换线性 RGB
 float linearToSrgb(float value)
 {
     return value <= 0.0031308

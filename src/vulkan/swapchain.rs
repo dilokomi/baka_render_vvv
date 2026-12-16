@@ -49,7 +49,7 @@ impl Swapchain {
         let physical_device = context.vulkan_physical_device;
         let surface_loader = &context.surface_loader;
         let surface = context.vulkan_surface;
-        let features = &context.render_features;
+        let features = context.render_features;
         let capabilities = unsafe {
             surface_loader
                 .get_physical_device_surface_capabilities(physical_device, surface)
@@ -67,16 +67,16 @@ impl Swapchain {
         // NVIDIA 在 Wayland 上查询格式和创建交换链时都会协商色彩管理。
         // 避免 SDL 在另一线程同时分发事件，导致驱动丢失色彩能力通知。
         let create = || {
-            let format = Self::choose_swapchain_format(physical_device, surface_loader, &surface, features, window);
-            let present_mode = Self::choose_swapchain_present_mode(physical_device, surface_loader, &surface);
+            let format = Self::choose_swapchain_format(physical_device, surface_loader, surface, features, window);
+            let present_mode = Self::choose_swapchain_present_mode(physical_device, surface_loader, surface);
             // 先把旧句柄交给驱动复用资源，新交换链创建成功后再释放旧资源。
             let handle = Self::create_swapchain(
-                &surface,
+                surface,
                 &self.loader,
                 &capabilities,
-                &format,
-                &extent,
-                &present_mode,
+                format,
+                extent,
+                present_mode,
                 self.handle,
             );
             (handle, format, present_mode)
@@ -104,7 +104,7 @@ impl Swapchain {
         self.extent = extent;
         self.present_mode = present_mode;
         if self.format.color_space == vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT {
-            Self::set_hdr_metadata(&self.hdr_metadata_loader, self.handle);
+            self.set_hdr_metadata();
         }
         self.create_image_resources();
         self.needs_recreation = false;
@@ -157,21 +157,21 @@ impl Swapchain {
                     .device_mask(1),
             )
         };
-        let image_index = match acquire_result {
-            Ok((index, false)) => index as usize,
-            Ok((index, true)) => {
-                info!("acquire_next_image: the swapchain is suboptimal. It will be recreated before the next frame.");
-                self.needs_recreation = true; //不要在这里直接重建
-                index as usize
+        match acquire_result {
+            Ok((index, suboptimal)) => {
+                if suboptimal {
+                    info!("acquire_next_image: the swapchain is suboptimal. It will be recreated before the next frame.");
+                    self.needs_recreation = true;
+                }
+                Ok(index as usize)
             }
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            Err(e @ vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 info!("acquire_next_image: the swapchain is out of date. Recreating it...");
                 self.needs_recreation = true;
-                return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
+                Err(e)
             }
-            Err(e) => return Err(e),
-        };
-        Ok(image_index)
+            Err(e) => Err(e),
+        }
     }
 
     pub(super) fn present(&mut self, queue: vk::Queue, image_index: usize) {
@@ -196,8 +196,8 @@ impl Swapchain {
     fn choose_swapchain_format(
         physical_device: vk::PhysicalDevice,
         surface_loader: &ash::khr::surface::Instance,
-        surface: &vk::SurfaceKHR,
-        render_features: &RenderFeatures,
+        surface: vk::SurfaceKHR,
+        render_features: RenderFeatures,
         window: &WindowState,
     ) -> vk::SurfaceFormatKHR {
         let _span = tracing::info_span!("get swapchain formats").entered();
@@ -207,7 +207,7 @@ impl Swapchain {
          */
         let formats = unsafe {
             surface_loader
-                .get_physical_device_surface_formats(physical_device, *surface)
+                .get_physical_device_surface_formats(physical_device, surface)
                 .unwrap()
         };
         //EXTENDED_SRGB_LINEAR 依赖 VK_EXT_swapchain_colorspace,未启用时不去查询
@@ -261,12 +261,12 @@ impl Swapchain {
     fn choose_swapchain_present_mode(
         physical_device: vk::PhysicalDevice,
         surface_loader: &ash::khr::surface::Instance,
-        surface: &vk::SurfaceKHR,
+        surface: vk::SurfaceKHR,
     ) -> vk::PresentModeKHR {
         let _span = tracing::info_span!("choose a swapchain present mode").entered();
         let available_present_modes = unsafe {
             surface_loader
-                .get_physical_device_surface_present_modes(physical_device, *surface)
+                .get_physical_device_surface_present_modes(physical_device, surface)
                 .unwrap()
         };
         if available_present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
@@ -275,17 +275,17 @@ impl Swapchain {
         vk::PresentModeKHR::FIFO
     }
     fn create_swapchain(
-        surface: &vk::SurfaceKHR,
+        surface: vk::SurfaceKHR,
         swapchain_loader: &ash::khr::swapchain::Device,
         swapchain_capabilities: &vk::SurfaceCapabilitiesKHR,
-        swapchain_format: &vk::SurfaceFormatKHR,
-        swapchain_extent: &vk::Extent2D,
-        swapchain_present_mode: &vk::PresentModeKHR,
+        swapchain_format: vk::SurfaceFormatKHR,
+        swapchain_extent: vk::Extent2D,
+        swapchain_present_mode: vk::PresentModeKHR,
         old_swapchain: vk::SwapchainKHR, //重建时传旧交换链,让驱动复用资源;首次创建传null
     ) -> vk::SwapchainKHR {
         let _span = tracing::info_span!("create a swapchain").entered();
 
-        let preferred_image_count = if swapchain_present_mode == &vk::PresentModeKHR::MAILBOX {
+        let preferred_image_count = if swapchain_present_mode == vk::PresentModeKHR::MAILBOX {
             3
         } else {
             2
@@ -296,7 +296,6 @@ impl Swapchain {
             preferred_image_count.max(swapchain_capabilities.min_image_count)
         };
         let image_sharing_mode = vk::SharingMode::EXCLUSIVE;
-        let queue_family_indices = []; //EXCLUSIVE模式这里传入空列表
 
         //vulkan只保证至少存在其中一个
         //保证着色器输出alpha 1.0这里就没有区别
@@ -311,18 +310,17 @@ impl Swapchain {
         .find(|&alpha| swapchain_capabilities.supported_composite_alpha.contains(alpha))
         .expect("No supported composite alpha mode found");
         let swapchain_create_info = vk::SwapchainCreateInfoKHR::default()
-            .surface(*surface)
+            .surface(surface)
             .min_image_count(image_count)
             .image_format(swapchain_format.format)
             .image_color_space(swapchain_format.color_space)
-            .image_extent(*swapchain_extent)
+            .image_extent(swapchain_extent)
             .image_array_layers(1) //vr需要2
             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-            .queue_family_indices(&queue_family_indices) //作为颜色附件,允许绘制像素点.离屏渲染需要把这里改成TransferDst
             .image_sharing_mode(image_sharing_mode) //独占模式,只有一个队列族可以访问.多队列族需要改成CONCURRENT
             .pre_transform(swapchain_capabilities.current_transform) //使用当前的预变换(屏幕旋转)
             .composite_alpha(composite_alpha) //窗口不透明,需要透明改成别的
-            .present_mode(*swapchain_present_mode)
+            .present_mode(swapchain_present_mode)
             .old_swapchain(old_swapchain)
             .clipped(true); //裁剪掉,不渲染看不见的区域
         unsafe {
@@ -331,8 +329,8 @@ impl Swapchain {
                 .expect("Failed to create a swapchain")
         }
     }
-    fn set_hdr_metadata(loader: &Option<ash::ext::hdr_metadata::Device>, swapchain: vk::SwapchainKHR) {
-        let Some(loader) = loader else {
+    fn set_hdr_metadata(&self) {
+        let Some(loader) = &self.hdr_metadata_loader else {
             return;
         };
         let metadata = vk::HdrMetadataEXT::default()
@@ -356,7 +354,7 @@ impl Swapchain {
             // .max_frame_average_light_level(400.0)
             ;
         unsafe {
-            loader.set_hdr_metadata(&[swapchain], &[metadata]);
+            loader.set_hdr_metadata(&[self.handle], &[metadata]);
         }
     }
     fn create_image_views(&self) -> Vec<vk::ImageView> {

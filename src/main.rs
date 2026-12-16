@@ -36,8 +36,8 @@ fn with_main_window<R>(f: impl FnOnce(&Window) -> R) -> R {
 static EVENT_LOOP_RUNNING: AtomicBool = AtomicBool::new(false); //运行之前是false
 #[tokio::main]
 async fn main() {
-    File::create("app.log").unwrap();
-    let log_file = File::options().append(true).open("app.log").unwrap();
+    let log_file = File::options().create(true).append(true).open("app.log").unwrap();
+    log_file.set_len(0).expect("Failed to clear app.log");
     let stdout_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stdout);
     let file_layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(log_file);
     tracing_subscriber::registry().with(stdout_layer).with(file_layer).init();
@@ -62,7 +62,7 @@ async fn main() {
     info!("Number of displays: {}", displays.len());
     //TODO 多显示器
     let display = displays.first().unwrap();
-    let display_name = display.get_name().unwrap_or("Unknown Display".to_string());
+    let display_name = display.get_name().unwrap_or_else(|_| "Unknown Display".into());
     info!("Primary display: {}", display_name);
     let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
     let _display_modes = display.get_fullscreen_modes().unwrap();

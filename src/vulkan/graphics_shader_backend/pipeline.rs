@@ -78,7 +78,7 @@ impl PipelineStore {
             shader_module,
             pipeline_layouts_manager,
             render_features,
-            pipelines: [const { OnceLock::new() }; PipelineKey::COUNT],
+            pipelines: std::array::from_fn(|_| OnceLock::new()),
             occupied_slot_count: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
         }
@@ -90,11 +90,11 @@ impl PipelineStore {
         *self.pipelines[index].get_or_init(|| {
             self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
             if !self.render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
-                self.compile_pipeline(key)
-            } else {
-                self.link_pipeline(key, vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT)
-                    .expect("Failed to link an optimized pipeline")
+                return self.compile_pipeline(key);
             }
+
+            self.link_pipeline(key, vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT)
+                .expect("Failed to link an optimized pipeline")
         })
     }
 
@@ -109,14 +109,15 @@ impl PipelineStore {
 
         // 前后台同时对同一槽位调用 get_or_init() 时，前台会阻塞到后台发布完成。
         // 因为共用缓存且前台已成功链接，预计等待时间应当非常短
-        let mut candidate = Some(handle);
+        let mut published = false;
         let pipeline = *self.pipelines[usize::from(key)].get_or_init(|| {
             self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
-            candidate.take().unwrap()
+            published = true;
+            handle
         });
         // 前台和后台同时创建了管线,销毁一个
-        if let Some(unused) = candidate {
-            unsafe { self.vulkan_device.destroy_pipeline(unused, None) };
+        if !published {
+            unsafe { self.vulkan_device.destroy_pipeline(handle, None) };
         }
         Some(pipeline)
     }
@@ -142,7 +143,6 @@ impl PipelineStore {
         //使用进程ID作为临时文件名的一部分,避免多个实例同时写入时冲突
         //根本就不应该支持多实例
         let tmp_path = format!("{PIPELINE_CACHE_PATH}.{}.tmp", std::process::id());
-        fs::remove_file(&tmp_path).ok(); // 忽略错误,确保临时文件不存在
         let result: std::io::Result<()> = (|| {
             let mut file = fs::File::create(&tmp_path)?;
             file.write_all(&cache_data)?;
@@ -185,7 +185,7 @@ async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: Opti
     let mut keys = PipelineStore::all_pipeline_keys();
 
     //cpu 核心数与并发上限只在调度任务启动时算一次
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let cores = std::thread::available_parallelism().map_or(4, usize::from);
     let concurrency = cores.max(2) - 1; //给渲染线程留一个核
 
     let mut tasks = JoinSet::new();
@@ -290,21 +290,21 @@ impl PipelineBackend {
         }
         //这里判断的是数组长度,初始全都是None不是空数组
         //销毁时清空
-        if !self.fast_links.is_empty() {
-            if let Some(fast_link) = self.fast_links[index].as_mut() {
-                fast_link.last_used_frame_index = frame_index;
-                return fast_link.handle;
-            }
-            if let Some(handle) = self.store.try_optimized_link(key) {
-                return handle;
-            }
-            let handle = self
-                .store
-                .link_pipeline(key, vk::PipelineCreateFlags::empty())
-                .expect("Failed to create a fast-linked pipeline");
-            return self.register_fast_link(key, handle, frame_index);
+        if self.fast_links.is_empty() {
+            return self.store.get_or_create_final_pipeline(key);
         }
-        self.store.get_or_create_final_pipeline(key)
+        if let Some(fast_link) = &mut self.fast_links[index] {
+            fast_link.last_used_frame_index = frame_index;
+            return fast_link.handle;
+        }
+        if let Some(handle) = self.store.try_optimized_link(key) {
+            return handle;
+        }
+        let handle = self
+            .store
+            .link_pipeline(key, vk::PipelineCreateFlags::empty())
+            .expect("Failed to create a fast-linked pipeline");
+        self.register_fast_link(key, handle, frame_index)
     }
 
     fn register_fast_link(&mut self, key: PipelineKey, handle: vk::Pipeline, frame_index: usize) -> vk::Pipeline {

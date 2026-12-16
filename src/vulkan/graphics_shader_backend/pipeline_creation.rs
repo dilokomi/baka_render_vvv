@@ -1,5 +1,4 @@
 use ash::vk::{self, GraphicsPipelineLibraryFlagsEXT as Parts};
-use std::ffi::CString;
 use std::sync::{Arc, OnceLock};
 use strum::{EnumCount, IntoEnumIterator};
 
@@ -54,10 +53,10 @@ impl PipelineLibraries {
     pub(super) fn new(device: Arc<ash::Device>) -> Self {
         Self {
             device,
-            vertex_input: [const { OnceLock::new() }; VertexInputId::COUNT],
-            pre_rasterization: [const { [const { OnceLock::new() }; PipelineDescriptorSetId::COUNT] }; VertexShader::COUNT],
-            fragment_shader: [const { [const { OnceLock::new() }; PipelineDescriptorSetId::COUNT] }; FragmentShader::COUNT],
-            fragment_output: [const { OnceLock::new() }; ColorFormatsId::COUNT],
+            vertex_input: std::array::from_fn(|_| OnceLock::new()),
+            pre_rasterization: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
+            fragment_shader: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
+            fragment_output: std::array::from_fn(|_| OnceLock::new()),
             ready: OnceLock::new(),
         }
     }
@@ -110,11 +109,9 @@ impl PipelineStore {
     pub(super) fn compile_pipeline(&self, key: PipelineKey) -> vk::Pipeline {
         let _span = tracing::info_span!("create_pipeline").entered();
 
-        let vertex_entry_point = CString::new(<&'static str>::from(key.vertex)).unwrap();
-        let fragment_entry_point = CString::new(<&'static str>::from(key.fragment)).unwrap();
         let shader_stages = [
-            state::shader_stage(self.shader_module, vk::ShaderStageFlags::VERTEX, &vertex_entry_point),
-            state::shader_stage(self.shader_module, vk::ShaderStageFlags::FRAGMENT, &fragment_entry_point),
+            state::shader_stage(self.shader_module, vk::ShaderStageFlags::VERTEX, key.vertex.entry_point()),
+            state::shader_stage(self.shader_module, vk::ShaderStageFlags::FRAGMENT, key.fragment.entry_point()),
         ];
         let vertex_input_info = key.vertex_input.state();
         let input_assembly_info = state::input_assembly();
@@ -171,8 +168,11 @@ impl PipelineStore {
     }
 
     fn create_pre_rasterization(&self, shader: VertexShader, layout: PipelineDescriptorSetId) -> vk::Pipeline {
-        let name = CString::new(<&'static str>::from(shader)).unwrap();
-        let stages = [state::shader_stage(self.shader_module, vk::ShaderStageFlags::VERTEX, &name)];
+        let stages = [state::shader_stage(
+            self.shader_module,
+            vk::ShaderStageFlags::VERTEX,
+            shader.entry_point(),
+        )];
         let viewport = vk::PipelineViewportStateCreateInfo::default();
         let rasterization = state::rasterization();
         let dynamic = state::pre_rasterization_dynamic_states();
@@ -188,8 +188,11 @@ impl PipelineStore {
     }
 
     fn create_fragment_shader(&self, shader: FragmentShader, layout: PipelineDescriptorSetId) -> vk::Pipeline {
-        let name = CString::new(<&'static str>::from(shader)).unwrap();
-        let stages = [state::shader_stage(self.shader_module, vk::ShaderStageFlags::FRAGMENT, &name)];
+        let stages = [state::shader_stage(
+            self.shader_module,
+            vk::ShaderStageFlags::FRAGMENT,
+            shader.entry_point(),
+        )];
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
         let multisample = state::multisample();
         let mut rendering = vk::PipelineRenderingCreateInfo::default();

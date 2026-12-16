@@ -48,13 +48,15 @@ impl WindowState {
     }
 }
 
+const MAX_PRESSED_KEYS: usize = 16;
+
 // 持续按键状态跨帧保留，相对鼠标位移在每次采样后清零。
 #[derive(Clone, Copy)]
 pub(super) struct FrameInput {
     pub(super) mouse_delta: (f32, f32),
     //人类只有10个手指,多一点考虑到可能一个手指按下两个按键
     //用栈上数组而不是Vec避免每一帧都堆分配
-    keys: [Keycode; 16],
+    keys: [Keycode; MAX_PRESSED_KEYS],
     key_count: usize,
 }
 
@@ -62,7 +64,7 @@ impl Default for FrameInput {
     fn default() -> Self {
         Self {
             mouse_delta: (0.0, 0.0),
-            keys: [Keycode::Unknown; 16],
+            keys: [Keycode::Unknown; MAX_PRESSED_KEYS],
             key_count: 0,
         }
     }
