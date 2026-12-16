@@ -34,37 +34,35 @@ impl VertexInputId {
     }
 }
 
-#[repr(usize)]
-#[derive(Clone, Copy, EnumCount, EnumIter)]
-pub(super) enum VertexShader {
-    VertMain,
-}
+// 枚举成员与 Slang 入口同名，编译期生成以 NUL 结尾的静态 C 字符串。
+macro_rules! shader_entries {
+    ($name:ident { $($entry:ident),+ $(,)? }) => {
+        #[allow(non_camel_case_types)]
+        #[repr(usize)]
+        #[derive(Clone, Copy, EnumCount, EnumIter)]
+        pub(super) enum $name { $($entry),+ }
 
-impl VertexShader {
-    const fn entry_point(self) -> &'static CStr {
-        match self {
-            Self::VertMain => c"vertMain",
+        impl $name {
+            const fn entry_point(self) -> &'static CStr {
+                match self {
+                    $(Self::$entry => const {
+                        match CStr::from_bytes_with_nul(concat!(stringify!($entry), "\0").as_bytes()) {
+                            Ok(name) => name,
+                            Err(_) => panic!("Invalid shader entry point"),
+                        }
+                    }),+
+                }
+            }
         }
-    }
+    };
 }
 
-#[repr(usize)]
-#[derive(Clone, Copy, EnumCount, EnumIter)]
-pub(super) enum FragmentShader {
-    FragMain,
-    FragMainSrgb,
-    FragMainSrgbUnorm,
-}
-
-impl FragmentShader {
-    const fn entry_point(self) -> &'static CStr {
-        match self {
-            Self::FragMain => c"fragMain",
-            Self::FragMainSrgb => c"fragMainSRGB",
-            Self::FragMainSrgbUnorm => c"fragMainSRGBUnorm",
-        }
-    }
-}
+shader_entries!(VertexShader { vertMain });
+shader_entries!(FragmentShader {
+    fragMain,
+    fragMainSRGB,
+    fragMainSRGBUnorm
+});
 
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, EnumIter)]
@@ -110,11 +108,11 @@ impl PipelineKey {
     pub(super) fn main(color_formats: ColorFormatsId) -> Self {
         Self {
             vertex_input: VertexInputId::Mesh,
-            vertex: VertexShader::VertMain,
+            vertex: VertexShader::vertMain,
             fragment: match color_formats {
-                ColorFormatsId::Rgba16Float => FragmentShader::FragMain,
-                ColorFormatsId::Bgra8Srgb | ColorFormatsId::Rgba8Srgb => FragmentShader::FragMainSrgb,
-                ColorFormatsId::Bgra8Unorm | ColorFormatsId::Rgba8Unorm => FragmentShader::FragMainSrgbUnorm,
+                ColorFormatsId::Rgba16Float => FragmentShader::fragMain,
+                ColorFormatsId::Bgra8Srgb | ColorFormatsId::Rgba8Srgb => FragmentShader::fragMainSRGB,
+                ColorFormatsId::Bgra8Unorm | ColorFormatsId::Rgba8Unorm => FragmentShader::fragMainSRGBUnorm,
             },
             descriptor_set_layouts: PipelineDescriptorSetId::Mesh,
             color_formats,
