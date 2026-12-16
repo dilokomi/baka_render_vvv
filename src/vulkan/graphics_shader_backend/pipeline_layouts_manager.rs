@@ -1,10 +1,9 @@
+use crate::vulkan::context::DeviceContext;
 use std::sync::Arc;
 
 use ash::vk;
 use strum::{EnumCount, IntoEnumIterator};
 use strum_macros::{EnumCount, EnumIter};
-
-use crate::vulkan::render::MAX_FRAMES_IN_FLIGHT;
 
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, EnumIter)]
@@ -43,26 +42,33 @@ impl PipelineDescriptorSetId {
     }
 }
 
-pub(in crate::vulkan) fn descriptor_pool_requirements() -> (u32, Vec<vk::DescriptorPoolSize>) {
-    pool_requirements_for_layouts(PipelineDescriptorSetId::iter().flat_map(|id| id.layout_ids().iter().copied()))
+pub(in crate::vulkan) fn descriptor_pool_requirements(frame_count: u32) -> (u32, Vec<vk::DescriptorPoolSize>) {
+    pool_requirements_for_layouts(
+        frame_count,
+        PipelineDescriptorSetId::iter().flat_map(|id| id.layout_ids().iter().copied()),
+    )
 }
 
-fn pool_requirements_for_layouts(layouts: impl IntoIterator<Item = DescriptorSetLayoutId>) -> (u32, Vec<vk::DescriptorPoolSize>) {
+fn pool_requirements_for_layouts(
+    frame_count: u32,
+    layouts: impl IntoIterator<Item = DescriptorSetLayoutId>,
+) -> (u32, Vec<vk::DescriptorPoolSize>) {
     let mut max_sets = 0u32;
     let bindings = layouts.into_iter().flat_map(|layout| {
-        max_sets += MAX_FRAMES_IN_FLIGHT as u32;
+        max_sets += frame_count;
         layout.bindings().iter().copied()
     });
-    let pool_sizes = descriptor_pool_sizes(bindings);
+    let pool_sizes = descriptor_pool_sizes(frame_count, bindings);
     (max_sets, pool_sizes)
 }
 
 fn descriptor_pool_sizes(
+    frame_count: u32,
     bindings: impl IntoIterator<Item = vk::DescriptorSetLayoutBinding<'static>>,
 ) -> Vec<vk::DescriptorPoolSize> {
     let mut pool_sizes: Vec<vk::DescriptorPoolSize> = Vec::new();
     for binding in bindings {
-        let count = binding.descriptor_count * MAX_FRAMES_IN_FLIGHT as u32;
+        let count = binding.descriptor_count * frame_count;
         if count == 0 {
             continue;
         }
@@ -80,14 +86,14 @@ fn descriptor_pool_sizes(
 }
 
 pub(super) struct PipelineLayoutsManager {
-    vulkan_device: Arc<ash::Device>,
+    vulkan_device: Arc<DeviceContext>,
     descriptor_set_layouts: [vk::DescriptorSetLayout; DescriptorSetLayoutId::COUNT],
     descriptor_set_layouts_by_pipeline: [Box<[vk::DescriptorSetLayout]>; PipelineDescriptorSetId::COUNT],
     pipeline_layouts: [vk::PipelineLayout; PipelineDescriptorSetId::COUNT],
 }
 
 impl PipelineLayoutsManager {
-    pub(super) fn new(vulkan_device: Arc<ash::Device>) -> Self {
+    pub(super) fn new(vulkan_device: Arc<DeviceContext>) -> Self {
         let mut layout_iter = DescriptorSetLayoutId::iter();
         let descriptor_set_layouts: [vk::DescriptorSetLayout; DescriptorSetLayoutId::COUNT] = std::array::from_fn(|_| {
             let bindings = layout_iter.next().unwrap().bindings();

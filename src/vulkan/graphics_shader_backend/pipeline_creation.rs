@@ -1,3 +1,4 @@
+use crate::vulkan::context::DeviceContext;
 use ash::vk::{self, GraphicsPipelineLibraryFlagsEXT as Parts};
 use std::sync::{Arc, OnceLock};
 use strum::{EnumCount, IntoEnumIterator};
@@ -41,7 +42,7 @@ impl LibraryKey {
 }
 
 pub(super) struct PipelineLibraries {
-    device: Arc<ash::Device>,
+    device: Arc<DeviceContext>,
     vertex_input: [OnceLock<vk::Pipeline>; VertexInputId::COUNT],
     pre_rasterization: [[OnceLock<vk::Pipeline>; PipelineDescriptorSetId::COUNT]; VertexShader::COUNT],
     fragment_shader: [[OnceLock<vk::Pipeline>; PipelineDescriptorSetId::COUNT]; FragmentShader::COUNT],
@@ -50,7 +51,7 @@ pub(super) struct PipelineLibraries {
 }
 
 impl PipelineLibraries {
-    pub(super) fn new(device: Arc<ash::Device>) -> Self {
+    pub(super) fn new(device: Arc<DeviceContext>) -> Self {
         Self {
             device,
             vertex_input: std::array::from_fn(|_| OnceLock::new()),
