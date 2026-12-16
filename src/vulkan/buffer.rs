@@ -113,4 +113,3 @@ impl Drop for MappedBuffer {
         // 随后自动析构 buffer。
     }
 }
-

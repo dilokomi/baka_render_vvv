@@ -7,7 +7,6 @@ pub(super) const MAX_FRAMES_IN_FLIGHT: usize = 2;
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct FrameIndex(usize);
 
-
 pub(super) struct FrameManager {
     slots: [FrameResources; MAX_FRAMES_IN_FLIGHT],
     current: FrameIndex,
