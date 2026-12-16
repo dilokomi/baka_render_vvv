@@ -40,13 +40,13 @@ impl VulkanContext {
         let vulkan_surface = Self::create_surface(&vulkan_instance);
 
         let (vulkan_physical_device, queue_family_index) =
-            Self::pick_physical_device(&vulkan_instance, &surface_loader, &vulkan_surface, &mut render_features);
+            Self::pick_physical_device(&vulkan_instance, &surface_loader, vulkan_surface, &mut render_features);
 
         let vulkan_device = Arc::new(Self::create_logical_device(
             &vulkan_instance,
             vulkan_physical_device,
             queue_family_index,
-            &mut render_features,
+            render_features,
         ));
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
@@ -64,12 +64,10 @@ impl VulkanContext {
     }
 
     fn has_extension(extensions: &[vk::ExtensionProperties], name: &std::ffi::CStr) -> bool {
-        extensions.iter().any(|ext| {
-            let ext_name = unsafe { std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) };
-            ext_name == name
-        })
+        extensions
+            .iter()
+            .any(|ext| ext.extension_name_as_c_str().is_ok_and(|ext_name| ext_name == name))
     }
-
     fn create_vulkan_instance(vulkan_entry: &ash::Entry, render_features: &mut RenderFeatures) -> ash::Instance {
         let _span = tracing::info_span!("create an instance").entered();
         const VALIDATION_LAYER: &std::ffi::CStr = c"VK_LAYER_KHRONOS_validation";
@@ -119,7 +117,7 @@ impl VulkanContext {
     fn pick_physical_device(
         vulkan_instance: &ash::Instance,
         surface_loader: &ash::khr::surface::Instance,
-        surface: &vk::SurfaceKHR,
+        surface: vk::SurfaceKHR,
         render_features: &mut RenderFeatures,
     ) -> (vk::PhysicalDevice, u32) {
         let _span = tracing::info_span!("pick a physical device").entered();
@@ -136,7 +134,7 @@ impl VulkanContext {
             unsafe { vulkan_instance.get_physical_device_properties2(*e, &mut properties) };
             std::cmp::Reverse(properties.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
         }); //优先选择独立显卡
-        let (physical_device, queue_family_index) = physical_devices
+        let (physical_device, queue_family_index, available_extensions) = physical_devices
             .iter()
             .find_map(|device| {
                 let mut properties = vk::PhysicalDeviceProperties2::default();
@@ -145,11 +143,7 @@ impl VulkanContext {
                 if api_version < VK_API_VERSION {
                     info!(
                         "Physical device {} has API version {}.{}.{}, which is too low; Vulkan 1.3 or higher is required",
-                        unsafe {
-                            std::ffi::CStr::from_ptr(properties.properties.device_name.as_ptr())
-                                .to_str()
-                                .unwrap()
-                        },
+                        properties.properties.device_name_as_c_str().unwrap().to_string_lossy(),
                         vk::api_version_major(api_version),
                         vk::api_version_minor(api_version),
                         vk::api_version_patch(api_version)
@@ -166,12 +160,7 @@ impl VulkanContext {
                     return None;
                 }
 
-                let queue_family_index =
-                    if let Ok(index) = Self::find_queue_family_index(vulkan_instance, *device, surface_loader, surface) {
-                        index
-                    } else {
-                        return None;
-                    };
+                let queue_family_index = Self::find_queue_family_index(vulkan_instance, *device, surface_loader, surface)?;
                 {
                     //支持的扩展
                     let mut supported_features_1_1 = vk::PhysicalDeviceVulkan11Features::default()
@@ -197,15 +186,14 @@ impl VulkanContext {
                         return None;
                     }
                 }
-                Some((*device, queue_family_index))
+                Some((*device, queue_family_index, available_extensions))
             })
             .expect("failed to find a suitable GPU!");
         {
-            let available_extensions = unsafe {
-                vulkan_instance
-                    .enumerate_device_extension_properties(physical_device)
-                    .expect("failed to enumerate device extension properties")
-            };
+            // scRGB 不强制要求 HDR 元数据，但部分合成器依赖它确定峰值亮度。
+            if Self::has_extension(&available_extensions, vk::EXT_HDR_METADATA_NAME) {
+                render_features.insert(RenderFeatures::HDRMetadata);
+            }
             let mut supported_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
             let mut supported_graphics_pipeline_library = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
             let mut supported_features = vk::PhysicalDeviceFeatures2::default()
@@ -244,12 +232,7 @@ impl VulkanContext {
                 vk::api_version_patch(api_version)
             );
 
-            let physical_device_name = unsafe {
-                std::ffi::CStr::from_ptr(properties.properties.device_name.as_ptr())
-                    .to_string_lossy()
-                    .into_owned()
-            };
-
+            let physical_device_name = properties.properties.device_name_as_c_str().unwrap().to_string_lossy();
             info!("Selected Physical Device: {:?}", physical_device_name);
             if gpl_properties.graphics_pipeline_library_fast_linking == vk::TRUE {
                 render_features.insert(RenderFeatures::GraphicsPipelineLibraryFastLinking);
@@ -269,10 +252,9 @@ impl VulkanContext {
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         surface_loader: &ash::khr::surface::Instance,
-        surface: &vk::SurfaceKHR,
-    ) -> Result<u32, &'static str> {
+        surface: vk::SurfaceKHR,
+    ) -> Option<u32> {
         let _span = tracing::info_span!("find queue families").entered();
-        let mut queue_family_index = None;
 
         //get_physical_device_queue_family_properties2要求明确长度
         let queue_family_count = unsafe { instance.get_physical_device_queue_family_properties2_len(physical_device) };
@@ -281,57 +263,42 @@ impl VulkanContext {
             instance.get_physical_device_queue_family_properties2(physical_device, &mut queue_families);
         };
         for (i, queue_family) in queue_families.iter().enumerate() {
+            let index = i as u32;
             if queue_family
                 .queue_family_properties
                 .queue_flags
                 .contains(vk::QueueFlags::GRAPHICS)
                 && unsafe {
                     surface_loader
-                        .get_physical_device_surface_support(physical_device, i as u32, *surface)
+                        .get_physical_device_surface_support(physical_device, index, surface)
                         .unwrap()
                 }
             {
-                queue_family_index = Some(i as u32);
-            }
-
-            if queue_family_index.is_some() {
-                break;
+                return Some(index);
             }
         }
-        queue_family_index.ok_or("Failed to find a suitable queue family index")
+        None
     }
     fn create_logical_device(
         vulkan_instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         queue_family_index: u32,
-        render_features: &mut RenderFeatures,
+        render_features: RenderFeatures,
     ) -> ash::Device {
         let _span = tracing::info_span!("create a logical device").entered();
 
-        let device_extensions = unsafe {
-            vulkan_instance
-                .enumerate_device_extension_properties(physical_device)
-                .unwrap()
-        };
-        let mut extensions = Vec::new();
-        if Self::has_extension(&device_extensions, vk::KHR_SWAPCHAIN_NAME) {
-            extensions.push(vk::KHR_SWAPCHAIN_NAME);
-        } else {
-            panic!("VK_KHR_swapchain is required but is not supported");
-        }
-        //VK_EXT_hdr_metadata 是设备扩展;scRGB 原则上不需要,但是不给元数据kwin会限制最大亮度到80nits
-        if Self::has_extension(&device_extensions, vk::EXT_HDR_METADATA_NAME) {
-            extensions.push(vk::EXT_HDR_METADATA_NAME);
-            render_features.insert(RenderFeatures::HDRMetadata);
+        let mut extension_ptrs = Vec::with_capacity(5);
+        extension_ptrs.push(vk::KHR_SWAPCHAIN_NAME.as_ptr());
+        if render_features.contains(RenderFeatures::HDRMetadata) {
+            extension_ptrs.push(vk::EXT_HDR_METADATA_NAME.as_ptr());
         }
         if render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
-            extensions.push(vk::KHR_PIPELINE_LIBRARY_NAME);
-            extensions.push(vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME);
+            extension_ptrs.push(vk::KHR_PIPELINE_LIBRARY_NAME.as_ptr());
+            extension_ptrs.push(vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME.as_ptr());
         }
         if render_features.contains(RenderFeatures::ShaderObject) {
-            extensions.push(vk::EXT_SHADER_OBJECT_NAME);
+            extension_ptrs.push(vk::EXT_SHADER_OBJECT_NAME.as_ptr());
         }
-        let extension_ptrs: Vec<*const c_char> = extensions.iter().map(|s| s.as_ptr()).collect();
         let priorities = [1.0f32];
         let queue_create_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family_index)

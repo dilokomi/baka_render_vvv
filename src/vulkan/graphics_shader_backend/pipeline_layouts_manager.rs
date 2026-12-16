@@ -49,11 +49,10 @@ pub(in crate::vulkan) fn descriptor_pool_requirements() -> (u32, Vec<vk::Descrip
 
 fn pool_requirements_for_layouts(layouts: impl IntoIterator<Item = DescriptorSetLayoutId>) -> (u32, Vec<vk::DescriptorPoolSize>) {
     let mut max_sets = 0u32;
-    let mut bindings = Vec::new();
-    for layout in layouts {
+    let bindings = layouts.into_iter().flat_map(|layout| {
         max_sets += MAX_FRAMES_IN_FLIGHT as u32;
-        bindings.extend(layout.bindings());
-    }
+        layout.bindings().iter().copied()
+    });
     let pool_sizes = descriptor_pool_sizes(bindings);
     (max_sets, pool_sizes)
 }
@@ -94,7 +93,7 @@ impl PipelineLayoutsManager {
             let bindings = layout_iter.next().unwrap().bindings();
             unsafe {
                 vulkan_device
-                    .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)
+                    .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings), None)
                     .expect("Failed to create a descriptor set layout")
             }
         });
@@ -105,17 +104,13 @@ impl PipelineLayoutsManager {
                 let id = id_iter.next().unwrap();
                 id.layout_ids().iter().map(|i| descriptor_set_layouts[*i as usize]).collect()
             });
-        let mut id_iter = PipelineDescriptorSetId::iter();
-        let pipeline_layouts: [vk::PipelineLayout; PipelineDescriptorSetId::COUNT] = std::array::from_fn(|_| {
-            let id = id_iter.next().unwrap();
-            unsafe {
-                vulkan_device
-                    .create_pipeline_layout(
-                        &vk::PipelineLayoutCreateInfo::default().set_layouts(&descriptor_set_layouts_by_pipeline[id as usize]),
-                        None,
-                    )
-                    .expect("Failed to create a pipeline layout")
-            }
+        let pipeline_layouts = std::array::from_fn(|index| unsafe {
+            vulkan_device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&descriptor_set_layouts_by_pipeline[index]),
+                    None,
+                )
+                .expect("Failed to create a pipeline layout")
         });
         PipelineLayoutsManager {
             vulkan_device,

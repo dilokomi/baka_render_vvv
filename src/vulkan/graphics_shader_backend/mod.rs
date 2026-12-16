@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::sync::Arc;
 
 use ash::vk;
@@ -7,7 +8,7 @@ mod pipeline_creation;
 mod pipeline_state;
 use pipeline::PipelineBackend;
 use strum::EnumCount;
-use strum_macros::{EnumCount, EnumIter, IntoStaticStr};
+use strum_macros::{EnumCount, EnumIter};
 mod pipeline_layouts_manager;
 
 use super::Vertex;
@@ -33,22 +34,40 @@ impl VertexInputId {
     }
 }
 
-#[allow(non_camel_case_types)]
 #[repr(usize)]
-#[derive(Clone, Copy, EnumCount, IntoStaticStr, EnumIter)]
+#[derive(Clone, Copy, EnumCount, EnumIter)]
 pub(super) enum VertexShader {
-    vertMain,
+    VertMain,
 }
-#[allow(non_camel_case_types)]
+
+impl VertexShader {
+    const fn entry_point(self) -> &'static CStr {
+        match self {
+            Self::VertMain => c"vertMain",
+        }
+    }
+}
+
 #[repr(usize)]
-#[derive(Clone, Copy, EnumCount, IntoStaticStr, EnumIter)]
+#[derive(Clone, Copy, EnumCount, EnumIter)]
 pub(super) enum FragmentShader {
-    fragMain,
-    fragMainSRGB,
-    fragMainSRGBUnorm,
+    FragMain,
+    FragMainSrgb,
+    FragMainSrgbUnorm,
 }
+
+impl FragmentShader {
+    const fn entry_point(self) -> &'static CStr {
+        match self {
+            Self::FragMain => c"fragMain",
+            Self::FragMainSrgb => c"fragMainSRGB",
+            Self::FragMainSrgbUnorm => c"fragMainSRGBUnorm",
+        }
+    }
+}
+
 #[repr(usize)]
-#[derive(Clone, Copy, EnumCount, IntoStaticStr, EnumIter)]
+#[derive(Clone, Copy, EnumCount, EnumIter)]
 pub(super) enum ColorFormatsId {
     Rgba16Float,
     Bgra8Srgb,
@@ -91,11 +110,11 @@ impl PipelineKey {
     pub(super) fn main(color_formats: ColorFormatsId) -> Self {
         Self {
             vertex_input: VertexInputId::Mesh,
-            vertex: VertexShader::vertMain,
+            vertex: VertexShader::VertMain,
             fragment: match color_formats {
-                ColorFormatsId::Rgba16Float => FragmentShader::fragMain,
-                ColorFormatsId::Bgra8Srgb | ColorFormatsId::Rgba8Srgb => FragmentShader::fragMainSRGB,
-                ColorFormatsId::Bgra8Unorm | ColorFormatsId::Rgba8Unorm => FragmentShader::fragMainSRGBUnorm,
+                ColorFormatsId::Rgba16Float => FragmentShader::FragMain,
+                ColorFormatsId::Bgra8Srgb | ColorFormatsId::Rgba8Srgb => FragmentShader::FragMainSrgb,
+                ColorFormatsId::Bgra8Unorm | ColorFormatsId::Rgba8Unorm => FragmentShader::FragMainSrgbUnorm,
             },
             descriptor_set_layouts: PipelineDescriptorSetId::Mesh,
             color_formats,
@@ -130,9 +149,6 @@ pub(super) trait GraphicsShaderBackend {
     fn request_shutdown(&self);
 }
 
-pub(super) fn choose_backend(
-    vulkan_device: Arc<ash::Device>,
-    render_features: &RenderFeatures,
-) -> Box<dyn GraphicsShaderBackend> {
-    Box::new(PipelineBackend::new(vulkan_device, *render_features))
+pub(super) fn choose_backend(vulkan_device: Arc<ash::Device>, render_features: RenderFeatures) -> Box<dyn GraphicsShaderBackend> {
+    Box::new(PipelineBackend::new(vulkan_device, render_features))
 }
