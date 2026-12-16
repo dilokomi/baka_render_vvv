@@ -70,12 +70,13 @@ impl VulkanContext {
             Self::pick_physical_device(&vulkan_instance, &surface_loader, vulkan_surface, &mut render_features);
 
         let device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index, render_features);
-        let memory_properties = unsafe { vulkan_instance.get_physical_device_memory_properties(vulkan_physical_device) };
+        let mut memory_properties = vk::PhysicalDeviceMemoryProperties2::default();
+        unsafe { vulkan_instance.get_physical_device_memory_properties2(vulkan_physical_device, &mut memory_properties) };
         let vulkan_device = Arc::new(DeviceContext {
             _entry: vulkan_entry,
             instance: vulkan_instance,
             device,
-            memory_properties,
+            memory_properties: memory_properties.memory_properties,
         });
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
