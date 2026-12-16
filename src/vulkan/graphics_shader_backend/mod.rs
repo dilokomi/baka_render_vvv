@@ -1,3 +1,5 @@
+use crate::vulkan::context::DeviceContext;
+use crate::vulkan::frame::FrameIndex;
 use std::ffi::CStr;
 use std::sync::Arc;
 
@@ -140,13 +142,16 @@ impl From<PipelineKey> for usize {
 pub(super) trait GraphicsShaderBackend {
     fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout;
     fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout];
-    fn bind_pipeline(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: usize);
+    fn bind_pipeline(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: FrameIndex);
 
     fn libraries_ready(&self) -> bool;
-    fn release_frame(&mut self, frame_index: usize);
+    fn release_frame(&mut self, frame_index: FrameIndex);
     fn request_shutdown(&self);
 }
 
-pub(super) fn choose_backend(vulkan_device: Arc<ash::Device>, render_features: RenderFeatures) -> Box<dyn GraphicsShaderBackend> {
+pub(super) fn choose_backend(
+    vulkan_device: Arc<DeviceContext>,
+    render_features: RenderFeatures,
+) -> Box<dyn GraphicsShaderBackend> {
     Box::new(PipelineBackend::new(vulkan_device, render_features))
 }

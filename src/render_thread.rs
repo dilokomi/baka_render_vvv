@@ -51,9 +51,9 @@ fn run(mut window_rx: watch::Receiver<WindowState>, input: &InputState) {
         //垂直同步时在这里阻塞
         //前置阻塞以尽可能晚地获取输入，减少输入延迟。
         match renderer.acquire_next_image(&state) {
-            Ok(index) => {
+            Ok(frame) => {
                 let _frame_input = input.sample();
-                renderer.draw_frame(index);
+                frame.draw();
                 //控制帧数的sleep也发生在这一步
                 pacer.finish_frame();
             }

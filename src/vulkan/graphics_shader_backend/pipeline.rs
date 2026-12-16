@@ -1,3 +1,5 @@
+use crate::vulkan::context::DeviceContext;
+use crate::vulkan::frame::FrameIndex;
 use ash::vk;
 use std::fs;
 use std::hash::{DefaultHasher, Hasher};
@@ -20,11 +22,11 @@ const SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv")
 
 struct FastLink {
     handle: vk::Pipeline,
-    last_used_frame_index: usize,
+    last_used_frame_index: FrameIndex,
 }
 
 pub(super) struct PipelineStore {
-    pub(super) vulkan_device: Arc<ash::Device>,
+    pub(super) vulkan_device: Arc<DeviceContext>,
     pub(super) pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
     last_cache_hash: AtomicU64,
     pub(super) shader_module: vk::ShaderModule,
@@ -40,7 +42,7 @@ pub(super) struct PipelineStore {
 }
 
 impl PipelineStore {
-    fn new(vulkan_device: Arc<ash::Device>, render_features: RenderFeatures) -> Self {
+    fn new(vulkan_device: Arc<DeviceContext>, render_features: RenderFeatures) -> Self {
         let initial_data = fs::read(PIPELINE_CACHE_PATH).ok();
         let last_cache_hash = AtomicU64::new(initial_data.as_deref().map_or(0, Self::cache_hash));
         let pipeline_cache = unsafe {
@@ -264,7 +266,7 @@ pub(super) struct PipelineBackend {
 }
 
 impl PipelineBackend {
-    pub(super) fn new(vulkan_device: Arc<ash::Device>, render_features: RenderFeatures) -> Self {
+    pub(super) fn new(vulkan_device: Arc<DeviceContext>, render_features: RenderFeatures) -> Self {
         let fast_linking = render_features.contains(RenderFeatures::GraphicsPipelineLibraryFastLinking);
         let (priority_tx, priority_rx) = fast_linking.then(mpsc::unbounded_channel).unzip();
         let fast_links = if fast_linking {
@@ -283,7 +285,7 @@ impl PipelineBackend {
         }
     }
 
-    fn get_or_create_pipeline(&mut self, key: PipelineKey, frame_index: usize) -> vk::Pipeline {
+    fn get_or_create_pipeline(&mut self, key: PipelineKey, frame_index: FrameIndex) -> vk::Pipeline {
         let index = usize::from(key);
         if let Some(&handle) = self.store.pipelines[index].get() {
             return handle;
@@ -307,7 +309,7 @@ impl PipelineBackend {
         self.register_fast_link(key, handle, frame_index)
     }
 
-    fn register_fast_link(&mut self, key: PipelineKey, handle: vk::Pipeline, frame_index: usize) -> vk::Pipeline {
+    fn register_fast_link(&mut self, key: PipelineKey, handle: vk::Pipeline, frame_index: FrameIndex) -> vk::Pipeline {
         let index = usize::from(key);
         // 创建期间后台可能已经发布最终管线，此时新句柄还没有绑定过。
         if let Some(&ready) = self.store.pipelines[index].get() {
@@ -337,7 +339,7 @@ impl GraphicsShaderBackend for PipelineBackend {
     fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.store.pipeline_layouts_manager.pipeline_layout(id)
     }
-    fn bind_pipeline(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: usize) {
+    fn bind_pipeline(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: FrameIndex) {
         let pipeline = self.get_or_create_pipeline(pipeline_key, frame_index);
         unsafe {
             self.store
@@ -353,7 +355,7 @@ impl GraphicsShaderBackend for PipelineBackend {
             .is_none_or(|libraries| libraries.ready.get().is_some())
     }
 
-    fn release_frame(&mut self, frame_index: usize) {
+    fn release_frame(&mut self, frame_index: FrameIndex) {
         if self.fast_links.is_empty() {
             return;
         }

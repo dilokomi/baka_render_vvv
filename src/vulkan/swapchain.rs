@@ -1,11 +1,57 @@
 use super::context::{RenderFeatures, VulkanContext};
+use crate::vulkan::context::DeviceContext;
 use crate::window_state::WindowState;
 use ash::vk;
 use std::{sync::Arc, time};
 use tracing::info;
 
+#[derive(Clone, Copy)]
+pub(super) struct ImageIndex(u32);
+
+// image 由交换链拥有。呈现信号量和视图随该图像一起重建。
+pub(super) struct SwapchainImage {
+    device: Arc<DeviceContext>,
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub render_finished: vk::Semaphore,
+}
+
+impl SwapchainImage {
+    fn new(device: &Arc<DeviceContext>, image: vk::Image, format: vk::Format) -> Result<Self, vk::Result> {
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+            );
+        let mut resources = Self {
+            device: Arc::clone(device),
+            image,
+            view: unsafe { device.create_image_view(&info, None)? },
+            render_finished: vk::Semaphore::null(),
+        };
+        resources.render_finished = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? };
+        Ok(resources)
+    }
+}
+
+impl Drop for SwapchainImage {
+    fn drop(&mut self) {
+        unsafe {
+            if self.render_finished != vk::Semaphore::null() {
+                self.device.destroy_semaphore(self.render_finished, None);
+            }
+            self.device.destroy_image_view(self.view, None);
+        }
+    }
+}
+
 pub(super) struct Swapchain {
-    vulkan_device: Arc<ash::Device>,
+    vulkan_device: Arc<DeviceContext>,
     loader: ash::khr::swapchain::Device,
     hdr_metadata_loader: Option<ash::ext::hdr_metadata::Device>,
     handle: vk::SwapchainKHR,
@@ -13,20 +59,17 @@ pub(super) struct Swapchain {
     pub(super) format: vk::SurfaceFormatKHR,
     pub(super) extent: vk::Extent2D,
     pub(super) needs_recreation: bool,
-    pub(super) images: Vec<vk::Image>,
-    pub(super) image_views: Vec<vk::ImageView>,
-    // 呈现等待的信号量按交换链图像分配，与并行帧数无关。
-    pub(super) render_finished_semaphores: Vec<vk::Semaphore>,
+    images: Vec<SwapchainImage>,
 }
 
 impl Swapchain {
     pub(super) fn new(context: &VulkanContext, window: &WindowState) -> Self {
         let vulkan_device = Arc::clone(&context.vulkan_device);
-        let loader = ash::khr::swapchain::Device::new(&context.vulkan_instance, &vulkan_device);
+        let loader = ash::khr::swapchain::Device::new(context.instance(), &vulkan_device);
         let hdr_metadata_loader = context
             .render_features
             .contains(RenderFeatures::HDRMetadata)
-            .then(|| ash::ext::hdr_metadata::Device::new(&context.vulkan_instance, &vulkan_device));
+            .then(|| ash::ext::hdr_metadata::Device::new(context.instance(), &vulkan_device));
         // 初始化和重建共用一条路径。窗口在初始化期间最小化时，延迟创建首条交换链。
         let mut swapchain = Self {
             vulkan_device,
@@ -38,8 +81,6 @@ impl Swapchain {
             extent: vk::Extent2D::default(),
             needs_recreation: true,
             images: Vec::new(),
-            image_views: Vec::new(),
-            render_finished_semaphores: Vec::new(),
         };
         swapchain.recreate(context, window);
         swapchain
@@ -111,22 +152,16 @@ impl Swapchain {
     }
 
     fn create_image_resources(&mut self) {
-        self.images = unsafe {
-            self.loader
-                .get_swapchain_images(self.handle)
-                .expect("Failed to get swapchain images")
-        };
-        self.image_views = self.create_image_views();
-        let semaphore_info = vk::SemaphoreCreateInfo::default();
-        self.render_finished_semaphores = self
-            .images
-            .iter()
-            .map(|_| unsafe {
-                self.vulkan_device
-                    .create_semaphore(&semaphore_info, None)
-                    .expect("Failed to create a render-finished semaphore")
-            })
-            .collect();
+        self.images = unsafe { self.loader.get_swapchain_images(self.handle) }
+            .expect("Failed to get swapchain images")
+            .into_iter()
+            .map(|image| SwapchainImage::new(&self.vulkan_device, image, self.format.format))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("Failed to create swapchain image resources");
+    }
+
+    pub(super) fn image(&self, index: ImageIndex) -> &SwapchainImage {
+        &self.images[index.0 as usize]
     }
 
     // 调用前等待设备空闲，调用后才能销毁 surface 和 device。
@@ -136,18 +171,13 @@ impl Swapchain {
         if handle == vk::SwapchainKHR::null() {
             return;
         }
+        self.images.clear();
         unsafe {
-            for semaphore in self.render_finished_semaphores.drain(..) {
-                self.vulkan_device.destroy_semaphore(semaphore, None);
-            }
-            for view in self.image_views.drain(..) {
-                self.vulkan_device.destroy_image_view(view, None);
-            }
             self.loader.destroy_swapchain(handle, None);
         }
     }
 
-    pub(super) fn acquire_next_image(&mut self, image_available: vk::Semaphore) -> Result<usize, vk::Result> {
+    pub(super) fn acquire_next_image(&mut self, image_available: vk::Semaphore) -> Result<ImageIndex, vk::Result> {
         let acquire_result = unsafe {
             self.loader.acquire_next_image2(
                 &vk::AcquireNextImageInfoKHR::default()
@@ -163,7 +193,7 @@ impl Swapchain {
                     info!("acquire_next_image: the swapchain is suboptimal. It will be recreated before the next frame.");
                     self.needs_recreation = true;
                 }
-                Ok(index as usize)
+                Ok(ImageIndex(index))
             }
             Err(e @ vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 info!("acquire_next_image: the swapchain is out of date. Recreating it...");
@@ -174,9 +204,9 @@ impl Swapchain {
         }
     }
 
-    pub(super) fn present(&mut self, queue: vk::Queue, image_index: usize) {
-        let render_finished_semaphore = self.render_finished_semaphores[image_index];
-        let image_indices = [image_index as u32];
+    pub(super) fn present(&mut self, queue: vk::Queue, image_index: ImageIndex) {
+        let render_finished_semaphore = self.image(image_index).render_finished;
+        let image_indices = [image_index.0];
         let present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(std::slice::from_ref(&render_finished_semaphore))
             .swapchains(std::slice::from_ref(&self.handle))
@@ -356,30 +386,6 @@ impl Swapchain {
         unsafe {
             loader.set_hdr_metadata(&[self.handle], &[metadata]);
         }
-    }
-    fn create_image_views(&self) -> Vec<vk::ImageView> {
-        self.images
-            .iter()
-            .map(|&image| {
-                let swapchain_image_view_create_info = vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(self.format.format)
-                    .subresource_range(
-                        vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .base_mip_level(0)
-                            .level_count(1)
-                            .base_array_layer(0)
-                            .layer_count(1),
-                    );
-                unsafe {
-                    self.vulkan_device
-                        .create_image_view(&swapchain_image_view_create_info, None)
-                        .expect("Failed to create a swapchain image view")
-                }
-            })
-            .collect()
     }
 }
 

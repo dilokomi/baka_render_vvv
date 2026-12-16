@@ -18,12 +18,35 @@ bitflags! {
     }
 }
 
+pub(super) struct DeviceContext {
+    //这个变量必须保活 https://docs.rs/ash/latest/ash/struct.Entry.html#safety
+    _entry: ash::Entry,
+    //instance也放进来因为ash::Device被arc到处传,要保证销毁顺序
+    instance: ash::Instance,
+    device: ash::Device,
+    pub(super) memory_properties: vk::PhysicalDeviceMemoryProperties,
+}
+
+impl std::ops::Deref for DeviceContext {
+    type Target = ash::Device;
+    fn deref(&self) -> &Self::Target {
+        &self.device
+    }
+}
+
+impl Drop for DeviceContext {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
 pub(super) struct VulkanContext {
-    _vulkan_entry: ash::Entry, // 这个变量必须保活 https://docs.rs/ash/latest/ash/struct.Entry.html#safety
-    pub(super) vulkan_instance: ash::Instance,
     pub(super) surface_loader: ash::khr::surface::Instance,
     pub(super) vulkan_surface: ash::vk::SurfaceKHR,
-    pub(super) vulkan_device: Arc<ash::Device>,
+    pub(super) vulkan_device: Arc<DeviceContext>,
     pub(super) render_features: RenderFeatures,
     pub(super) vulkan_physical_device: ash::vk::PhysicalDevice,
     pub(super) queue_family_index: u32,
@@ -32,6 +55,10 @@ pub(super) struct VulkanContext {
 }
 
 impl VulkanContext {
+    pub(super) fn instance(&self) -> &ash::Instance {
+        &self.vulkan_device.instance
+    }
+
     pub(super) fn new() -> Self {
         let mut render_features = RenderFeatures::empty();
         let vulkan_entry = unsafe { ash::Entry::load().expect("Failed to load the vulkan entry points") };
@@ -42,17 +69,17 @@ impl VulkanContext {
         let (vulkan_physical_device, queue_family_index) =
             Self::pick_physical_device(&vulkan_instance, &surface_loader, vulkan_surface, &mut render_features);
 
-        let vulkan_device = Arc::new(Self::create_logical_device(
-            &vulkan_instance,
-            vulkan_physical_device,
-            queue_family_index,
-            render_features,
-        ));
+        let device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index, render_features);
+        let memory_properties = unsafe { vulkan_instance.get_physical_device_memory_properties(vulkan_physical_device) };
+        let vulkan_device = Arc::new(DeviceContext {
+            _entry: vulkan_entry,
+            instance: vulkan_instance,
+            device,
+            memory_properties,
+        });
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
         Self {
-            _vulkan_entry: vulkan_entry,
-            vulkan_instance,
             surface_loader,
             vulkan_surface,
             vulkan_device,
@@ -346,8 +373,6 @@ impl Drop for VulkanContext {
         unsafe {
             //surface必须在窗口销毁之前销毁
             self.surface_loader.destroy_surface(self.vulkan_surface, None);
-            self.vulkan_device.destroy_device(None);
-            self.vulkan_instance.destroy_instance(None);
         }
     }
 }
