@@ -214,6 +214,7 @@ impl PipelineBackend {
             fast_link.last_used_frame_index = frame_index;
             return fast_link.handle;
         }
+        //如果缓存能直接给优化管线那就没必要编译fastlink
         if let Some(handle) = self.store.try_optimized_link(key) {
             return handle;
         }
