@@ -8,6 +8,7 @@ use super::{
     PipelineLayoutsManager, SHADER_SPV, StageProgress, VertexShader,
 };
 use ash::vk;
+use compilation::Entry;
 use std::sync::{Arc, OnceLock};
 use strum::EnumCount;
 
@@ -15,6 +16,7 @@ struct ShaderStore {
     device: Arc<DeviceContext>,
     loader: ash::ext::shader_object::Device,
     layouts: PipelineLayoutsManager,
+    spirv: Box<[u32]>,
     vertex_shaders: [[OnceLock<vk::ShaderEXT>; PipelineDescriptorSetId::COUNT]; VertexShader::COUNT],
     fragment_shaders: [[OnceLock<vk::ShaderEXT>; PipelineDescriptorSetId::COUNT]; FragmentShader::COUNT],
 }
@@ -44,6 +46,9 @@ impl ShaderObjectBackend {
         let store = Arc::new(ShaderStore {
             loader: ash::ext::shader_object::Device::new(device.instance(), &device),
             layouts: PipelineLayoutsManager::new(Arc::clone(&device)),
+            spirv: ash::util::read_spv(&mut std::io::Cursor::new(SHADER_SPV))
+                .expect("Invalid SPIR-V")
+                .into_boxed_slice(),
             vertex_shaders: std::array::from_fn(|_| Default::default()),
             fragment_shaders: std::array::from_fn(|_| Default::default()),
             device,
@@ -63,18 +68,14 @@ impl GraphicsShaderBackend for ShaderObjectBackend {
     }
 
     fn bind_graphics_state(&mut self, cmd: vk::CommandBuffer, key: GraphicsStateKey, _frame_index: FrameIndex) {
-        let layout = key.descriptor_set_layouts as usize;
-        let vertex = self.store.vertex_shaders[key.vertex as usize][layout]
-            .get()
-            .expect("Vertex shader not ready");
-        let fragment = self.store.fragment_shaders[key.fragment as usize][layout]
-            .get()
-            .expect("Fragment shader not ready");
+        let layout = key.descriptor_set_layouts;
+        let vertex = self.store.get_or_create_shader(Entry::Vertex(key.vertex), layout);
+        let fragment = self.store.get_or_create_shader(Entry::Fragment(key.fragment), layout);
         unsafe {
             self.store.loader.cmd_bind_shaders(
                 cmd,
                 &[vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT],
-                &[*vertex, *fragment],
+                &[vertex, fragment],
             );
         }
         self.store.set_dynamic_state(cmd, key.vertex_input, key.color_formats);
