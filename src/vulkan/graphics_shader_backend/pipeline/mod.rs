@@ -1,3 +1,6 @@
+mod creation;
+mod state;
+
 use crate::vulkan::context::DeviceContext;
 use crate::vulkan::frame::FrameIndex;
 use ash::vk;
@@ -12,26 +15,47 @@ use strum::IntoEnumIterator;
 use tokio::sync::mpsc;
 use tokio::task::{self, JoinSet};
 
-use super::pipeline_creation::{LibraryKey, PipelineLibraries};
 use super::{
-    ColorFormatsId, GraphicsShaderBackend, PIPELINE_CACHE_PATH, PipelineDescriptorSetId, PipelineKey, PipelineLayoutsManager,
-    RenderFeatures,
+    ColorFormatsId, FragmentShader, GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey, PipelineLayoutsManager,
+    SHADER_SPV, VertexInputId, VertexShader,
 };
-/// 内嵌的 SPIR-V shader
-const SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv"));
+use crate::vulkan::context::RenderFeatures;
+use creation::{LibraryKey, PipelineLibraries};
+use strum::EnumCount;
+
+const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
+
+impl PipelineKey {
+    /// 五个维度拍平后的槽位总数，维度顺序：[vertex_input][vertex][fragment][descriptor_set_layouts][color_formats]
+    const COUNT: usize = VertexInputId::COUNT
+        * VertexShader::COUNT
+        * FragmentShader::COUNT
+        * PipelineDescriptorSetId::COUNT
+        * ColorFormatsId::COUNT;
+}
+
+impl From<PipelineKey> for usize {
+    /// 拍平下标，顺序与 `PipelineKey::COUNT` 一致；这是唯一的下标计算入口，避免手写维度顺序时写错
+    fn from(key: PipelineKey) -> usize {
+        let index = key.vertex_input as usize * VertexShader::COUNT + key.vertex as usize;
+        let index = index * FragmentShader::COUNT + key.fragment as usize;
+        let index = index * PipelineDescriptorSetId::COUNT + key.descriptor_set_layouts as usize;
+        index * ColorFormatsId::COUNT + key.color_formats as usize
+    }
+}
 
 struct FastLink {
     handle: vk::Pipeline,
     last_used_frame_index: FrameIndex,
 }
 
-pub(super) struct PipelineStore {
-    pub(super) vulkan_device: Arc<DeviceContext>,
-    pub(super) pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
+struct PipelineStore {
+    vulkan_device: Arc<DeviceContext>,
+    pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
     last_cache_hash: AtomicU64,
-    pub(super) shader_module: vk::ShaderModule,
-    pub(super) libraries: Option<Box<PipelineLibraries>>,
-    pub(super) pipeline_layouts_manager: PipelineLayoutsManager,
+    shader_module: vk::ShaderModule,
+    libraries: Option<Box<PipelineLibraries>>,
+    pipeline_layouts_manager: PipelineLayoutsManager,
     // 每个槽位只发布一次最终管线，直到 GPU 空闲且预热结束后统一销毁。
     pipelines: [OnceLock<vk::Pipeline>; PipelineKey::COUNT],
     render_features: RenderFeatures,
@@ -399,5 +423,3 @@ impl Drop for PipelineBackend {
         }
     }
 }
-
-struct ShaderObjectBackend {}
