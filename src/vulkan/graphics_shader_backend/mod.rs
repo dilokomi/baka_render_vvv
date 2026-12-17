@@ -1,3 +1,4 @@
+mod compilation;
 mod pipeline;
 mod pipeline_layouts_manager;
 mod shader_object;
@@ -7,7 +8,7 @@ use crate::vulkan::frame::FrameIndex;
 use ash::vk;
 use std::ffi::CStr;
 use std::sync::Arc;
-use strum_macros::{EnumCount, EnumIter};
+use strum_macros::{EnumCount, EnumIter, VariantArray};
 
 use pipeline::PipelineBackend;
 use pipeline_layouts_manager::PipelineLayoutsManager;
@@ -17,7 +18,7 @@ pub(super) use pipeline_layouts_manager::{PipelineDescriptorSetId, descriptor_po
 const SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv"));
 
 #[repr(usize)]
-#[derive(Clone, Copy, EnumCount, EnumIter)]
+#[derive(Clone, Copy, EnumCount, EnumIter, VariantArray)]
 pub(super) enum VertexInputId {
     Mesh,
 }
@@ -27,7 +28,7 @@ macro_rules! shader_entries {
     ($name:ident { $($entry:ident),+ $(,)? }) => {
         #[allow(non_camel_case_types)]
         #[repr(usize)]
-        #[derive(Clone, Copy, EnumCount, EnumIter)]
+        #[derive(Clone, Copy, EnumCount, EnumIter, VariantArray)]
         pub(super) enum $name { $($entry),+ }
 
         impl $name {
@@ -53,7 +54,7 @@ shader_entries!(FragmentShader {
 });
 
 #[repr(usize)]
-#[derive(Clone, Copy, EnumCount, EnumIter)]
+#[derive(Clone, Copy, EnumCount, EnumIter, VariantArray)]
 pub(super) enum ColorFormatsId {
     Rgba16Float,
     Bgra8Srgb,
@@ -84,7 +85,7 @@ impl ColorFormatsId {
     }
 }
 #[derive(Clone, Copy)]
-pub(super) struct PipelineKey {
+pub(super) struct GraphicsStateKey {
     pub(super) vertex_input: VertexInputId,
     pub(super) vertex: VertexShader,
     pub(super) fragment: FragmentShader,
@@ -92,7 +93,7 @@ pub(super) struct PipelineKey {
     pub(super) color_formats: ColorFormatsId,
 }
 
-impl PipelineKey {
+impl GraphicsStateKey {
     pub(super) fn main(color_formats: ColorFormatsId) -> Self {
         Self {
             vertex_input: VertexInputId::Mesh,
@@ -111,11 +112,11 @@ impl PipelineKey {
 pub(super) trait GraphicsShaderBackend {
     fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout;
     fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout];
-    fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: FrameIndex);
+    fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey, frame_index: FrameIndex);
 
     fn initial_compilation_complete(&self) -> bool;
     fn release_frame(&mut self, frame_index: FrameIndex);
-    fn request_shutdown(&self);
+    fn request_shutdown(&mut self);
 }
 
 pub(super) fn choose_backend(

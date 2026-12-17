@@ -1,3 +1,4 @@
+mod compilation;
 mod creation;
 mod state;
 
@@ -7,42 +8,21 @@ use ash::vk;
 use std::fs;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tracing::{error, warn};
 
 use strum::IntoEnumIterator;
-use tokio::sync::mpsc;
-use tokio::task::{self, JoinSet};
 
+use super::compilation::CompilationDispatcher;
 use super::{
-    ColorFormatsId, FragmentShader, GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey, PipelineLayoutsManager,
+    ColorFormatsId, FragmentShader, GraphicsShaderBackend, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager,
     SHADER_SPV, VertexInputId, VertexShader,
 };
 use crate::vulkan::context::RenderFeatures;
-use creation::{LibraryKey, PipelineLibraries};
-use strum::EnumCount;
+use creation::PipelineLibraries;
 
 const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
-
-impl PipelineKey {
-    /// 五个维度拍平后的槽位总数，维度顺序：[vertex_input][vertex][fragment][descriptor_set_layouts][color_formats]
-    const COUNT: usize = VertexInputId::COUNT
-        * VertexShader::COUNT
-        * FragmentShader::COUNT
-        * PipelineDescriptorSetId::COUNT
-        * ColorFormatsId::COUNT;
-}
-
-impl From<PipelineKey> for usize {
-    /// 拍平下标，顺序与 `PipelineKey::COUNT` 一致；这是唯一的下标计算入口，避免手写维度顺序时写错
-    fn from(key: PipelineKey) -> usize {
-        let index = key.vertex_input as usize * VertexShader::COUNT + key.vertex as usize;
-        let index = index * FragmentShader::COUNT + key.fragment as usize;
-        let index = index * PipelineDescriptorSetId::COUNT + key.descriptor_set_layouts as usize;
-        index * ColorFormatsId::COUNT + key.color_formats as usize
-    }
-}
 
 struct FastLink {
     handle: vk::Pipeline,
@@ -57,12 +37,9 @@ struct PipelineStore {
     libraries: Option<Box<PipelineLibraries>>,
     pipeline_layouts_manager: PipelineLayoutsManager,
     // 每个槽位只发布一次最终管线，直到 GPU 空闲且预热结束后统一销毁。
-    pipelines: [OnceLock<vk::Pipeline>; PipelineKey::COUNT],
+    pipelines: [OnceLock<vk::Pipeline>; GraphicsStateKey::COUNT],
     render_features: RenderFeatures,
     occupied_slot_count: AtomicUsize, // 已占用的槽位数，包含编译中的管线
-
-    /// 置位后不再分配新的编译任务
-    shutting_down: AtomicBool,
 }
 
 impl PipelineStore {
@@ -106,11 +83,10 @@ impl PipelineStore {
             render_features,
             pipelines: std::array::from_fn(|_| OnceLock::new()),
             occupied_slot_count: AtomicUsize::new(0),
-            shutting_down: AtomicBool::new(false),
         }
     }
 
-    fn get_or_create_final_pipeline(&self, key: PipelineKey) -> vk::Pipeline {
+    fn get_or_create_final_pipeline(&self, key: GraphicsStateKey) -> vk::Pipeline {
         let index = usize::from(key);
         // get_or_init保证只执行一次(其他会阻塞)
         *self.pipelines[index].get_or_init(|| {
@@ -124,7 +100,7 @@ impl PipelineStore {
         })
     }
 
-    fn try_optimized_link(&self, key: PipelineKey) -> Option<vk::Pipeline> {
+    fn try_optimized_link(&self, key: GraphicsStateKey) -> Option<vk::Pipeline> {
         let flags =
             vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
         let handle = match self.link_pipeline(key, flags) {
@@ -133,19 +109,12 @@ impl PipelineStore {
             Err(err) => panic!("Failed to link an optimized pipeline: {err:?}"),
         };
 
-        // 前后台同时对同一槽位调用 get_or_init() 时，前台会阻塞到后台发布完成。
-        // 因为共用缓存且前台已成功链接，预计等待时间应当非常短
-        let mut published = false;
-        let pipeline = *self.pipelines[usize::from(key)].get_or_init(|| {
-            self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
-            published = true;
-            handle
-        });
-        // 前台和后台同时创建了管线,销毁一个
-        if !published {
-            unsafe { self.vulkan_device.destroy_pipeline(handle, None) };
-        }
-        Some(pipeline)
+        // 仅首次绑定时探测缓存，登记 Fast Link 后才会提交此索引的后台任务。
+        self.pipelines[usize::from(key)]
+            .set(handle)
+            .expect("Pipeline already published");
+        self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
+        Some(handle)
     }
 
     fn cache_hash(data: &[u8]) -> u64 {
@@ -185,8 +154,8 @@ impl PipelineStore {
         self.last_cache_hash.store(hash, Ordering::Relaxed);
     }
 
-    fn all_pipeline_keys() -> impl Iterator<Item = PipelineKey> {
-        ColorFormatsId::iter().map(PipelineKey::main)
+    fn all_pipeline_keys() -> impl Iterator<Item = GraphicsStateKey> {
+        ColorFormatsId::iter().map(GraphicsStateKey::main)
     }
 }
 
@@ -206,116 +175,38 @@ impl Drop for PipelineStore {
     }
 }
 
-// 因为会遍历所有可能的 pipeline key,所以编译完毕直接结束任务
-async fn run_prewarm_dispatcher(store: Arc<PipelineStore>, mut priority_rx: Option<mpsc::UnboundedReceiver<PipelineKey>>) {
-    let mut keys = PipelineStore::all_pipeline_keys();
-
-    //cpu 核心数与并发上限只在调度任务启动时算一次
-    let cores = std::thread::available_parallelism().map_or(4, usize::from);
-    let concurrency = cores.max(2) - 1; //给渲染线程留一个核
-
-    let mut tasks = JoinSet::new();
-    if let Some(libraries) = &store.libraries {
-        for key in LibraryKey::all() {
-            if tasks.len() >= concurrency {
-                tasks.join_next().await.unwrap().expect("Pipeline library compilation failed");
-            }
-            if store.shutting_down.load(Ordering::Acquire) {
-                break;
-            }
-            let task_store = Arc::clone(&store);
-            tasks.spawn_blocking(move || {
-                task_store.libraries.as_ref().unwrap().get_or_create(&task_store, key);
-            });
-        }
-        while let Some(result) = tasks.join_next().await {
-            result.expect("Pipeline library compilation failed");
-        }
-        //如果关机上面会直接break,避免这里错误设置ready状态
-        if !store.shutting_down.load(Ordering::Acquire) {
-            libraries.ready.set(()).expect("Pipeline libraries already marked as ready");
-            tracing::info!("Graphics pipeline libraries are ready");
-        }
-    }
-
-    //每创建多少条管线落一次盘
-    let cache_flush_interval = cores * 8;
-    //上次落盘时的表长度,flush_cache()避免device.get_pipeline_cache_data频繁device.get_pipeline_cache_data()
-    let mut slot_count_at_last_flush = 0;
-
-    loop {
-        // 先等出空位，再读取等待期间到达的优先任务。
-        if tasks.len() >= concurrency {
-            //等待任意一个任务完成
-            tasks.join_next().await.unwrap().expect("Pipeline compilation failed");
-        }
-        if store.shutting_down.load(Ordering::Acquire) {
-            break;
-        }
-        let Some(key) = priority_rx.as_mut().and_then(|rx| rx.try_recv().ok()).or_else(|| keys.next()) else {
-            break;
-        };
-        let task_store = Arc::clone(&store);
-        tasks.spawn_blocking(move || {
-            task_store.get_or_create_final_pipeline(key);
-        });
-
-        let occupied_slots = store.occupied_slot_count.load(Ordering::Relaxed);
-        // 前后台都可能初始化槽位，计数可能一次跨过多个值,所以不要用is_multiple_of
-        if occupied_slots - slot_count_at_last_flush >= cache_flush_interval {
-            let flush_store = Arc::clone(&store);
-            task::spawn_blocking(move || flush_store.flush_cache())
-                .await
-                .expect("Pipeline cache flush task failed");
-            slot_count_at_last_flush = occupied_slots;
-        }
-    }
-
-    // 关停等待已提交的编译任务结束后再落盘。
-    while let Some(result) = tasks.join_next().await {
-        result.expect("Pipeline compilation failed");
-    }
-    // occupied_slot_count 在编译开始时增加，无法判断上次保存后是否又有管线编译完成。
-    task::spawn_blocking(move || store.flush_cache())
-        .await
-        .expect("Final pipeline cache flush task failed");
-}
-
 pub(super) struct PipelineBackend {
+    dispatcher: CompilationDispatcher,
     store: Arc<PipelineStore>,
-    dispatcher: task::JoinHandle<()>,
     fast_links: Box<[Option<FastLink>]>,
     fast_link_count: usize,
-    priority_tx: Option<mpsc::UnboundedSender<PipelineKey>>,
 }
 
 impl PipelineBackend {
     pub(super) fn new(vulkan_device: Arc<DeviceContext>, render_features: RenderFeatures) -> Self {
-        let fast_linking = render_features.contains(RenderFeatures::GraphicsPipelineLibraryFastLinking);
-        let (priority_tx, priority_rx) = fast_linking.then(mpsc::unbounded_channel).unzip();
+        let store = Arc::new(PipelineStore::new(vulkan_device, render_features));
+        let plan = compilation::create_plan(&store);
+        let fast_linking = plan.optimize.is_some();
         let fast_links = if fast_linking {
-            std::iter::repeat_with(|| None).take(PipelineKey::COUNT).collect()
+            std::iter::repeat_with(|| None).take(GraphicsStateKey::COUNT).collect()
         } else {
             Box::default()
         };
-        let store = Arc::new(PipelineStore::new(vulkan_device, render_features));
-        let dispatcher = tokio::spawn(run_prewarm_dispatcher(Arc::clone(&store), priority_rx));
+        let dispatcher = CompilationDispatcher::new(plan);
         Self {
             store,
             dispatcher,
             fast_links,
             fast_link_count: 0,
-            priority_tx,
         }
     }
 
-    fn get_or_create_pipeline(&mut self, key: PipelineKey, frame_index: FrameIndex) -> vk::Pipeline {
+    fn get_or_create_pipeline(&mut self, key: GraphicsStateKey, frame_index: FrameIndex) -> vk::Pipeline {
         let index = usize::from(key);
         if let Some(&handle) = self.store.pipelines[index].get() {
             return handle;
         }
-        //这里判断的是数组长度,初始全都是None不是空数组
-        //销毁时清空
+        // Fast Linking 后端在整个运行期间保留槽位，随时接收新组合。
         if self.fast_links.is_empty() {
             return self.store.get_or_create_final_pipeline(key);
         }
@@ -330,16 +221,10 @@ impl PipelineBackend {
             .store
             .link_pipeline(key, vk::PipelineCreateFlags::empty())
             .expect("Failed to create a fast-linked pipeline");
-        self.register_fast_link(key, handle, frame_index)
+        self.register_fast_link(index, handle, frame_index)
     }
 
-    fn register_fast_link(&mut self, key: PipelineKey, handle: vk::Pipeline, frame_index: FrameIndex) -> vk::Pipeline {
-        let index = usize::from(key);
-        // 创建期间后台可能已经发布最终管线，此时新句柄还没有绑定过。
-        if let Some(&ready) = self.store.pipelines[index].get() {
-            unsafe { self.store.vulkan_device.destroy_pipeline(handle, None) };
-            return ready;
-        }
+    fn register_fast_link(&mut self, index: usize, handle: vk::Pipeline, frame_index: FrameIndex) -> vk::Pipeline {
         let fast_link_slot = &mut self.fast_links[index];
         assert!(fast_link_slot.is_none(), "Fast Link already registered");
         *fast_link_slot = Some(FastLink {
@@ -347,11 +232,7 @@ impl PipelineBackend {
             last_used_frame_index: frame_index,
         });
         self.fast_link_count += 1;
-        let _ = self
-            .priority_tx
-            .as_ref()
-            .expect("Fast Link requires Graphics pipeline libraries")
-            .send(key);
+        self.dispatcher.submit(index);
         handle
     }
 }
@@ -363,8 +244,8 @@ impl GraphicsShaderBackend for PipelineBackend {
     fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.store.pipeline_layouts_manager.pipeline_layout(id)
     }
-    fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: FrameIndex) {
-        let pipeline = self.get_or_create_pipeline(pipeline_key, frame_index);
+    fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey, frame_index: FrameIndex) {
+        let pipeline = self.get_or_create_pipeline(key, frame_index);
         unsafe {
             self.store
                 .vulkan_device
@@ -373,10 +254,7 @@ impl GraphicsShaderBackend for PipelineBackend {
     }
 
     fn initial_compilation_complete(&self) -> bool {
-        self.store
-            .libraries
-            .as_ref()
-            .is_none_or(|libraries| libraries.ready.get().is_some())
+        self.dispatcher.initial_compilation_complete()
     }
 
     fn release_frame(&mut self, frame_index: FrameIndex) {
@@ -395,29 +273,16 @@ impl GraphicsShaderBackend for PipelineBackend {
                 }
             }
         }
-        // 并非所有下标组合都是有效管线，只检查全量预热覆盖的 key。
-        if self.fast_link_count == 0
-            && self.dispatcher.is_finished()
-            && PipelineStore::all_pipeline_keys().all(|key| self.store.pipelines[usize::from(key)].get().is_some())
-        {
-            self.fast_links = Box::default();
-            self.priority_tx = None;
-        }
     }
 
-    fn request_shutdown(&self) {
-        self.store.shutting_down.store(true, Ordering::Release);
+    fn request_shutdown(&mut self) {
+        self.dispatcher.request_shutdown();
     }
 }
 
 impl Drop for PipelineBackend {
     fn drop(&mut self) {
         self.request_shutdown();
-        // 渲染线程已进入共享的 Runtime，等待在飞编译和缓存落盘完成。
-        tokio::runtime::Handle::current()
-            .block_on(&mut self.dispatcher)
-            .expect("Pipeline prewarming failed");
-
         for link in std::mem::take(&mut self.fast_links).into_iter().flatten() {
             unsafe { self.store.vulkan_device.destroy_pipeline(link.handle, None) };
         }
