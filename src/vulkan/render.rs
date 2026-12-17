@@ -333,7 +333,7 @@ impl BakaRender {
             let color_formats = ColorFormatsId::from_swapchain_format(self.swapchain.format.format);
             let pipeline_key = PipelineKey::main(color_formats);
             self.shader_backend
-                .bind_pipeline(command_buffer, pipeline_key, self.frames.index());
+                .bind_graphics_state(command_buffer, pipeline_key, self.frames.index());
             device.cmd_set_viewport_with_count(
                 command_buffer,
                 &[vk::Viewport::default()
@@ -419,7 +419,7 @@ impl BakaRender {
             .write(std::slice::from_ref(&uniform_buffer_object));
     }
     pub(crate) fn libraries_ready(&self) -> bool {
-        self.shader_backend.libraries_ready()
+        self.shader_backend.initial_compilation_complete()
     }
 
     pub(crate) fn acquire_next_image(&mut self, window: &WindowState) -> Result<AcquiredFrame<'_>, vk::Result> {

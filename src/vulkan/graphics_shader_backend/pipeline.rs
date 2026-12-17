@@ -339,7 +339,7 @@ impl GraphicsShaderBackend for PipelineBackend {
     fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.store.pipeline_layouts_manager.pipeline_layout(id)
     }
-    fn bind_pipeline(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: FrameIndex) {
+    fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, pipeline_key: PipelineKey, frame_index: FrameIndex) {
         let pipeline = self.get_or_create_pipeline(pipeline_key, frame_index);
         unsafe {
             self.store
@@ -348,7 +348,7 @@ impl GraphicsShaderBackend for PipelineBackend {
         }
     }
 
-    fn libraries_ready(&self) -> bool {
+    fn initial_compilation_complete(&self) -> bool {
         self.store
             .libraries
             .as_ref()
