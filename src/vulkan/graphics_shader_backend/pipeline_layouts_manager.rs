@@ -29,7 +29,7 @@ impl DescriptorSetLayoutId {
 }
 
 #[repr(usize)]
-#[derive(Clone, Copy, EnumCount, EnumIter)]
+#[derive(Clone, Copy, EnumCount, EnumIter, strum_macros::VariantArray)]
 pub(in crate::vulkan) enum PipelineDescriptorSetId {
     Mesh,
 }

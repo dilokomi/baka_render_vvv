@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use strum::{EnumCount, IntoEnumIterator};
 
 use super::{
-    ColorFormatsId, FragmentShader, PipelineDescriptorSetId, PipelineKey, PipelineStore, VertexInputId, VertexShader, state,
+    ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineStore, VertexInputId, VertexShader, state,
 };
 
 use crate::vulkan::Vertex;
@@ -42,7 +42,7 @@ impl LibraryKey {
             .chain(ColorFormatsId::iter().map(Self::FragmentOutput))
     }
 
-    fn for_pipeline(key: PipelineKey) -> [Self; 4] {
+    fn for_pipeline(key: GraphicsStateKey) -> [Self; 4] {
         [
             Self::VertexInput(key.vertex_input),
             Self::PreRasterization(key.vertex, key.descriptor_set_layouts),
@@ -58,7 +58,6 @@ pub(super) struct PipelineLibraries {
     pre_rasterization: [[OnceLock<vk::Pipeline>; PipelineDescriptorSetId::COUNT]; VertexShader::COUNT],
     fragment_shader: [[OnceLock<vk::Pipeline>; PipelineDescriptorSetId::COUNT]; FragmentShader::COUNT],
     fragment_output: [OnceLock<vk::Pipeline>; ColorFormatsId::COUNT],
-    pub(super) ready: OnceLock<()>,
 }
 
 impl PipelineLibraries {
@@ -69,7 +68,6 @@ impl PipelineLibraries {
             pre_rasterization: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             fragment_shader: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             fragment_output: std::array::from_fn(|_| OnceLock::new()),
-            ready: OnceLock::new(),
         }
     }
 
@@ -91,7 +89,7 @@ impl PipelineLibraries {
         })
     }
 
-    pub(super) fn for_pipeline(&self, store: &PipelineStore, key: PipelineKey) -> [vk::Pipeline; 4] {
+    pub(super) fn for_pipeline(&self, store: &PipelineStore, key: GraphicsStateKey) -> [vk::Pipeline; 4] {
         LibraryKey::for_pipeline(key).map(|part| self.get_or_create(store, part))
     }
 }
@@ -107,7 +105,11 @@ impl Drop for PipelineLibraries {
 }
 
 impl PipelineStore {
-    pub(super) fn link_pipeline(&self, key: PipelineKey, flags: vk::PipelineCreateFlags) -> Result<vk::Pipeline, vk::Result> {
+    pub(super) fn link_pipeline(
+        &self,
+        key: GraphicsStateKey,
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<vk::Pipeline, vk::Result> {
         // 先按需创建四个库，再获取缓存读锁，避免在等待库编译时递归加锁。
         let libraries = self.libraries.as_ref().expect("GPL is disabled").for_pipeline(self, key);
         let mut link = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
@@ -118,7 +120,7 @@ impl PipelineStore {
         self.create_pipeline(info)
     }
 
-    pub(super) fn compile_pipeline(&self, key: PipelineKey) -> vk::Pipeline {
+    pub(super) fn compile_pipeline(&self, key: GraphicsStateKey) -> vk::Pipeline {
         let _span = tracing::info_span!("create_pipeline").entered();
 
         let shader_stages = [

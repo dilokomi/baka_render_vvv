@@ -12,7 +12,8 @@ use tracing::info;
 
 use super::frame::{FrameManager, FrameResources, MAX_FRAMES_IN_FLIGHT};
 use super::graphics_shader_backend::{
-    ColorFormatsId, GraphicsShaderBackend, PipelineDescriptorSetId, PipelineKey, choose_backend, descriptor_pool_requirements,
+    ColorFormatsId, GraphicsShaderBackend, GraphicsStateKey, PipelineDescriptorSetId, choose_backend,
+    descriptor_pool_requirements,
 };
 use super::swapchain::{ImageIndex, Swapchain};
 use super::{INDICES, VERTICES};
@@ -331,9 +332,9 @@ impl BakaRender {
             device.cmd_begin_rendering(command_buffer, &rendering_info);
 
             let color_formats = ColorFormatsId::from_swapchain_format(self.swapchain.format.format);
-            let pipeline_key = PipelineKey::main(color_formats);
+            let key = GraphicsStateKey::main(color_formats);
             self.shader_backend
-                .bind_graphics_state(command_buffer, pipeline_key, self.frames.index());
+                .bind_graphics_state(command_buffer, key, self.frames.index());
             device.cmd_set_viewport_with_count(
                 command_buffer,
                 &[vk::Viewport::default()
@@ -418,7 +419,7 @@ impl BakaRender {
             .camera
             .write(std::slice::from_ref(&uniform_buffer_object));
     }
-    pub(crate) fn libraries_ready(&self) -> bool {
+    pub(crate) fn initial_compilation_complete(&self) -> bool {
         self.shader_backend.initial_compilation_complete()
     }
 
