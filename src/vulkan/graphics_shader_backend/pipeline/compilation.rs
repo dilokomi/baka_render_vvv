@@ -70,7 +70,7 @@ pub(super) fn create_plan(store: &Arc<PipelineStore>) -> CompilationPlan {
     CompilationPlan {
         initial_stages,
         optimize,
-        cache: cache_callbacks(store),
+        cache: Some(cache_callbacks(store)),
     }
 }
 

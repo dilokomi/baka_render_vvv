@@ -5,6 +5,8 @@ use std::ffi::{CString, c_char};
 use std::sync::Arc;
 use tracing::info;
 
+
+const ENABLE_SHADER_OBJECT: bool = true;
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 
 bitflags! {
@@ -25,6 +27,12 @@ pub(super) struct DeviceContext {
     instance: ash::Instance,
     device: ash::Device,
     pub(super) memory_properties: vk::PhysicalDeviceMemoryProperties,
+}
+
+impl DeviceContext {
+    pub(super) fn instance(&self) -> &ash::Instance {
+        &self.instance
+    }
 }
 
 impl std::ops::Deref for DeviceContext {
@@ -56,7 +64,7 @@ pub(super) struct VulkanContext {
 
 impl VulkanContext {
     pub(super) fn instance(&self) -> &ash::Instance {
-        &self.vulkan_device.instance
+        self.vulkan_device.instance()
     }
 
     pub(super) fn new() -> Self {
@@ -231,7 +239,8 @@ impl VulkanContext {
                 vulkan_instance.get_physical_device_features2(physical_device, &mut supported_features);
             }
             //extension和feature都要支持
-            if Self::has_extension(&available_extensions, vk::EXT_SHADER_OBJECT_NAME)
+            if ENABLE_SHADER_OBJECT
+                && Self::has_extension(&available_extensions, vk::EXT_SHADER_OBJECT_NAME)
                 && supported_shader_object.shader_object == vk::TRUE
             {
                 render_features.insert(RenderFeatures::ShaderObject);
@@ -315,12 +324,14 @@ impl VulkanContext {
     ) -> ash::Device {
         let _span = tracing::info_span!("create a logical device").entered();
 
+        let use_gpl = render_features.contains(RenderFeatures::GraphicsPipelineLibrary)
+            && !render_features.contains(RenderFeatures::ShaderObject);
         let mut extension_ptrs = Vec::with_capacity(5);
         extension_ptrs.push(vk::KHR_SWAPCHAIN_NAME.as_ptr());
         if render_features.contains(RenderFeatures::HDRMetadata) {
             extension_ptrs.push(vk::EXT_HDR_METADATA_NAME.as_ptr());
         }
-        if render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
+        if use_gpl {
             extension_ptrs.push(vk::KHR_PIPELINE_LIBRARY_NAME.as_ptr());
             extension_ptrs.push(vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME.as_ptr());
         }
@@ -339,7 +350,7 @@ impl VulkanContext {
         let mut enabled_features_1_3 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
-            .pipeline_creation_cache_control(true);
+            .pipeline_creation_cache_control(!render_features.contains(RenderFeatures::ShaderObject));
 
         let mut enabled_features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut enabled_features_1_1)
@@ -350,7 +361,7 @@ impl VulkanContext {
             .shader_object(true);
         let mut enabled_graphics_pipeline_library =
             vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
-        if render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
+        if use_gpl {
             enabled_features = enabled_features.push_next(&mut enabled_graphics_pipeline_library);
         }
         if render_features.contains(RenderFeatures::ShaderObject) {
