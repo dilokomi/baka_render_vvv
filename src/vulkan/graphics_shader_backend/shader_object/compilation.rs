@@ -1,5 +1,5 @@
 use super::super::compilation::{CompilationPlan, CompilationStage};
-use super::{FragmentShader, PipelineDescriptorSetId, SHADER_SPV, ShaderStore, VertexShader};
+use super::{FragmentShader, PipelineDescriptorSetId, ShaderStore, VertexShader};
 use std::{ffi::CStr, sync::Arc};
 use strum::IntoEnumIterator;
 
@@ -37,14 +37,12 @@ fn initial_entries() -> Box<[(Entry, PipelineDescriptorSetId)]> {
 pub(super) fn create_plan(store: &Arc<ShaderStore>) -> CompilationPlan {
     let entries = initial_entries();
     let store = Arc::clone(store);
-    // 对齐后的 SPIR-V 只由初始化任务持有，全部完成后随闭包释放。
-    let spirv = ash::util::read_spv(&mut std::io::Cursor::new(SHADER_SPV)).expect("Invalid SPIR-V");
     CompilationPlan {
         initial_stages: vec![CompilationStage {
             count: entries.len(),
             compile: Arc::new(move |i| {
                 let (entry, layout) = entries[i];
-                store.create_shader(entry, layout, &spirv);
+                store.get_or_create_shader(entry, layout);
             }),
         }],
         optimize: None,

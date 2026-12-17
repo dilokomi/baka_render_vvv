@@ -202,13 +202,14 @@ impl PipelineBackend {
     }
 
     fn get_or_create_pipeline(&mut self, key: GraphicsStateKey, frame_index: FrameIndex) -> vk::Pipeline {
+        //fast_links初始是充满None的,并不是空的
+        if self.fast_links.is_empty() {
+            //里面是get_or_init
+            return self.store.get_or_create_final_pipeline(key);
+        }
         let index = usize::from(key);
         if let Some(&handle) = self.store.pipelines[index].get() {
             return handle;
-        }
-        // Fast Linking 后端在整个运行期间保留槽位，随时接收新组合。
-        if self.fast_links.is_empty() {
-            return self.store.get_or_create_final_pipeline(key);
         }
         if let Some(fast_link) = &mut self.fast_links[index] {
             fast_link.last_used_frame_index = frame_index;
