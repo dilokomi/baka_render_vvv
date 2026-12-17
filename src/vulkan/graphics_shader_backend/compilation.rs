@@ -28,7 +28,7 @@ pub(super) struct CacheCallbacks {
 pub(super) struct CompilationPlan {
     pub initial_stages: Vec<CompilationStage>,
     pub optimize: Option<CompileFn>,
-    pub cache: CacheCallbacks,
+    pub cache: Option<CacheCallbacks>,
 }
 
 struct StageCounter {
@@ -138,6 +138,7 @@ async fn run_dispatcher(plan: CompilationPlan, rx: Option<mpsc::UnboundedReceive
         optimize,
         mut cache,
     } = plan;
+    let started = std::time::Instant::now();
     let cores = std::thread::available_parallelism().map_or(4, usize::from);
     let concurrency = cores.max(2) - 1;
     let mut tasks = JoinSet::new();
@@ -157,9 +158,9 @@ async fn run_dispatcher(plan: CompilationPlan, rx: Option<mpsc::UnboundedReceive
 
     if !state.shutting_down.load(Ordering::Acquire) {
         state.initial_complete.store(true, Ordering::Release);
-        tracing::info!("Initial compilation complete");
+        tracing::info!(elapsed = ?started.elapsed(), "Initial compilation complete");
 
-        // 有快速输出的流程,只有用得上的才需要优化编译
+        // 只有注册了按需优化的后端才常驻后台，关机时发送端关闭，唤醒 recv。
         if let (Some(mut rx), Some(optimize)) = (rx, optimize) {
             while let Some(index) = rx.recv().await {
                 wait_for_slot(&mut tasks, concurrency).await;
@@ -172,13 +173,17 @@ async fn run_dispatcher(plan: CompilationPlan, rx: Option<mpsc::UnboundedReceive
     }
 
     finish_tasks(&mut tasks).await;
-    flush_cache(cache.flush).await;
+    if let Some(cache) = cache {
+        flush_cache(cache.flush).await;
+    }
 }
 
-async fn schedule(tasks: &mut JoinSet<()>, compile: &CompileFn, index: usize, cache: &mut CacheCallbacks) {
+async fn schedule(tasks: &mut JoinSet<()>, compile: &CompileFn, index: usize, cache: &mut Option<CacheCallbacks>) {
     let compile = Arc::clone(compile);
     tasks.spawn_blocking(move || compile(index));
-    if (cache.should_flush)() {
+    if let Some(cache) = cache
+        && (cache.should_flush)()
+    {
         flush_cache(Arc::clone(&cache.flush)).await;
     }
 }

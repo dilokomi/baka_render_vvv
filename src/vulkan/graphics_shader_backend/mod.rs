@@ -126,5 +126,9 @@ pub(super) fn choose_backend(
     vulkan_device: Arc<DeviceContext>,
     render_features: RenderFeatures,
 ) -> Box<dyn GraphicsShaderBackend> {
-    Box::new(PipelineBackend::new(vulkan_device, render_features))
+    if render_features.contains(RenderFeatures::ShaderObject) {
+        Box::new(shader_object::ShaderObjectBackend::new(vulkan_device))
+    } else {
+        Box::new(PipelineBackend::new(vulkan_device, render_features))
+    }
 }
