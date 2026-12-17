@@ -423,6 +423,10 @@ impl BakaRender {
         self.shader_backend.initial_compilation_complete()
     }
 
+    pub(crate) fn initial_compilation_progress(&self) -> Vec<super::graphics_shader_backend::StageProgress> {
+        self.shader_backend.initial_compilation_progress()
+    }
+
     pub(crate) fn acquire_next_image(&mut self, window: &WindowState) -> Result<AcquiredFrame<'_>, vk::Result> {
         if self.swapchain.needs_recreation {
             self.swapchain.recreate(&self.context, window);

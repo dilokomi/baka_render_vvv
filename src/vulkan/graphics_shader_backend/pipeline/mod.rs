@@ -257,6 +257,10 @@ impl GraphicsShaderBackend for PipelineBackend {
         self.dispatcher.initial_compilation_complete()
     }
 
+    fn initial_compilation_progress(&self) -> Vec<super::StageProgress> {
+        self.dispatcher.initial_compilation_progress()
+    }
+
     fn release_frame(&mut self, frame_index: FrameIndex) {
         if self.fast_links.is_empty() {
             return;
