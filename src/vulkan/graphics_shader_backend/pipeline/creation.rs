@@ -4,9 +4,20 @@ use std::sync::{Arc, OnceLock};
 use strum::{EnumCount, IntoEnumIterator};
 
 use super::{
-    ColorFormatsId, FragmentShader, PipelineDescriptorSetId, PipelineKey, VertexInputId, VertexShader, pipeline::PipelineStore,
-    pipeline_state as state,
+    ColorFormatsId, FragmentShader, PipelineDescriptorSetId, PipelineKey, PipelineStore, VertexInputId, VertexShader, state,
 };
+
+use crate::vulkan::Vertex;
+
+impl VertexInputId {
+    fn state(self) -> vk::PipelineVertexInputStateCreateInfo<'static> {
+        match self {
+            Self::Mesh => vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&Vertex::BINDINGS)
+                .vertex_attribute_descriptions(&Vertex::ATTRIBUTES),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum LibraryKey {

@@ -1,39 +1,25 @@
-use crate::vulkan::context::DeviceContext;
+mod pipeline;
+mod pipeline_layouts_manager;
+mod shader_object;
+
+use crate::vulkan::context::{DeviceContext, RenderFeatures};
 use crate::vulkan::frame::FrameIndex;
+use ash::vk;
 use std::ffi::CStr;
 use std::sync::Arc;
-
-use ash::vk;
-
-mod pipeline;
-mod pipeline_creation;
-mod pipeline_state;
-use pipeline::PipelineBackend;
-use strum::EnumCount;
 use strum_macros::{EnumCount, EnumIter};
-mod pipeline_layouts_manager;
 
-use super::Vertex;
-use super::context::RenderFeatures;
-pub(super) use pipeline_layouts_manager::PipelineDescriptorSetId;
+use pipeline::PipelineBackend;
 use pipeline_layouts_manager::PipelineLayoutsManager;
-pub(super) use pipeline_layouts_manager::descriptor_pool_requirements;
-const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
+pub(super) use pipeline_layouts_manager::{PipelineDescriptorSetId, descriptor_pool_requirements};
+
+/// 内嵌的 SPIR-V shader
+const SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv"));
 
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, EnumIter)]
 pub(super) enum VertexInputId {
     Mesh,
-}
-
-impl VertexInputId {
-    fn state(self) -> vk::PipelineVertexInputStateCreateInfo<'static> {
-        match self {
-            Self::Mesh => vk::PipelineVertexInputStateCreateInfo::default()
-                .vertex_binding_descriptions(&Vertex::BINDINGS)
-                .vertex_attribute_descriptions(&Vertex::ATTRIBUTES),
-        }
-    }
 }
 
 // 枚举成员与 Slang 入口同名，编译期生成以 NUL 结尾的静态 C 字符串。
@@ -119,23 +105,6 @@ impl PipelineKey {
             descriptor_set_layouts: PipelineDescriptorSetId::Mesh,
             color_formats,
         }
-    }
-
-    /// 五个维度拍平后的槽位总数，维度顺序：[vertex_input][vertex][fragment][descriptor_set_layouts][color_formats]
-    const COUNT: usize = VertexInputId::COUNT
-        * VertexShader::COUNT
-        * FragmentShader::COUNT
-        * PipelineDescriptorSetId::COUNT
-        * ColorFormatsId::COUNT;
-}
-
-impl From<PipelineKey> for usize {
-    /// 拍平下标，顺序与 `PipelineKey::COUNT` 一致；这是唯一的下标计算入口，避免手写维度顺序时写错
-    fn from(key: PipelineKey) -> usize {
-        let index = key.vertex_input as usize * VertexShader::COUNT + key.vertex as usize;
-        let index = index * FragmentShader::COUNT + key.fragment as usize;
-        let index = index * PipelineDescriptorSetId::COUNT + key.descriptor_set_layouts as usize;
-        index * ColorFormatsId::COUNT + key.color_formats as usize
     }
 }
 
