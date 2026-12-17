@@ -25,6 +25,7 @@ pub(super) struct CompilationPlan {
     pub cache: CacheCallbacks,
 }
 
+//单独提出来是为了能Arc
 #[derive(Default)]
 struct CompilationState {
     initial_complete: AtomicBool,
