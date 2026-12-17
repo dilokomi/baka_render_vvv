@@ -42,12 +42,25 @@ fn run(mut window_rx: watch::Receiver<WindowState>, input: &InputState) {
     let mut renderer = BakaRender::new(&previous);
     pacer.reset();
 
+    let mut last_progress = Vec::new();
     let _span = tracing::info_span!("render loop").entered();
     while let Some(state) = next_window_state(&mut window_rx, &mut pacer) {
         if state.requires_recreation(previous) {
             renderer.request_swapchain_recreation();
         }
         previous = state;
+        if !renderer.initial_compilation_complete() {
+            let progress = renderer.initial_compilation_progress();
+            // TODO: 初始编译期间只绘制主界面，分别显示各阶段的 completed / total。
+            if last_progress != progress {
+                tracing::debug!(?progress, "Initial compilation");
+                last_progress = progress;
+            }
+            thread::sleep(std::time::Duration::from_millis(16));
+            pacer.reset();
+            continue;
+        }
+
         //垂直同步时在这里阻塞
         //前置阻塞以尽可能晚地获取输入，减少输入延迟。
         match renderer.acquire_next_image(&state) {

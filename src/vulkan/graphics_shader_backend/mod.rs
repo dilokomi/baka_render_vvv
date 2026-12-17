@@ -109,12 +109,15 @@ impl GraphicsStateKey {
     }
 }
 
+pub(crate) use compilation::StageProgress;
+
 pub(super) trait GraphicsShaderBackend {
     fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout;
     fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout];
     fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey, frame_index: FrameIndex);
 
     fn initial_compilation_complete(&self) -> bool;
+    fn initial_compilation_progress(&self) -> Vec<StageProgress>;
     fn release_frame(&mut self, frame_index: FrameIndex);
     fn request_shutdown(&mut self);
 }

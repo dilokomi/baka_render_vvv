@@ -1,11 +1,17 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::mpsc;
 use tokio::task::{self, JoinSet};
 
 pub(super) type CompileFn = Arc<dyn Fn(usize) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StageProgress {
+    pub completed: usize,
+    pub total: usize,
+}
 
 /// 阶段内并行执行 0..count，所有任务返回后才能进入下一阶段。
 pub(super) struct CompilationStage {
@@ -25,11 +31,54 @@ pub(super) struct CompilationPlan {
     pub cache: CacheCallbacks,
 }
 
-//单独提出来是为了能Arc
+struct StageCounter {
+    total: usize,
+    completed: AtomicUsize,
+}
+
 #[derive(Default)]
 struct CompilationState {
+    stages: Box<[StageCounter]>,
     initial_complete: AtomicBool,
     shutting_down: AtomicBool,
+}
+
+impl CompilationState {
+    fn new(stages: &[CompilationStage]) -> Self {
+        let stages = stages
+            .iter()
+            .map(|stage| StageCounter {
+                total: stage.count,
+                completed: AtomicUsize::new(0),
+            })
+            .collect();
+        Self {
+            stages,
+            ..Self::default()
+        }
+    }
+
+    fn snapshot(&self) -> Vec<StageProgress> {
+        // 逆序读取避免跨阶段时看到前一阶段尚未完成，返回时恢复编译计划顺序。
+        let mut progress = Vec::with_capacity(self.stages.len());
+        for stage in self.stages.iter().rev() {
+            progress.push(StageProgress {
+                completed: stage.completed.load(Ordering::Acquire),
+                total: stage.total,
+            });
+        }
+        progress.reverse();
+        progress
+    }
+
+    fn tracked_compile(self: &Arc<Self>, stage: usize, compile: CompileFn) -> CompileFn {
+        let state = Arc::clone(self);
+        Arc::new(move |index| {
+            compile(index);
+            // 任务可能乱序返回。只统计完成的初始化任务，排队和运行时优化均不计入。
+            state.stages[stage].completed.fetch_add(1, Ordering::Release);
+        })
+    }
 }
 
 pub(super) struct CompilationDispatcher {
@@ -40,7 +89,7 @@ pub(super) struct CompilationDispatcher {
 
 impl CompilationDispatcher {
     pub(super) fn new(plan: CompilationPlan) -> Self {
-        let state = Arc::new(CompilationState::default());
+        let state = Arc::new(CompilationState::new(&plan.initial_stages));
         let (optimization_tx, rx) = plan.optimize.is_some().then(mpsc::unbounded_channel).unzip();
         let handle = tokio::spawn(run_dispatcher(plan, rx, Arc::clone(&state)));
         Self {
@@ -60,6 +109,10 @@ impl CompilationDispatcher {
 
     pub(super) fn initial_compilation_complete(&self) -> bool {
         self.state.initial_complete.load(Ordering::Acquire)
+    }
+
+    pub(super) fn initial_compilation_progress(&self) -> Vec<StageProgress> {
+        self.state.snapshot()
     }
 
     pub(super) fn request_shutdown(&mut self) {
@@ -90,13 +143,14 @@ async fn run_dispatcher(plan: CompilationPlan, rx: Option<mpsc::UnboundedReceive
     let mut tasks = JoinSet::new();
     // 初始编译阶段
     //不支持快速输出的方式前台需要的会当场阻塞编译,所以这里不需要optimization队列
-    'initial: for stage in initial_stages {
+    'initial: for (stage_index, stage) in initial_stages.into_iter().enumerate() {
+        let compile = state.tracked_compile(stage_index, stage.compile);
         for index in 0..stage.count {
             wait_for_slot(&mut tasks, concurrency).await;
             if state.shutting_down.load(Ordering::Acquire) {
                 break 'initial;
             }
-            schedule(&mut tasks, &stage.compile, index, &mut cache).await;
+            schedule(&mut tasks, &compile, index, &mut cache).await;
         }
         finish_tasks(&mut tasks).await;
     }
@@ -144,4 +198,3 @@ async fn finish_tasks(tasks: &mut JoinSet<()>) {
         result.expect("Background compilation failed");
     }
 }
-
