@@ -1,4 +1,4 @@
-use super::super::compilation::CacheCallbacks;
+use super::super::{cache::open_cache, compilation::CacheCallbacks};
 use super::{PipelineDescriptorSetId, SHADER_SPV, ShaderEntry};
 use redb::{Database, ReadableDatabase, TableDefinition, TableHandle};
 use std::{
@@ -20,7 +20,7 @@ pub(super) struct ShaderObjectCache {
 
 impl ShaderObjectCache {
     pub(super) fn open() -> Result<Self, redb::Error> {
-        Self::new(Database::create("shader_object.cache")?, SHADER_SPV)
+        Self::new(open_cache()?, SHADER_SPV)
     }
 
     fn new(db: Database, spirv: &[u8]) -> Result<Self, redb::Error> {
@@ -33,11 +33,12 @@ impl ShaderObjectCache {
             pending: Mutex::default(),
         };
 
-        // 此数据库只存当前 SPIR-V 的 Binary。布局变化通过联合键自然失效。
+        // 只清理以 16 位十六进制 Hash 命名的旧 SPIR-V 表。
         let txn = cache.db.begin_write()?;
         let tables: Vec<_> = txn.list_tables()?.collect();
         for table in tables {
-            if table.name() != cache.table_name {
+            let name = table.name();
+            if name != cache.table_name && name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
                 txn.delete_table(table)?;
             }
         }

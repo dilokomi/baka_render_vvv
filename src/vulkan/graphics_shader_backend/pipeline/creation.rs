@@ -155,7 +155,7 @@ impl PipelineStore {
 
     fn create_pipeline(&self, info: vk::GraphicsPipelineCreateInfo<'_>) -> Result<vk::Pipeline, vk::Result> {
         // 读锁覆盖管线创建，避免与缓存导出并发。
-        let cache = self.pipeline_cache.read().unwrap();
+        let cache = self.pipeline_cache.handle.read().unwrap();
         unsafe { self.vulkan_device.create_graphics_pipelines(*cache, &[info], None) }
             .map(|handles| handles[0])
             .map_err(|(_, err)| err)

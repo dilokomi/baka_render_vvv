@@ -109,7 +109,7 @@ fn cache_callbacks(store: &Arc<PipelineStore>) -> CacheCallbacks {
             last_flush = occupied;
             true
         }),
-        flush: Arc::new(move || writer.flush_cache()),
+        flush: Arc::new(move || writer.pipeline_cache.flush()),
     }
 }
 
