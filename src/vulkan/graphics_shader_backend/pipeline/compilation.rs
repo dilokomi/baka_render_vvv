@@ -57,7 +57,7 @@ pub(super) fn create_plan(store: &Arc<PipelineStore>) -> CompilationPlan {
     // Fast Linking 只预热库，随后常驻后台按渲染线程提交的槽位执行 LTO。
     let optimize: Option<CompileFn> = if store
         .render_features
-        .contains(RenderFeatures::GraphicsPipelineLibraryFastLinking)
+        .contains(RenderFeatures::GraphicsPipelineLibraryFastLinking | RenderFeatures::PipelineCreationCacheControl)
     {
         let store = Arc::clone(store);
         Some(Arc::new(move |index| {

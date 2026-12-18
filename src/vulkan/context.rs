@@ -5,7 +5,6 @@ use std::ffi::{CString, c_char};
 use std::sync::Arc;
 use tracing::info;
 
-const ENABLE_SHADER_OBJECT: bool = true;
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 
 bitflags! {
@@ -16,6 +15,7 @@ bitflags! {
         const GraphicsPipelineLibrary   = 1<<2;
         const ShaderObject              = 1<<3;
         const GraphicsPipelineLibraryFastLinking = 1<<4;
+        const PipelineCreationCacheControl = 1<<5;
     }
 }
 
@@ -229,17 +229,21 @@ impl VulkanContext {
             if Self::has_extension(&available_extensions, vk::EXT_HDR_METADATA_NAME) {
                 render_features.insert(RenderFeatures::HDRMetadata);
             }
+            let mut supported_cache_control = vk::PhysicalDevicePipelineCreationCacheControlFeatures::default();
             let mut supported_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
             let mut supported_graphics_pipeline_library = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
             let mut supported_features = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut supported_cache_control)
                 .push_next(&mut supported_shader_object)
                 .push_next(&mut supported_graphics_pipeline_library);
             unsafe {
                 vulkan_instance.get_physical_device_features2(physical_device, &mut supported_features);
             }
+            if supported_cache_control.pipeline_creation_cache_control == vk::TRUE {
+                render_features.insert(RenderFeatures::PipelineCreationCacheControl);
+            }
             //extension和feature都要支持
-            if ENABLE_SHADER_OBJECT
-                && Self::has_extension(&available_extensions, vk::EXT_SHADER_OBJECT_NAME)
+            if Self::has_extension(&available_extensions, vk::EXT_SHADER_OBJECT_NAME)
                 && supported_shader_object.shader_object == vk::TRUE
             {
                 render_features.insert(RenderFeatures::ShaderObject);
@@ -323,8 +327,7 @@ impl VulkanContext {
     ) -> ash::Device {
         let _span = tracing::info_span!("create a logical device").entered();
 
-        let use_gpl = render_features.contains(RenderFeatures::GraphicsPipelineLibrary)
-            && !render_features.contains(RenderFeatures::ShaderObject);
+        let use_gpl = render_features.contains(RenderFeatures::GraphicsPipelineLibrary);
         let mut extension_ptrs = Vec::with_capacity(5);
         extension_ptrs.push(vk::KHR_SWAPCHAIN_NAME.as_ptr());
         if render_features.contains(RenderFeatures::HDRMetadata) {
@@ -349,7 +352,7 @@ impl VulkanContext {
         let mut enabled_features_1_3 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
-            .pipeline_creation_cache_control(!render_features.contains(RenderFeatures::ShaderObject));
+            .pipeline_creation_cache_control(render_features.contains(RenderFeatures::PipelineCreationCacheControl));
 
         let mut enabled_features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut enabled_features_1_1)

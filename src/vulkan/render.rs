@@ -12,7 +12,7 @@ use tracing::info;
 
 use super::frame::{FrameManager, FrameResources, MAX_FRAMES_IN_FLIGHT};
 use super::graphics_shader_backend::{
-    ColorFormatsId, GraphicsShaderBackend, GraphicsStateKey, PipelineDescriptorSetId, choose_backend,
+    ColorFormatsId, GraphicsShaderBackend, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager, choose_backend,
     descriptor_pool_requirements,
 };
 use super::swapchain::{ImageIndex, Swapchain};
@@ -71,6 +71,7 @@ impl AcquiredFrame<'_> {
 pub(crate) struct BakaRender {
     frames: FrameManager,
     shader_backend: Box<dyn GraphicsShaderBackend>,
+    pipeline_layouts_manager: Arc<PipelineLayoutsManager>,
     swapchain: Swapchain,
 
     command_pool: vk::CommandPool,
@@ -87,7 +88,13 @@ impl BakaRender {
         let context = VulkanContext::new();
         let vulkan_device = &context.vulkan_device;
         let swapchain = Swapchain::new(&context, window);
-        let shader_backend = choose_backend(Arc::clone(vulkan_device), context.render_features);
+        let pipeline_layouts_manager = Arc::new(PipelineLayoutsManager::new(Arc::clone(vulkan_device)));
+        let shader_backend = choose_backend(
+            Arc::clone(vulkan_device),
+            context.render_features,
+            Arc::clone(&pipeline_layouts_manager),
+            None,
+        );
 
         let command_pool = unsafe {
             vulkan_device
@@ -114,7 +121,7 @@ impl BakaRender {
         .expect("Failed to allocate Vulkan Command Buffers")
         .try_into()
         .expect("Failed to convert the Vulkan Command Buffers to a fixed-size array");
-        let layouts = shader_backend.descriptor_set_layouts(PipelineDescriptorSetId::Mesh);
+        let layouts = pipeline_layouts_manager.descriptor_set_layouts(PipelineDescriptorSetId::Mesh);
         let frames = FrameManager::new(command_buffers.map(|command_buffer| {
             FrameResources::new(
                 vulkan_device,
@@ -129,6 +136,7 @@ impl BakaRender {
         BakaRender {
             frames,
             shader_backend,
+            pipeline_layouts_manager,
             swapchain,
             context,
             command_pool,
@@ -369,7 +377,7 @@ impl BakaRender {
             device.cmd_bind_descriptor_sets(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.shader_backend.pipeline_layout(PipelineDescriptorSetId::Mesh),
+                self.pipeline_layouts_manager.pipeline_layout(PipelineDescriptorSetId::Mesh),
                 0,
                 &self.frames.current().descriptor_sets,
                 &[],
@@ -419,6 +427,22 @@ impl BakaRender {
             .camera
             .write(std::slice::from_ref(&uniform_buffer_object));
     }
+
+    pub(crate) fn is_shader_object(&self) -> bool {
+        self.shader_backend.is_shader_object()
+    }
+
+    // 仅在帧边界调用，此时尚未获取下一张交换链图像。
+    pub(crate) fn switch_backend(&mut self, use_shader_object: bool) {
+        super::graphics_shader_backend::switch_backend(
+            &mut self.shader_backend,
+            &self.context.vulkan_device,
+            self.context.render_features,
+            &self.pipeline_layouts_manager,
+            use_shader_object,
+        );
+    }
+
     pub(crate) fn initial_compilation_complete(&self) -> bool {
         self.shader_backend.initial_compilation_complete()
     }
@@ -427,15 +451,11 @@ impl BakaRender {
         self.shader_backend.initial_compilation_progress()
     }
 
-    pub(crate) fn acquire_next_image(&mut self, window: &WindowState) -> Result<AcquiredFrame<'_>, vk::Result> {
-        if self.swapchain.needs_recreation {
-            self.swapchain.recreate(&self.context, window);
-            if self.swapchain.needs_recreation {
-                // 平台尚未恢复可用尺寸，避免忙轮询失效的交换链。
-                std::thread::sleep(time::Duration::from_millis(16));
-                return Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
-            }
-        }
+    pub(crate) fn ensure_swapchain_ready(&mut self, window: &WindowState) -> bool {
+        self.swapchain.ensure_ready(&self.context, window)
+    }
+
+    pub(crate) fn acquire_next_image(&mut self) -> Result<AcquiredFrame<'_>, vk::Result> {
         let frame = self.frames.current();
         unsafe {
             self.context
@@ -480,10 +500,6 @@ impl BakaRender {
 
         self.swapchain.present(self.context.queue, image_index);
         self.frames.advance();
-    }
-
-    pub(crate) fn request_swapchain_recreation(&mut self) {
-        self.swapchain.needs_recreation = true;
     }
 }
 impl Drop for BakaRender {

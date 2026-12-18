@@ -10,12 +10,14 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod frame_pacer;
 mod panic_hook;
+mod render_control;
 mod render_thread;
 mod vulkan;
 mod window_state;
 use panic_hook::install_panic_hook;
+use render_control::RenderControl;
 use std::sync::Arc;
-use window_state::{InputState, WindowState};
+use window_state::WindowState;
 
 thread_local! {
     static MAIN_WINDOW: RefCell<Option<Rc<Window>>> = const { RefCell::new(None) };
@@ -70,8 +72,8 @@ async fn main() {
     let mut event_pump = sdl_context.event_pump().unwrap();
     let (window_tx, window_rx) = watch::channel(WindowState::from_window(&window));
     EVENT_LOOP_RUNNING.store(true, Ordering::Release);
-    let input = Arc::new(InputState::default());
-    let render_thread = render_thread::spawn(window_rx, Arc::clone(&input));
+    let control = Arc::new(RenderControl::default());
+    let render_thread = render_thread::spawn(window_rx, Arc::clone(&control));
 
     info!("Starting the main loop");
     'events: while EVENT_LOOP_RUNNING.load(Ordering::Acquire) {
@@ -91,22 +93,18 @@ async fn main() {
                 Event::Window { win_event, .. } => {
                     refresh_window = true;
                     if matches!(win_event, WindowEvent::FocusLost | WindowEvent::Minimized) {
-                        input.clear();
+                        control.clear_input();
                     }
                 }
-                Event::MouseMotion { xrel, yrel, .. } => input.add_motion(xrel, yrel),
-                Event::KeyUp { keycode: Some(key), .. } => input.set_key(key, false),
+                Event::MouseMotion { xrel, yrel, .. } => control.add_motion(xrel, yrel),
+                Event::KeyUp { keycode: Some(key), .. } => control.set_key(key, false),
                 Event::KeyDown {
                     keycode: Some(key),
                     keymod,
                     repeat,
                     ..
-                } => {
-                    if !repeat {
-                        input.set_key(key, true);
-                    }
-                    handle_key_down_event(key, keymod, repeat);
-                }
+                } => control.handle_key_down_event(key, keymod, repeat), //里面会set_key
+
                 _ => {}
             }
         }
@@ -138,8 +136,6 @@ fn destroy_render_thread(
     }
     render_thread.join().expect("Render thread panicked");
 }
-
-fn handle_key_down_event(_keycode: sdl3::keyboard::Keycode, _keymod: sdl3::keyboard::Mod, _repeat: bool) {}
 
 fn run_on_main_thread_sync<F, R>(f: F) -> Result<R, sdl3::Error>
 where

@@ -121,4 +121,3 @@ fn save_pipeline(db: &Database, hash: u64, binary: &[u8]) -> Result<(), redb::Er
     txn.commit()?;
     Ok(())
 }
-
