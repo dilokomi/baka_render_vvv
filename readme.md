@@ -10,9 +10,7 @@
 
 自己维护传统管线后端而不是使用兼容层
 
-兼容层虽然只用fast link但是不保证一定不会卡顿,因为并不会创建全部的library.
-
-许多新的移动设备也是不支持shader object的.这些设备性能通常足够,卡顿是不可接受的.
+许多新的移动设备不支持shader object或是Graphics pipeline libraries Fast Linking.这些设备性能通常足够,卡顿是不可接受的.
 
 ## 着色器接口要求
 
