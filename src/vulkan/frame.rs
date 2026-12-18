@@ -5,7 +5,7 @@ use std::sync::Arc;
 pub(super) const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(super) struct FrameIndex(usize);
+struct FrameIndex(usize);
 
 pub(super) struct FrameManager {
     slots: [FrameResources; MAX_FRAMES_IN_FLIGHT],
@@ -18,10 +18,6 @@ impl FrameManager {
             slots,
             current: FrameIndex::default(),
         }
-    }
-
-    pub(super) fn index(&self) -> FrameIndex {
-        self.current
     }
 
     pub(super) fn current(&self) -> &FrameResources {

@@ -5,7 +5,6 @@ mod shader_object;
 
 use super::pipeline_layouts_manager::{PipelineDescriptorSetId, PipelineLayoutsManager};
 use crate::vulkan::context::{DeviceContext, RenderFeatures};
-use crate::vulkan::frame::FrameIndex;
 use ash::vk;
 use std::ffi::CStr;
 use std::sync::Arc;
@@ -112,11 +111,10 @@ pub(crate) use compilation::StageProgress;
 
 pub(super) trait GraphicsShaderBackend {
     fn is_shader_object(&self) -> bool;
-    fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey, frame_index: FrameIndex);
+    fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey);
 
     fn initial_compilation_complete(&self) -> bool;
     fn initial_compilation_progress(&self) -> Vec<StageProgress>;
-    fn release_frame(&mut self, frame_index: FrameIndex);
     fn request_shutdown(&mut self);
 }
 
@@ -152,7 +150,7 @@ impl GraphicsShaderBackend for EmptyBackend {
         unreachable!("Cannot query the backend during a switch")
     }
 
-    fn bind_graphics_state(&mut self, _: vk::CommandBuffer, _: GraphicsStateKey, _: FrameIndex) {
+    fn bind_graphics_state(&mut self, _: vk::CommandBuffer, _: GraphicsStateKey) {
         unreachable!("Cannot draw during a backend switch")
     }
 
@@ -162,10 +160,6 @@ impl GraphicsShaderBackend for EmptyBackend {
 
     fn initial_compilation_progress(&self) -> Vec<StageProgress> {
         unreachable!("Cannot query compilation during a backend switch")
-    }
-
-    fn release_frame(&mut self, _: FrameIndex) {
-        unreachable!("Cannot release a frame during a backend switch")
     }
 
     // 新后端初始化失败时，渲染器的析构路径仍可安全请求关闭。

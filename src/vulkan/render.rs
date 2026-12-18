@@ -339,8 +339,7 @@ impl BakaRender {
 
             let color_formats = ColorFormatsId::from_swapchain_format(self.swapchain.format.format);
             let key = GraphicsStateKey::main(color_formats);
-            self.shader_backend
-                .bind_graphics_state(command_buffer, key, self.frames.index());
+            self.shader_backend.bind_graphics_state(command_buffer, key);
             device.cmd_set_viewport_with_count(
                 command_buffer,
                 &[vk::Viewport::default()
@@ -461,7 +460,6 @@ impl BakaRender {
                 .wait_for_fences(&[frame.in_flight], true, u64::MAX)
                 .expect("Failed to wait for the frame fence");
         }
-        self.shader_backend.release_frame(self.frames.index());
         let image = self.swapchain.acquire_next_image(frame.image_available)?;
         Ok(AcquiredFrame { renderer: self, image })
     }

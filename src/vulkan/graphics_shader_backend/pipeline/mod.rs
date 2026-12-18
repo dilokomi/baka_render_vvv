@@ -4,7 +4,6 @@ mod creation;
 mod state;
 
 use crate::vulkan::context::DeviceContext;
-use crate::vulkan::frame::FrameIndex;
 use ash::vk;
 use cache::PipelineCache;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,11 +17,6 @@ use super::{
 use crate::vulkan::context::RenderFeatures;
 use creation::PipelineLibraries;
 
-struct FastLink {
-    handle: vk::Pipeline,
-    last_used_frame_index: FrameIndex,
-}
-
 struct PipelineStore {
     vulkan_device: Arc<DeviceContext>,
     pipeline_cache: PipelineCache,
@@ -31,7 +25,7 @@ struct PipelineStore {
     pipeline_layouts_manager: Arc<PipelineLayoutsManager>,
     // 每个槽位只发布一次最终管线，直到 GPU 空闲且预热结束后统一销毁。
     pipelines: [OnceLock<vk::Pipeline>; GraphicsStateKey::COUNT],
-    render_features: RenderFeatures,
+    fast_linking: bool,
     occupied_slot_count: AtomicUsize, // 已占用的槽位数，包含编译中的管线
 }
 
@@ -59,41 +53,29 @@ impl PipelineStore {
             pipeline_cache,
             shader_module,
             pipeline_layouts_manager,
-            render_features,
+            fast_linking: render_features
+                .contains(RenderFeatures::GraphicsPipelineLibrary | RenderFeatures::GraphicsPipelineLibraryFastLinking),
             pipelines: std::array::from_fn(|_| OnceLock::new()),
             occupied_slot_count: AtomicUsize::new(0),
         }
     }
 
-    fn get_or_create_final_pipeline(&self, key: GraphicsStateKey) -> vk::Pipeline {
+    fn get_or_create_pipeline(&self, key: GraphicsStateKey) -> vk::Pipeline {
         let index = usize::from(key);
         // get_or_init保证只执行一次(其他会阻塞)
         *self.pipelines[index].get_or_init(|| {
             self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
-            if !self.render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
+            if self.libraries.is_none() {
                 return self.compile_pipeline(key);
             }
 
-            self.link_pipeline(key, vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT)
-                .expect("Failed to link an optimized pipeline")
+            let flags = if self.fast_linking {
+                vk::PipelineCreateFlags::empty()
+            } else {
+                vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT
+            };
+            self.link_pipeline(key, flags).expect("Failed to link pipeline")
         })
-    }
-
-    fn try_optimized_link(&self, key: GraphicsStateKey) -> Option<vk::Pipeline> {
-        let flags =
-            vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
-        let handle = match self.link_pipeline(key, flags) {
-            Ok(handle) => handle,
-            Err(vk::Result::PIPELINE_COMPILE_REQUIRED) => return None,
-            Err(err) => panic!("Failed to link an optimized pipeline: {err:?}"),
-        };
-
-        // 仅首次绑定时探测缓存，登记 Fast Link 后才会提交此索引的后台任务。
-        self.pipelines[usize::from(key)]
-            .set(handle)
-            .expect("Pipeline already published");
-        self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
-        Some(handle)
     }
 }
 
@@ -114,8 +96,6 @@ impl Drop for PipelineStore {
 pub(super) struct PipelineBackend {
     dispatcher: CompilationDispatcher,
     store: Arc<PipelineStore>,
-    fast_links: Box<[Option<FastLink>]>,
-    fast_link_count: usize,
 }
 
 impl PipelineBackend {
@@ -126,56 +106,8 @@ impl PipelineBackend {
     ) -> Self {
         let store = Arc::new(PipelineStore::new(vulkan_device, render_features, pipeline_layouts_manager));
         let plan = compilation::create_plan(&store);
-        let fast_linking = plan.optimize.is_some();
-        let fast_links = if fast_linking {
-            std::iter::repeat_with(|| None).take(GraphicsStateKey::COUNT).collect()
-        } else {
-            Box::default()
-        };
         let dispatcher = CompilationDispatcher::new(plan);
-        Self {
-            store,
-            dispatcher,
-            fast_links,
-            fast_link_count: 0,
-        }
-    }
-
-    fn get_or_create_pipeline(&mut self, key: GraphicsStateKey, frame_index: FrameIndex) -> vk::Pipeline {
-        //fast_links初始是充满None的,并不是空的
-        if self.fast_links.is_empty() {
-            //里面是get_or_init
-            return self.store.get_or_create_final_pipeline(key);
-        }
-        let index = usize::from(key);
-        if let Some(&handle) = self.store.pipelines[index].get() {
-            return handle;
-        }
-        if let Some(fast_link) = &mut self.fast_links[index] {
-            fast_link.last_used_frame_index = frame_index;
-            return fast_link.handle;
-        }
-        //如果缓存能直接给优化管线那就没必要编译fastlink
-        if let Some(handle) = self.store.try_optimized_link(key) {
-            return handle;
-        }
-        let handle = self
-            .store
-            .link_pipeline(key, vk::PipelineCreateFlags::empty())
-            .expect("Failed to create a fast-linked pipeline");
-        self.register_fast_link(index, handle, frame_index)
-    }
-
-    fn register_fast_link(&mut self, index: usize, handle: vk::Pipeline, frame_index: FrameIndex) -> vk::Pipeline {
-        let fast_link_slot = &mut self.fast_links[index];
-        assert!(fast_link_slot.is_none(), "Fast Link already registered");
-        *fast_link_slot = Some(FastLink {
-            handle,
-            last_used_frame_index: frame_index,
-        });
-        self.fast_link_count += 1;
-        self.dispatcher.submit(index);
-        handle
+        Self { dispatcher, store }
     }
 }
 
@@ -184,8 +116,8 @@ impl GraphicsShaderBackend for PipelineBackend {
         false
     }
 
-    fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey, frame_index: FrameIndex) {
-        let pipeline = self.get_or_create_pipeline(key, frame_index);
+    fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey) {
+        let pipeline = self.store.get_or_create_pipeline(key);
         unsafe {
             self.store
                 .vulkan_device
@@ -201,34 +133,7 @@ impl GraphicsShaderBackend for PipelineBackend {
         self.dispatcher.initial_compilation_progress()
     }
 
-    fn release_frame(&mut self, frame_index: FrameIndex) {
-        if self.fast_links.is_empty() {
-            return;
-        }
-        // 帧槽的 Fence 已完成，只回收已有最终管线且最后一次使用属于该帧槽的 Fast Link。
-        if self.fast_link_count != 0 {
-            for (link, slot) in self.fast_links.iter_mut().zip(&self.store.pipelines) {
-                if let Some(link) = link.take_if(|link| link.last_used_frame_index == frame_index && slot.get().is_some()) {
-                    unsafe { self.store.vulkan_device.destroy_pipeline(link.handle, None) };
-                    self.fast_link_count -= 1;
-                    if self.fast_link_count == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
     fn request_shutdown(&mut self) {
         self.dispatcher.request_shutdown();
-    }
-}
-
-impl Drop for PipelineBackend {
-    fn drop(&mut self) {
-        self.request_shutdown();
-        for link in std::mem::take(&mut self.fast_links).into_iter().flatten() {
-            unsafe { self.store.vulkan_device.destroy_pipeline(link.handle, None) };
-        }
     }
 }

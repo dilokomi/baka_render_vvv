@@ -1,8 +1,7 @@
-use super::super::compilation::{CacheCallbacks, CompilationPlan, CompilationStage, CompileFn};
+use super::super::compilation::{CacheCallbacks, CompilationPlan, CompilationStage};
 use super::creation::LibraryKey;
 use super::{
-    ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineStore, RenderFeatures, VertexInputId,
-    VertexShader,
+    ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineStore, VertexInputId, VertexShader,
 };
 use std::sync::{Arc, atomic::Ordering};
 use strum::{EnumCount, VariantArray};
@@ -49,27 +48,16 @@ impl From<GraphicsStateKey> for usize {
 }
 
 pub(super) fn create_plan(store: &Arc<PipelineStore>) -> CompilationPlan {
-    let mut initial_stages = Vec::new();
+    let mut stages = Vec::new();
     if store.libraries.is_some() {
-        initial_stages.push(library_stage(Arc::clone(store)));
+        stages.push(library_stage(Arc::clone(store)));
     }
-
-    // Fast Linking 只预热库，随后常驻后台按渲染线程提交的槽位执行 LTO。
-    let optimize: Option<CompileFn> = if store
-        .render_features
-        .contains(RenderFeatures::GraphicsPipelineLibraryFastLinking | RenderFeatures::PipelineCreationCacheControl)
-    {
-        let store = Arc::clone(store);
-        Some(Arc::new(move |index| {
-            store.get_or_create_final_pipeline(GraphicsStateKey::from_index(index));
-        }))
-    } else {
-        initial_stages.push(pipeline_stage(Arc::clone(store)));
-        None
-    };
+    //只有在不支持fast link的时候才需要预热完整的管线
+    if !store.fast_linking {
+        stages.push(pipeline_stage(Arc::clone(store)));
+    }
     CompilationPlan {
-        initial_stages,
-        optimize,
+        stages,
         cache: Some(cache_callbacks(store)),
     }
 }
@@ -90,7 +78,7 @@ fn pipeline_stage(store: Arc<PipelineStore>) -> CompilationStage {
     CompilationStage {
         count: GraphicsStateKey::COUNT,
         compile: Arc::new(move |index| {
-            store.get_or_create_final_pipeline(GraphicsStateKey::from_index(index));
+            store.get_or_create_pipeline(GraphicsStateKey::from_index(index));
         }),
     }
 }

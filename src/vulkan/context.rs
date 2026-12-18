@@ -10,12 +10,11 @@ const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 bitflags! {
     #[derive(Debug, Clone, Copy)]
     pub(super) struct RenderFeatures: u64 {
-        const ColorSpace                = 1<<0;
-        const HDRMetadata               = 1<<1;
-        const GraphicsPipelineLibrary   = 1<<2;
-        const ShaderObject              = 1<<3;
-        const GraphicsPipelineLibraryFastLinking = 1<<4;
-        const PipelineCreationCacheControl = 1<<5;
+        const ColorSpace                            = 1<<0;
+        const HDRMetadata                           = 1<<1;
+        const GraphicsPipelineLibrary               = 1<<2;
+        const ShaderObject                          = 1<<3;
+        const GraphicsPipelineLibraryFastLinking    = 1<<4;
     }
 }
 
@@ -229,18 +228,13 @@ impl VulkanContext {
             if Self::has_extension(&available_extensions, vk::EXT_HDR_METADATA_NAME) {
                 render_features.insert(RenderFeatures::HDRMetadata);
             }
-            let mut supported_cache_control = vk::PhysicalDevicePipelineCreationCacheControlFeatures::default();
             let mut supported_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
             let mut supported_graphics_pipeline_library = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
             let mut supported_features = vk::PhysicalDeviceFeatures2::default()
-                .push_next(&mut supported_cache_control)
                 .push_next(&mut supported_shader_object)
                 .push_next(&mut supported_graphics_pipeline_library);
             unsafe {
                 vulkan_instance.get_physical_device_features2(physical_device, &mut supported_features);
-            }
-            if supported_cache_control.pipeline_creation_cache_control == vk::TRUE {
-                render_features.insert(RenderFeatures::PipelineCreationCacheControl);
             }
             //extension和feature都要支持
             if Self::has_extension(&available_extensions, vk::EXT_SHADER_OBJECT_NAME)
@@ -351,8 +345,7 @@ impl VulkanContext {
         let mut enabled_features_1_2 = vk::PhysicalDeviceVulkan12Features::default();
         let mut enabled_features_1_3 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
-            .synchronization2(true)
-            .pipeline_creation_cache_control(render_features.contains(RenderFeatures::PipelineCreationCacheControl));
+            .synchronization2(true);
 
         let mut enabled_features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut enabled_features_1_1)
