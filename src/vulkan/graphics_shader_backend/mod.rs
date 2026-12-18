@@ -12,8 +12,7 @@ use std::sync::Arc;
 use strum_macros::{EnumCount, EnumIter, IntoStaticStr, VariantArray};
 
 use pipeline::PipelineBackend;
-use pipeline_layouts_manager::PipelineLayoutsManager;
-pub(super) use pipeline_layouts_manager::{PipelineDescriptorSetId, descriptor_pool_requirements};
+pub(super) use pipeline_layouts_manager::{PipelineDescriptorSetId, PipelineLayoutsManager, descriptor_pool_requirements};
 
 /// 内嵌的 SPIR-V shader
 const SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv"));
@@ -113,8 +112,7 @@ impl GraphicsStateKey {
 pub(crate) use compilation::StageProgress;
 
 pub(super) trait GraphicsShaderBackend {
-    fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout;
-    fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout];
+    fn is_shader_object(&self) -> bool;
     fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey, frame_index: FrameIndex);
 
     fn initial_compilation_complete(&self) -> bool;
@@ -123,13 +121,79 @@ pub(super) trait GraphicsShaderBackend {
     fn request_shutdown(&mut self);
 }
 
+fn select_shader_object(features: RenderFeatures, requested: Option<bool>) -> bool {
+    let supported = features.contains(RenderFeatures::ShaderObject);
+    if requested == Some(true) && !supported {
+        tracing::warn!("Shader Object is unavailable, using Pipeline");
+    }
+    requested.unwrap_or(true) && supported
+}
+
 pub(super) fn choose_backend(
     vulkan_device: Arc<DeviceContext>,
     render_features: RenderFeatures,
+    layouts: Arc<PipelineLayoutsManager>,
+    use_shader_object: Option<bool>,
 ) -> Box<dyn GraphicsShaderBackend> {
-    if render_features.contains(RenderFeatures::ShaderObject) {
-        Box::new(shader_object::ShaderObjectBackend::new(vulkan_device))
+    if select_shader_object(render_features, use_shader_object) {
+        tracing::info!("Initializing Shader Object backend");
+        Box::new(shader_object::ShaderObjectBackend::new(vulkan_device, layouts))
     } else {
-        Box::new(PipelineBackend::new(vulkan_device, render_features))
+        tracing::info!("Initializing Pipeline backend");
+        Box::new(PipelineBackend::new(vulkan_device, render_features, layouts))
     }
+}
+
+// 仅在同步切换期间占位，让渲染器始终持有 Box<dyn GraphicsShaderBackend>。
+// 它不持有 GPU 资源或数据库锁，也不能参与绘制。
+struct EmptyBackend;
+
+impl GraphicsShaderBackend for EmptyBackend {
+    fn is_shader_object(&self) -> bool {
+        unreachable!("Cannot query the backend during a switch")
+    }
+
+    fn bind_graphics_state(&mut self, _: vk::CommandBuffer, _: GraphicsStateKey, _: FrameIndex) {
+        unreachable!("Cannot draw during a backend switch")
+    }
+
+    fn initial_compilation_complete(&self) -> bool {
+        unreachable!("Cannot query compilation during a backend switch")
+    }
+
+    fn initial_compilation_progress(&self) -> Vec<StageProgress> {
+        unreachable!("Cannot query compilation during a backend switch")
+    }
+
+    fn release_frame(&mut self, _: FrameIndex) {
+        unreachable!("Cannot release a frame during a backend switch")
+    }
+
+    // 新后端初始化失败时，渲染器的析构路径仍可安全请求关闭。
+    fn request_shutdown(&mut self) {}
+}
+
+pub(super) fn switch_backend(
+    backend: &mut Box<dyn GraphicsShaderBackend>,
+    device: &Arc<DeviceContext>,
+    features: RenderFeatures,
+    layouts: &Arc<PipelineLayoutsManager>,
+    use_shader_object: bool,
+) {
+    if backend.is_shader_object() == select_shader_object(features, Some(use_shader_object)) {
+        return;
+    }
+
+    backend.request_shutdown();
+    unsafe {
+        device
+            .device_wait_idle()
+            .expect("Failed to wait for device before switching graphics backend");
+    }
+
+    // 直接赋值 choose_backend(...) 会先构造新后端，再销毁旧后端。
+    // 此时旧后端仍独占 pipeline.cache，新后端打开 redb 会失败。
+    // 先换入空后端并销毁旧后端，等编译任务结束、缓存落盘、文件锁释放后再创建新后端。
+    drop(std::mem::replace(backend, Box::new(EmptyBackend)));
+    *backend = choose_backend(Arc::clone(device), features, Arc::clone(layouts), Some(use_shader_object));
 }

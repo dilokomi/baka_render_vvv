@@ -2,6 +2,7 @@ mod buffer;
 mod context;
 mod frame;
 mod graphics_shader_backend;
+pub(crate) use graphics_shader_backend::StageProgress;
 pub(super) mod render;
 mod swapchain;
 use glam::{Vec2, Vec3};

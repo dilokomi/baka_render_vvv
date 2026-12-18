@@ -58,7 +58,8 @@ pub(super) struct Swapchain {
     present_mode: vk::PresentModeKHR,
     pub(super) format: vk::SurfaceFormatKHR,
     pub(super) extent: vk::Extent2D,
-    pub(super) needs_recreation: bool,
+    window_state: WindowState,
+    needs_recreation: bool,
     images: Vec<SwapchainImage>,
 }
 
@@ -79,6 +80,7 @@ impl Swapchain {
             present_mode: vk::PresentModeKHR::default(),
             format: vk::SurfaceFormatKHR::default(),
             extent: vk::Extent2D::default(),
+            window_state: *window,
             needs_recreation: true,
             images: Vec::new(),
         };
@@ -86,7 +88,15 @@ impl Swapchain {
         swapchain
     }
 
-    pub(super) fn recreate(&mut self, context: &VulkanContext, window: &WindowState) {
+    pub(super) fn ensure_ready(&mut self, context: &VulkanContext, window: &WindowState) -> bool {
+        if self.needs_recreation || window.requires_recreation(self.window_state) {
+            //这里重建
+            self.recreate(context, window);
+        }
+        !self.needs_recreation
+    }
+
+    fn recreate(&mut self, context: &VulkanContext, window: &WindowState) {
         let physical_device = context.vulkan_physical_device;
         let surface_loader = &context.surface_loader;
         let surface = context.vulkan_surface;
@@ -148,6 +158,7 @@ impl Swapchain {
             self.set_hdr_metadata();
         }
         self.create_image_resources();
+        self.window_state = *window;
         self.needs_recreation = false;
     }
 

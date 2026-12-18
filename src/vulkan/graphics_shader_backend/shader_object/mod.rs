@@ -16,7 +16,7 @@ use strum::EnumCount;
 struct ShaderStore {
     device: Arc<DeviceContext>,
     loader: ash::ext::shader_object::Device,
-    layouts: PipelineLayoutsManager,
+    layouts: Arc<PipelineLayoutsManager>,
     cache: Arc<cache::ShaderObjectCache>,
     spirv: Box<[u32]>,
     vertex_shaders: [[OnceLock<vk::ShaderEXT>; PipelineDescriptorSetId::COUNT]; VertexShader::COUNT],
@@ -44,10 +44,10 @@ pub(super) struct ShaderObjectBackend {
 }
 
 impl ShaderObjectBackend {
-    pub(super) fn new(device: Arc<DeviceContext>) -> Self {
+    pub(super) fn new(device: Arc<DeviceContext>, layouts: Arc<PipelineLayoutsManager>) -> Self {
         let store = Arc::new(ShaderStore {
             loader: ash::ext::shader_object::Device::new(device.instance(), &device),
-            layouts: PipelineLayoutsManager::new(Arc::clone(&device)),
+            layouts,
             cache: Arc::new(cache::ShaderObjectCache::open().expect("Failed to initialize shader object cache")),
             spirv: ash::util::read_spv(&mut std::io::Cursor::new(SHADER_SPV))
                 .expect("Invalid SPIR-V")
@@ -62,12 +62,8 @@ impl ShaderObjectBackend {
 }
 
 impl GraphicsShaderBackend for ShaderObjectBackend {
-    fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
-        self.store.layouts.pipeline_layout(id)
-    }
-
-    fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
-        self.store.layouts.descriptor_set_layouts(id)
+    fn is_shader_object(&self) -> bool {
+        true
     }
 
     fn bind_graphics_state(&mut self, cmd: vk::CommandBuffer, key: GraphicsStateKey, _frame_index: FrameIndex) {

@@ -28,7 +28,7 @@ struct PipelineStore {
     pipeline_cache: PipelineCache,
     shader_module: vk::ShaderModule,
     libraries: Option<Box<PipelineLibraries>>,
-    pipeline_layouts_manager: PipelineLayoutsManager,
+    pipeline_layouts_manager: Arc<PipelineLayoutsManager>,
     // 每个槽位只发布一次最终管线，直到 GPU 空闲且预热结束后统一销毁。
     pipelines: [OnceLock<vk::Pipeline>; GraphicsStateKey::COUNT],
     render_features: RenderFeatures,
@@ -36,7 +36,11 @@ struct PipelineStore {
 }
 
 impl PipelineStore {
-    fn new(vulkan_device: Arc<DeviceContext>, render_features: RenderFeatures) -> Self {
+    fn new(
+        vulkan_device: Arc<DeviceContext>,
+        render_features: RenderFeatures,
+        pipeline_layouts_manager: Arc<PipelineLayoutsManager>,
+    ) -> Self {
         let pipeline_cache = PipelineCache::open(Arc::clone(&vulkan_device));
         let shader_module = unsafe {
             let mut cursor = std::io::Cursor::new(SHADER_SPV);
@@ -46,7 +50,6 @@ impl PipelineStore {
                 .expect("Failed to create a shader module")
         };
 
-        let pipeline_layouts_manager = PipelineLayoutsManager::new(Arc::clone(&vulkan_device));
         let libraries = render_features
             .contains(RenderFeatures::GraphicsPipelineLibrary)
             .then(|| Box::new(PipelineLibraries::new(Arc::clone(&vulkan_device))));
@@ -116,8 +119,12 @@ pub(super) struct PipelineBackend {
 }
 
 impl PipelineBackend {
-    pub(super) fn new(vulkan_device: Arc<DeviceContext>, render_features: RenderFeatures) -> Self {
-        let store = Arc::new(PipelineStore::new(vulkan_device, render_features));
+    pub(super) fn new(
+        vulkan_device: Arc<DeviceContext>,
+        render_features: RenderFeatures,
+        pipeline_layouts_manager: Arc<PipelineLayoutsManager>,
+    ) -> Self {
+        let store = Arc::new(PipelineStore::new(vulkan_device, render_features, pipeline_layouts_manager));
         let plan = compilation::create_plan(&store);
         let fast_linking = plan.optimize.is_some();
         let fast_links = if fast_linking {
@@ -173,12 +180,10 @@ impl PipelineBackend {
 }
 
 impl GraphicsShaderBackend for PipelineBackend {
-    fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
-        self.store.pipeline_layouts_manager.descriptor_set_layouts(id)
+    fn is_shader_object(&self) -> bool {
+        false
     }
-    fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
-        self.store.pipeline_layouts_manager.pipeline_layout(id)
-    }
+
     fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey, frame_index: FrameIndex) {
         let pipeline = self.get_or_create_pipeline(key, frame_index);
         unsafe {

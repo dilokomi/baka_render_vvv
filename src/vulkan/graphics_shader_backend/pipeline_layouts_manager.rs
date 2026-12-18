@@ -102,7 +102,7 @@ fn descriptor_pool_sizes(
     pool_sizes
 }
 
-pub(super) struct PipelineLayoutsManager {
+pub(in crate::vulkan) struct PipelineLayoutsManager {
     vulkan_device: Arc<DeviceContext>,
     descriptor_set_layouts: [vk::DescriptorSetLayout; DescriptorSetLayoutId::COUNT],
     descriptor_set_layouts_by_pipeline: [Box<[vk::DescriptorSetLayout]>; PipelineDescriptorSetId::COUNT],
@@ -110,7 +110,7 @@ pub(super) struct PipelineLayoutsManager {
 }
 
 impl PipelineLayoutsManager {
-    pub(super) fn new(vulkan_device: Arc<DeviceContext>) -> Self {
+    pub(in crate::vulkan) fn new(vulkan_device: Arc<DeviceContext>) -> Self {
         let mut layout_iter = DescriptorSetLayoutId::iter();
         let descriptor_set_layouts: [vk::DescriptorSetLayout; DescriptorSetLayoutId::COUNT] = std::array::from_fn(|_| {
             let bindings = layout_iter.next().unwrap().bindings();
@@ -142,10 +142,10 @@ impl PipelineLayoutsManager {
             pipeline_layouts,
         }
     }
-    pub(super) fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
+    pub(in crate::vulkan) fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
         &self.descriptor_set_layouts_by_pipeline[id as usize]
     }
-    pub(super) fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
+    pub(in crate::vulkan) fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.pipeline_layouts[id as usize]
     }
 }
