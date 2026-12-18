@@ -163,9 +163,11 @@ impl PipelineStore {
 
     fn create_library(&self, part: Parts, info: vk::GraphicsPipelineCreateInfo<'_>) -> vk::Pipeline {
         let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
-        let info = info
-            .flags(vk::PipelineCreateFlags::LIBRARY_KHR | vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT)
-            .push_next(&mut library);
+        let mut flags = vk::PipelineCreateFlags::LIBRARY_KHR;
+        if !self.fast_linking {
+            flags |= vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT;
+        }
+        let info = info.flags(flags).push_next(&mut library);
         self.create_pipeline(info)
             .expect("Failed to create a graphics pipeline library")
     }

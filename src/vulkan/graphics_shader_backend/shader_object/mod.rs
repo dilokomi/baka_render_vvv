@@ -5,8 +5,8 @@ mod state;
 
 use super::compilation::CompilationDispatcher;
 use super::{
-    DeviceContext, FragmentShader, FrameIndex, GraphicsShaderBackend, GraphicsStateKey, PipelineDescriptorSetId,
-    PipelineLayoutsManager, SHADER_SPV, StageProgress, VertexShader,
+    DeviceContext, FragmentShader, GraphicsShaderBackend, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager,
+    SHADER_SPV, StageProgress, VertexShader,
 };
 use ash::vk;
 use compilation::ShaderEntry;
@@ -66,7 +66,7 @@ impl GraphicsShaderBackend for ShaderObjectBackend {
         true
     }
 
-    fn bind_graphics_state(&mut self, cmd: vk::CommandBuffer, key: GraphicsStateKey, _frame_index: FrameIndex) {
+    fn bind_graphics_state(&mut self, cmd: vk::CommandBuffer, key: GraphicsStateKey) {
         let layout = key.descriptor_set_layouts;
         let vertex = self.store.get_or_create_shader(ShaderEntry::Vertex(key.vertex), layout);
         let fragment = self.store.get_or_create_shader(ShaderEntry::Fragment(key.fragment), layout);
@@ -87,8 +87,6 @@ impl GraphicsShaderBackend for ShaderObjectBackend {
     fn initial_compilation_progress(&self) -> Vec<StageProgress> {
         self.dispatcher.initial_compilation_progress()
     }
-
-    fn release_frame(&mut self, _frame_index: FrameIndex) {}
 
     fn request_shutdown(&mut self) {
         self.dispatcher.request_shutdown();

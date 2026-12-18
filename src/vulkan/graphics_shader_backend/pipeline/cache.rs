@@ -75,6 +75,8 @@ impl PipelineCache {
 
 impl Drop for PipelineCache {
     fn drop(&mut self) {
+        // 预热任务结束后，运行时按需链接仍可能更新缓存。
+        self.flush();
         unsafe {
             self.vulkan_device
                 .destroy_pipeline_cache(*self.handle.get_mut().unwrap(), None)

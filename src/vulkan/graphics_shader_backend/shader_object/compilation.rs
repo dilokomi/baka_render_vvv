@@ -39,14 +39,13 @@ pub(super) fn create_plan(store: &Arc<ShaderStore>) -> CompilationPlan {
     let cache = store.cache.callbacks();
     let store = Arc::clone(store);
     CompilationPlan {
-        initial_stages: vec![CompilationStage {
+        stages: vec![CompilationStage {
             count: shader_entries.len(),
             compile: Arc::new(move |i| {
                 let (shader_entry, layout) = shader_entries[i];
                 store.get_or_create_shader(shader_entry, layout);
             }),
         }],
-        optimize: None,
         cache: Some(cache),
     }
 }
