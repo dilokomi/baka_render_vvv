@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ash::vk;
 use strum::{EnumCount, IntoEnumIterator};
-use strum_macros::{EnumCount, EnumIter};
+use strum_macros::{EnumCount, EnumIter, VariantArray};
 
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, EnumIter)]
@@ -30,7 +30,7 @@ impl DescriptorSetLayoutId {
 }
 
 #[repr(usize)]
-#[derive(Clone, Copy, EnumCount, EnumIter, strum_macros::IntoStaticStr, strum_macros::VariantArray)]
+#[derive(Clone, Copy, EnumCount, EnumIter, VariantArray)]
 pub(in crate::vulkan) enum PipelineDescriptorSetId {
     Mesh,
 }
