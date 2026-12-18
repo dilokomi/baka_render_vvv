@@ -74,7 +74,7 @@ pub(super) fn create_plan(store: &Arc<PipelineStore>) -> CompilationPlan {
     }
 }
 
-// 初始化阶段使用临时的连续索引，阶段结束时随闭包释放键表。
+// 管线库预热使用临时的连续索引，阶段结束时随闭包释放键表。
 fn library_stage(store: Arc<PipelineStore>) -> CompilationStage {
     let keys: Box<[_]> = LibraryKey::all().collect();
     CompilationStage {
@@ -86,11 +86,11 @@ fn library_stage(store: Arc<PipelineStore>) -> CompilationStage {
 }
 
 fn pipeline_stage(store: Arc<PipelineStore>) -> CompilationStage {
-    let keys: Box<[_]> = PipelineStore::all_pipeline_keys().collect();
+    // 每个槽位对应一种完整的状态组合，包括当前渲染路径未使用的组合。
     CompilationStage {
-        count: keys.len(),
-        compile: Arc::new(move |i| {
-            store.get_or_create_final_pipeline(keys[i]);
+        count: GraphicsStateKey::COUNT,
+        compile: Arc::new(move |index| {
+            store.get_or_create_final_pipeline(GraphicsStateKey::from_index(index));
         }),
     }
 }
@@ -110,5 +110,12 @@ fn cache_callbacks(store: &Arc<PipelineStore>) -> CacheCallbacks {
             true
         }),
         flush: Arc::new(move || writer.flush_cache()),
+    }
+}
+
+#[test]
+fn pipeline_indices_round_trip() {
+    for index in 0..GraphicsStateKey::COUNT {
+        assert_eq!(usize::from(GraphicsStateKey::from_index(index)), index);
     }
 }
