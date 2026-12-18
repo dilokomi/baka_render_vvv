@@ -11,10 +11,8 @@ use std::{mem::offset_of, time};
 use tracing::info;
 
 use super::frame::{FrameManager, FrameResources, MAX_FRAMES_IN_FLIGHT};
-use super::graphics_shader_backend::{
-    ColorFormatsId, GraphicsShaderBackend, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager, choose_backend,
-    descriptor_pool_requirements,
-};
+use super::graphics_shader_backend::{ColorFormatsId, GraphicsShaderBackend, GraphicsStateKey, choose_backend};
+use super::pipeline_layouts_manager::{PipelineDescriptorSetId, PipelineLayoutsManager, descriptor_pool_requirements};
 use super::swapchain::{ImageIndex, Swapchain};
 use super::{INDICES, VERTICES};
 
