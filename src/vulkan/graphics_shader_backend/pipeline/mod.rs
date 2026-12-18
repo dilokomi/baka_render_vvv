@@ -12,8 +12,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tracing::{error, warn};
 
-use strum::IntoEnumIterator;
-
 use super::compilation::CompilationDispatcher;
 use super::{
     ColorFormatsId, FragmentShader, GraphicsShaderBackend, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager,
@@ -152,10 +150,6 @@ impl PipelineStore {
         }
 
         self.last_cache_hash.store(hash, Ordering::Relaxed);
-    }
-
-    fn all_pipeline_keys() -> impl Iterator<Item = GraphicsStateKey> {
-        ColorFormatsId::iter().map(GraphicsStateKey::main)
     }
 }
 
