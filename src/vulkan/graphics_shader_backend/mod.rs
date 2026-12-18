@@ -8,7 +8,7 @@ use crate::vulkan::frame::FrameIndex;
 use ash::vk;
 use std::ffi::CStr;
 use std::sync::Arc;
-use strum_macros::{EnumCount, EnumIter, VariantArray};
+use strum_macros::{EnumCount, EnumIter, IntoStaticStr, VariantArray};
 
 use pipeline::PipelineBackend;
 use pipeline_layouts_manager::PipelineLayoutsManager;
@@ -28,7 +28,7 @@ macro_rules! shader_entries {
     ($name:ident { $($entry:ident),+ $(,)? }) => {
         #[allow(non_camel_case_types)]
         #[repr(usize)]
-        #[derive(Clone, Copy, EnumCount, EnumIter, VariantArray)]
+        #[derive(Clone, Copy, EnumCount, EnumIter, VariantArray, IntoStaticStr)]
         pub(super) enum $name { $($entry),+ }
 
         impl $name {
