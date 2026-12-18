@@ -1,4 +1,4 @@
-use crate::vulkan::context::DeviceContext;
+use super::context::DeviceContext;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -31,7 +31,7 @@ impl DescriptorSetLayoutId {
 
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, EnumIter, VariantArray)]
-pub enum PipelineDescriptorSetId {
+pub(super) enum PipelineDescriptorSetId {
     Mesh,
 }
 
@@ -59,7 +59,7 @@ impl PipelineDescriptorSetId {
     }
 }
 
-pub fn descriptor_pool_requirements(frame_count: u32) -> (u32, Vec<vk::DescriptorPoolSize>) {
+pub(super) fn descriptor_pool_requirements(frame_count: u32) -> (u32, Vec<vk::DescriptorPoolSize>) {
     pool_requirements_for_layouts(
         frame_count,
         PipelineDescriptorSetId::iter().flat_map(|id| id.layout_ids().iter().copied()),
@@ -102,7 +102,7 @@ fn descriptor_pool_sizes(
     pool_sizes
 }
 
-pub struct PipelineLayoutsManager {
+pub(super) struct PipelineLayoutsManager {
     vulkan_device: Arc<DeviceContext>,
     descriptor_set_layouts: [vk::DescriptorSetLayout; DescriptorSetLayoutId::COUNT],
     descriptor_set_layouts_by_pipeline: [Box<[vk::DescriptorSetLayout]>; PipelineDescriptorSetId::COUNT],
@@ -110,7 +110,7 @@ pub struct PipelineLayoutsManager {
 }
 
 impl PipelineLayoutsManager {
-    pub fn new(vulkan_device: Arc<DeviceContext>) -> Self {
+    pub(super) fn new(vulkan_device: Arc<DeviceContext>) -> Self {
         let mut layout_iter = DescriptorSetLayoutId::iter();
         let descriptor_set_layouts: [vk::DescriptorSetLayout; DescriptorSetLayoutId::COUNT] = std::array::from_fn(|_| {
             let bindings = layout_iter.next().unwrap().bindings();
@@ -142,10 +142,10 @@ impl PipelineLayoutsManager {
             pipeline_layouts,
         }
     }
-    pub fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
+    pub(super) fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
         &self.descriptor_set_layouts_by_pipeline[id as usize]
     }
-    pub fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
+    pub(super) fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
         self.pipeline_layouts[id as usize]
     }
 }
