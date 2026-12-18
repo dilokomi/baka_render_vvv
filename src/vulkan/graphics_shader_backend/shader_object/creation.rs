@@ -14,7 +14,7 @@ impl ShaderStore {
                 .next_stage(next)
                 .name(shader_entry.name())
                 .set_layouts(self.layouts.descriptor_set_layouts(layout));
-            let key = shader_entry.cache_key(layout);
+            let key = self.cache.key(shader_entry, layout);
             match self.cache.load(key) {
                 Ok(Some(data)) => {
                     let bytes = data.value();
