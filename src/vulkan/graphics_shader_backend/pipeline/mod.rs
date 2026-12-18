@@ -1,3 +1,4 @@
+mod cache;
 mod compilation;
 mod creation;
 mod state;
@@ -5,12 +6,9 @@ mod state;
 use crate::vulkan::context::DeviceContext;
 use crate::vulkan::frame::FrameIndex;
 use ash::vk;
-use std::fs;
-use std::hash::{DefaultHasher, Hasher};
-use std::io::Write;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
-use tracing::{error, warn};
+use cache::PipelineCache;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use super::compilation::CompilationDispatcher;
 use super::{
@@ -20,8 +18,6 @@ use super::{
 use crate::vulkan::context::RenderFeatures;
 use creation::PipelineLibraries;
 
-const PIPELINE_CACHE_PATH: &str = "pipeline.cache";
-
 struct FastLink {
     handle: vk::Pipeline,
     last_used_frame_index: FrameIndex,
@@ -29,8 +25,7 @@ struct FastLink {
 
 struct PipelineStore {
     vulkan_device: Arc<DeviceContext>,
-    pipeline_cache: RwLock<vk::PipelineCache>, //这里使用锁是因为获取管线数据不在vulkan内部锁的范围内
-    last_cache_hash: AtomicU64,
+    pipeline_cache: PipelineCache,
     shader_module: vk::ShaderModule,
     libraries: Option<Box<PipelineLibraries>>,
     pipeline_layouts_manager: PipelineLayoutsManager,
@@ -42,23 +37,7 @@ struct PipelineStore {
 
 impl PipelineStore {
     fn new(vulkan_device: Arc<DeviceContext>, render_features: RenderFeatures) -> Self {
-        let initial_data = fs::read(PIPELINE_CACHE_PATH).ok();
-        let last_cache_hash = AtomicU64::new(initial_data.as_deref().map_or(0, Self::cache_hash));
-        let pipeline_cache = unsafe {
-            match vulkan_device.create_pipeline_cache(
-                &vk::PipelineCacheCreateInfo::default().initial_data(initial_data.as_deref().unwrap_or_default()),
-                None,
-            ) {
-                Ok(cache) => cache,
-                Err(e) => {
-                    warn!("Failed to create a pipeline cache with initial data: {}", e);
-                    vulkan_device
-                        .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-                        .expect("Failed to create a pipeline cache")
-                }
-            }
-        };
-        drop(initial_data);
+        let pipeline_cache = PipelineCache::open(Arc::clone(&vulkan_device));
         let shader_module = unsafe {
             let mut cursor = std::io::Cursor::new(SHADER_SPV);
             let shader_code = ash::util::read_spv(&mut cursor).expect("embedded SPIR-V is invalid");
@@ -74,8 +53,7 @@ impl PipelineStore {
         Self {
             libraries,
             vulkan_device,
-            pipeline_cache: RwLock::new(pipeline_cache),
-            last_cache_hash,
+            pipeline_cache,
             shader_module,
             pipeline_layouts_manager,
             render_features,
@@ -114,43 +92,6 @@ impl PipelineStore {
         self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
         Some(handle)
     }
-
-    fn cache_hash(data: &[u8]) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        hasher.write(data);
-        hasher.finish()
-    }
-
-    fn flush_cache(&self) {
-        let cache_data = {
-            //这里的写锁是为了和创建管线时的读锁互斥,vulkan不保证创建管线和获取缓存数据之间的同步
-            #[allow(clippy::readonly_write_lock)]
-            let cache = self.pipeline_cache.write().unwrap();
-            unsafe { self.vulkan_device.get_pipeline_cache_data(*cache) }.expect("Failed to get pipeline cache data")
-        };
-
-        let hash = Self::cache_hash(&cache_data);
-        if self.last_cache_hash.load(Ordering::Relaxed) == hash {
-            return;
-        }
-        //使用进程ID作为临时文件名的一部分,避免多个实例同时写入时冲突
-        //根本就不应该支持多实例
-        let tmp_path = format!("{PIPELINE_CACHE_PATH}.{}.tmp", std::process::id());
-        let result: std::io::Result<()> = (|| {
-            let mut file = fs::File::create(&tmp_path)?;
-            file.write_all(&cache_data)?;
-            file.sync_all()?;
-            fs::rename(&tmp_path, PIPELINE_CACHE_PATH)?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(&tmp_path); // 不留下半截临时文件
-            error!("Failed to flush the pipeline cache: {}", e);
-            return;
-        }
-
-        self.last_cache_hash.store(hash, Ordering::Relaxed);
-    }
 }
 
 impl Drop for PipelineStore {
@@ -163,8 +104,6 @@ impl Drop for PipelineStore {
         drop(self.libraries.take());
         unsafe {
             self.vulkan_device.destroy_shader_module(self.shader_module, None);
-            self.vulkan_device
-                .destroy_pipeline_cache(*self.pipeline_cache.get_mut().unwrap(), None);
         }
     }
 }

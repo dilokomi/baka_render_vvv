@@ -1,3 +1,4 @@
+mod cache;
 mod compilation;
 mod pipeline;
 mod pipeline_layouts_manager;
