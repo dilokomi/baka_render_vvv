@@ -4,12 +4,12 @@ use std::{ffi::CStr, sync::Arc};
 use strum::IntoEnumIterator;
 
 #[derive(Clone, Copy)]
-pub(super) enum Entry {
+pub(super) enum ShaderEntry {
     Vertex(VertexShader),
     Fragment(FragmentShader),
 }
 
-impl Entry {
+impl ShaderEntry {
     pub(super) fn stages(self) -> (ash::vk::ShaderStageFlags, ash::vk::ShaderStageFlags) {
         use ash::vk::ShaderStageFlags as Stage;
         match self {
@@ -26,26 +26,27 @@ impl Entry {
     }
 }
 
-fn initial_entries() -> Box<[(Entry, PipelineDescriptorSetId)]> {
+fn initial_shader_entries() -> Box<[(ShaderEntry, PipelineDescriptorSetId)]> {
     VertexShader::iter()
-        .map(Entry::Vertex)
-        .chain(FragmentShader::iter().map(Entry::Fragment))
-        .flat_map(|entry| PipelineDescriptorSetId::iter().map(move |layout| (entry, layout)))
+        .map(ShaderEntry::Vertex)
+        .chain(FragmentShader::iter().map(ShaderEntry::Fragment))
+        .flat_map(|shader_entry| PipelineDescriptorSetId::iter().map(move |layout| (shader_entry, layout)))
         .collect()
 }
 
 pub(super) fn create_plan(store: &Arc<ShaderStore>) -> CompilationPlan {
-    let entries = initial_entries();
+    let shader_entries = initial_shader_entries();
+    let cache = store.cache.callbacks();
     let store = Arc::clone(store);
     CompilationPlan {
         initial_stages: vec![CompilationStage {
-            count: entries.len(),
+            count: shader_entries.len(),
             compile: Arc::new(move |i| {
-                let (entry, layout) = entries[i];
-                store.get_or_create_shader(entry, layout);
+                let (shader_entry, layout) = shader_entries[i];
+                store.get_or_create_shader(shader_entry, layout);
             }),
         }],
         optimize: None,
-        cache: None,
+        cache: Some(cache),
     }
 }

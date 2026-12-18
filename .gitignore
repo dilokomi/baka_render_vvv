@@ -2,3 +2,4 @@
 *.spv
 pipeline.cache
 app.log
+shader_object.cache

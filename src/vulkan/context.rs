@@ -5,7 +5,6 @@ use std::ffi::{CString, c_char};
 use std::sync::Arc;
 use tracing::info;
 
-
 const ENABLE_SHADER_OBJECT: bool = true;
 const VK_API_VERSION: u32 = vk::API_VERSION_1_3;
 

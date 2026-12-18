@@ -1,3 +1,4 @@
+mod cache;
 mod compilation;
 mod creation;
 mod state;
@@ -8,7 +9,7 @@ use super::{
     PipelineLayoutsManager, SHADER_SPV, StageProgress, VertexShader,
 };
 use ash::vk;
-use compilation::Entry;
+use compilation::ShaderEntry;
 use std::sync::{Arc, OnceLock};
 use strum::EnumCount;
 
@@ -16,6 +17,7 @@ struct ShaderStore {
     device: Arc<DeviceContext>,
     loader: ash::ext::shader_object::Device,
     layouts: PipelineLayoutsManager,
+    cache: Arc<cache::ShaderObjectCache>,
     spirv: Box<[u32]>,
     vertex_shaders: [[OnceLock<vk::ShaderEXT>; PipelineDescriptorSetId::COUNT]; VertexShader::COUNT],
     fragment_shaders: [[OnceLock<vk::ShaderEXT>; PipelineDescriptorSetId::COUNT]; FragmentShader::COUNT],
@@ -46,6 +48,7 @@ impl ShaderObjectBackend {
         let store = Arc::new(ShaderStore {
             loader: ash::ext::shader_object::Device::new(device.instance(), &device),
             layouts: PipelineLayoutsManager::new(Arc::clone(&device)),
+            cache: Arc::new(cache::ShaderObjectCache::open().expect("Failed to initialize shader object cache")),
             spirv: ash::util::read_spv(&mut std::io::Cursor::new(SHADER_SPV))
                 .expect("Invalid SPIR-V")
                 .into_boxed_slice(),
@@ -69,8 +72,8 @@ impl GraphicsShaderBackend for ShaderObjectBackend {
 
     fn bind_graphics_state(&mut self, cmd: vk::CommandBuffer, key: GraphicsStateKey, _frame_index: FrameIndex) {
         let layout = key.descriptor_set_layouts;
-        let vertex = self.store.get_or_create_shader(Entry::Vertex(key.vertex), layout);
-        let fragment = self.store.get_or_create_shader(Entry::Fragment(key.fragment), layout);
+        let vertex = self.store.get_or_create_shader(ShaderEntry::Vertex(key.vertex), layout);
+        let fragment = self.store.get_or_create_shader(ShaderEntry::Fragment(key.fragment), layout);
         unsafe {
             self.store.loader.cmd_bind_shaders(
                 cmd,
