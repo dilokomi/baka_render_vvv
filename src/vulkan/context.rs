@@ -113,7 +113,7 @@ impl VulkanContext {
         }
         let available_extensions = unsafe { vulkan_entry.enumerate_instance_extension_properties(None).unwrap() };
 
-        //SDL 需要的扩展是硬要求
+        // 必须启用 SDL 要求的全部实例扩展。
         let sdl_extensions = run_on_main_thread_sync(|| with_main_window(|window| window.vulkan_instance_extensions()))
             .expect("Failed to dispatch the Vulkan extension query")
             .expect("Failed to query SDL Vulkan extensions");
@@ -167,7 +167,7 @@ impl VulkanContext {
         physical_devices.sort_by_cached_key(|e| {
             unsafe { vulkan_instance.get_physical_device_properties2(*e, &mut properties) };
             std::cmp::Reverse(properties.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
-        }); //优先选择独立显卡
+        }); // 优先选择独立显卡。
         let (physical_device, queue_family_index, available_extensions) = physical_devices
             .iter()
             .find_map(|device| {
@@ -236,7 +236,7 @@ impl VulkanContext {
             unsafe {
                 vulkan_instance.get_physical_device_features2(physical_device, &mut supported_features);
             }
-            //extension和feature都要支持
+            // 仅当设备同时支持扩展和对应特性时才启用。
             if Self::has_extension(&available_extensions, vk::EXT_SHADER_OBJECT_NAME)
                 && supported_shader_object.shader_object == vk::TRUE
             {

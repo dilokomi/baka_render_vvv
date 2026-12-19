@@ -8,12 +8,14 @@ pub(super) fn mouse_heading_delta(dx: f32) -> Quat {
     Quat::from_rotation_y(-dx * MOUSE_SENSITIVITY)
 }
 
-//分开摄像机物体的角度和摄像机视角的角度
-//俯仰180的角度限制取决于摄像头物体角度而不是世界角度
+///分开摄像机物体的角度和摄像机视角的角度
+///俯仰180的角度限制取决于摄像头物体角度而不是世界角度
 pub(super) struct Camera {
     position: Vec3,
-    body_rotation: Quat, // 物体相对于世界的姿态
-    view_rotation: Quat, // 视角相对于物体的姿态
+    /// 机身相对于世界坐标系的姿态。
+    body_rotation: Quat,
+    /// 视角相对于机身的姿态。
+    view_rotation: Quat,
 }
 
 impl Default for Camera {

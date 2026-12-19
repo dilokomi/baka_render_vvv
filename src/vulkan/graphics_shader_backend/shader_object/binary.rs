@@ -1,6 +1,7 @@
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
-//shader object binary要求16字节对齐
+
+/// 用于存储着色器对象二进制数据的 16 字节对齐块。
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Aligned16([u8; 16]);
@@ -19,13 +20,16 @@ impl ShaderBinary {
         })
     }
 
-    // Vulkan 和 redb 都只使用有效字节，排除最后一块的补零。
+    /// 返回有效字节，不包含最后一个对齐块末尾的填充。
     pub(super) fn as_slice(&self) -> &[u8] {
         &bytemuck::cast_slice(&self.data)[..self.size]
     }
 
+    /// 导出着色器对象的二进制数据。
+    ///
     /// # Safety
-    /// shader 必须属于 loader 对应的设备，并在导出期间保持有效。
+    ///
+    /// `shader` 必须属于 `loader` 对应的设备，并在导出期间保持有效。
     pub(super) unsafe fn export(loader: &ash::ext::shader_object::Device, shader: vk::ShaderEXT) -> Result<Self, vk::Result> {
         let get_binary = loader.fp().get_shader_binary_data_ext;
         let device = loader.device();

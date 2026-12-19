@@ -100,7 +100,7 @@ fn load_pipeline(db: &Database) -> Result<Option<CachedBinary>, redb::Error> {
         }
         Err(error) => return Err(error.into()),
     };
-    // 固定读取 Hash 最小的一条，校验失败时不再尝试后续记录。
+    // 固定读取 Hash 最小的一条
     let Some((key, binary)) = table.range::<u64>(..)?.next().transpose()? else {
         return Ok(None);
     };
@@ -117,7 +117,7 @@ fn save_pipeline(db: &Database, hash: u64, binary: &[u8]) -> Result<(), redb::Er
     {
         let mut table = txn.open_table(PIPELINE)?;
         table.insert(hash, binary)?;
-        //只保留刚刚插入的记录
+        // 仅保留本次插入的记录。
         table.retain(|key, _| key == hash)?;
     }
     txn.commit()?;

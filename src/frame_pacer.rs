@@ -4,7 +4,8 @@ use std::{
 };
 use tracing::info;
 
-const TARGET_FRAME_INTERVAL: Duration = Duration::from_millis(1); // 1000 FPS
+/// 目标帧率为 1000 FPS 时的帧间隔。
+const TARGET_FRAME_INTERVAL: Duration = Duration::from_millis(1);
 const FPS_WINDOW_DURATION: Duration = Duration::from_secs(2);
 
 pub(super) struct FramePacer {
@@ -33,10 +34,11 @@ impl FramePacer {
         self.deadline = now;
     }
 
+    /// 记录帧间隔并按需休眠以限制帧率。休眠时间计入下一帧的间隔。
     pub(super) fn finish_frame(&mut self) {
         let frame_end = Instant::now();
 
-        //帧间隔：相邻两次 frame_end 之差（含 sleep），第一帧的间隔会偏大
+        // 第一帧从初始化或上次重置时开始计时，后续帧取相邻两次 frame_end 之差。
         let interval = frame_end - self.last_frame_end;
         self.last_frame_end = frame_end;
 
@@ -50,7 +52,7 @@ impl FramePacer {
         {}
 
         if frame_end - self.last_fps_report >= Duration::from_secs(1) {
-            let frame_count = self.frame_interval_history.len() as u32; //Duration不能除以usize
+            let frame_count = self.frame_interval_history.len() as u32; // Duration 的整数除数类型为 u32。
             let mut total_frame_time = Duration::ZERO;
             let mut max_interval = Duration::ZERO;
             for &(_, interval) in &self.frame_interval_history {

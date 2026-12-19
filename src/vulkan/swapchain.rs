@@ -8,7 +8,7 @@ use tracing::info;
 #[derive(Clone, Copy)]
 pub(super) struct ImageIndex(u32);
 
-// image 由交换链拥有。呈现信号量和视图随该图像一起重建。
+/// 交换链图像及其配套资源。图像归交换链所有，视图和呈现信号量随图像一起重建。
 pub(super) struct SwapchainImage {
     device: Arc<DeviceContext>,
     pub image: vk::Image,
@@ -88,9 +88,9 @@ impl Swapchain {
         swapchain
     }
 
+    /// 按需重建交换链，返回当前是否可以获取图像。
     pub(super) fn ensure_ready(&mut self, context: &VulkanContext, window: &WindowState) -> bool {
         if self.needs_recreation || window.requires_recreation(self.window_state) {
-            //这里重建
             self.recreate(context, window);
         }
         !self.needs_recreation
@@ -175,7 +175,7 @@ impl Swapchain {
         &self.images[index.0 as usize]
     }
 
-    // 调用前等待设备空闲，调用后才能销毁 surface 和 device。
+    /// 释放交换链及其图像资源。调用前须等待设备空闲，返回后才能销毁表面和设备。
     fn release_resources(&mut self) {
         //把self.handle取出并置为null，避免重复销毁
         let handle = std::mem::take(&mut self.handle);

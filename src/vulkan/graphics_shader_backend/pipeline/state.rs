@@ -18,7 +18,7 @@ const PRE_RASTERIZATION_STATES: [vk::DynamicState; 5] = [
 
 pub(super) fn dynamic_states() -> vk::PipelineDynamicStateCreateInfo<'static> {
     const COUNT: usize = VERTEX_INPUT_STATES.len() + PRE_RASTERIZATION_STATES.len();
-    //合并两个数组
+    // 在编译期合并两个数组
     const STATES: [vk::DynamicState; COUNT] = {
         let mut states = [vk::DynamicState::from_raw(0); COUNT];
         let (input, rasterization) = states.split_at_mut(VERTEX_INPUT_STATES.len());

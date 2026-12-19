@@ -12,14 +12,14 @@ pub(crate) struct StageProgress {
     pub total: usize,
 }
 
-/// 阶段内并行执行 0..count，所有任务返回后才能进入下一阶段。
+/// 并行执行索引范围为 `0..count` 的编译任务，全部完成后才进入下一阶段。
 pub(super) struct CompilationStage {
     pub count: usize,
     pub compile: CompileFn,
 }
 
 pub(super) struct CacheCallbacks {
-    // 只有调度任务调用此判断，允许闭包直接记录上一次保存时的计数。
+    /// 仅由调度任务调用，允许闭包直接记录上一次保存时的计数
     pub should_flush: Box<dyn FnMut() -> bool + Send>,
     pub flush: Arc<dyn Fn() + Send + Sync>,
 }
