@@ -11,9 +11,6 @@ pub(super) struct FramePacer {
     frame_interval_history: VecDeque<(Instant, Duration)>,
     last_fps_report: Instant,
     last_frame_end: Instant,
-    // 上一次输入事件的时间戳
-    //鼠标得到的是相对位移每帧清空所以不需要这个
-    last_input_time: Instant,
     deadline: Instant,
 }
 
@@ -24,7 +21,6 @@ impl FramePacer {
             frame_interval_history: VecDeque::new(),
             last_fps_report: now,
             last_frame_end: now,
-            last_input_time: now,
             deadline: now,
         }
     }
@@ -32,17 +28,9 @@ impl FramePacer {
     pub(super) fn reset(&mut self) {
         self.frame_interval_history.clear();
         let now = Instant::now();
-        self.last_input_time = now;
         self.last_frame_end = now;
         self.last_fps_report = now;
         self.deadline = now;
-    }
-
-    pub(super) fn input_interval(&mut self) -> Duration {
-        let now = Instant::now();
-        let interval = now - self.last_input_time;
-        self.last_input_time = now;
-        interval
     }
 
     pub(super) fn finish_frame(&mut self) {

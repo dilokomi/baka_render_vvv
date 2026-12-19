@@ -25,7 +25,11 @@ pub(super) fn spawn(window_rx: watch::Receiver<WindowState>, control: Arc<Render
 }
 
 // 复制快照后立即释放 watch 借用，不持锁等待主线程或 GPU。
-fn next_window_state(rx: &mut watch::Receiver<WindowState>, pacer: &mut FramePacer) -> Option<WindowState> {
+fn next_window_state(
+    rx: &mut watch::Receiver<WindowState>,
+    pacer: &mut FramePacer,
+    control: &RenderControl,
+) -> Option<WindowState> {
     loop {
         let state = *rx.borrow_and_update();
         if state.shutdown_requested || rx.has_changed().is_err() {
@@ -35,7 +39,9 @@ fn next_window_state(rx: &mut watch::Receiver<WindowState>, pacer: &mut FramePac
             return Some(state);
         }
         Handle::current().block_on(rx.changed()).ok()?;
+        // 窗口不可渲染时重置帧计时器和移动状态，避免暂停期间的输入被累计。
         pacer.reset();
+        control.reset_movement();
     }
 }
 
@@ -69,17 +75,18 @@ fn prepare_frame(
 
 fn run(mut window_rx: watch::Receiver<WindowState>, control: &RenderControl) {
     let mut pacer = FramePacer::new();
-    let Some(initial_window) = next_window_state(&mut window_rx, &mut pacer) else {
+    let Some(initial_window) = next_window_state(&mut window_rx, &mut pacer, control) else {
         return;
     };
     let mut renderer = BakaRender::new(&initial_window);
     pacer.reset();
+    control.reset_movement();
 
     let mut camera = Camera::default();
     let mut frame_input = InputState::default();
     let mut last_progress = Vec::new();
     let _span = tracing::info_span!("render loop").entered();
-    while let Some(state) = next_window_state(&mut window_rx, &mut pacer) {
+    while let Some(state) = next_window_state(&mut window_rx, &mut pacer, control) {
         if !prepare_frame(&mut renderer, control, &state, &mut last_progress, &mut pacer) {
             continue;
         }
@@ -90,7 +97,7 @@ fn run(mut window_rx: watch::Receiver<WindowState>, control: &RenderControl) {
             Ok(frame) => {
                 //传入mut而不是自己获取输出,避免重复堆分配
                 control.sample_input(&mut frame_input);
-                camera.update(&frame_input, pacer.input_interval());
+                camera.update(&frame_input);
                 frame.draw(camera.view_matrix());
                 //控制帧数的sleep也发生在这一步
                 pacer.finish_frame();
