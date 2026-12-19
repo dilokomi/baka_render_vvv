@@ -1,7 +1,5 @@
 use crate::render_control::InputState;
 use glam::{Mat4, Quat, Vec3};
-use sdl3::keyboard::Keycode;
-use std::time::Duration;
 
 const MOVE_SPEED: f32 = 2.0;
 const MOUSE_SENSITIVITY: f32 = 0.1_f32.to_radians();
@@ -26,10 +24,6 @@ impl Default for Camera {
     }
 }
 
-fn axis(positive: bool, negative: bool) -> f32 {
-    (positive as i8 - negative as i8) as f32
-}
-
 impl Camera {
     fn rotate_view(&mut self, dx: f32, dy: f32) {
         // 无翻滚时，投影到四元数的 Y、W 分量即可分离水平旋转，直视上下时仍有效。
@@ -48,20 +42,14 @@ impl Camera {
         self.view_rotation = (Quat::from_rotation_y(-dx * MOUSE_SENSITIVITY) * heading * tilt).normalize();
     }
 
-    pub(super) fn update(&mut self, input: &InputState, delta_time: Duration) {
-        //按下按键会视作整个帧时间都在按下
-        let dt = delta_time.as_secs_f32();
-
+    pub(super) fn update(&mut self, input: &InputState) {
         let (dx, dy) = input.mouse_delta;
         if dx != 0.0 || dy != 0.0 {
             self.rotate_view(dx, dy);
         }
 
         // 在物体局部坐标系中移动，鼠标只改变观察方向。
-        let local_movement = Vec3::NEG_Z * axis(input.is_pressed(Keycode::W), input.is_pressed(Keycode::S))
-            + Vec3::X * axis(input.is_pressed(Keycode::D), input.is_pressed(Keycode::A))
-            + Vec3::Y * axis(input.is_pressed(Keycode::Space), input.is_pressed(Keycode::LShift));
-        self.position += self.body_rotation * local_movement.normalize_or_zero() * MOVE_SPEED * dt;
+        self.position += self.body_rotation * input.movement_delta * MOVE_SPEED;
     }
 
     pub(super) fn view_matrix(&self) -> Mat4 {

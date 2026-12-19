@@ -101,13 +101,15 @@ async fn main() {
                 Event::MouseMotion { xrel, yrel, .. } if mouse.relative_mouse_mode(&window) && window.has_input_focus() => {
                     control.add_motion(xrel, yrel);
                 }
+                //使用rust的now而不是sdl按下按键的时间
+                //因为不能保证二者使用同一个时间原点
+                //所以必须要保证sdl事件处理迅速无阻塞
                 Event::KeyUp { keycode: Some(key), .. } => control.set_key(key, false),
                 Event::KeyDown {
                     keycode: Some(key),
-                    keymod,
                     repeat,
                     ..
-                } => control.handle_key_down_event(key, keymod, repeat, &mouse, &window),
+                } => control.handle_key_down_event(key, repeat, &mouse, &window),
 
                 _ => {}
             }

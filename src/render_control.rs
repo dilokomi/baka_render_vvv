@@ -1,23 +1,90 @@
-use sdl3::{
-    keyboard::{Keycode, Mod},
-    mouse::MouseUtil,
-    video::Window,
-};
+use glam::Vec3;
+use sdl3::{keyboard::Keycode, mouse::MouseUtil, video::Window};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
-// 持续按键状态跨帧保留，相对鼠标位移在读取后清零。
-#[derive(Default)]
+fn axis(positive: bool, negative: bool) -> f32 {
+    (positive as i8 - negative as i8) as f32
+}
+
+fn is_movement_key(key: Keycode) -> bool {
+    matches!(
+        key,
+        Keycode::W | Keycode::A | Keycode::S | Keycode::D | Keycode::Space | Keycode::LShift
+    )
+}
+
+// 持续按键跨帧保留，鼠标和键盘的累计位移在采样后清零。
 pub(super) struct InputState {
     pub(super) mouse_delta: (f32, f32),
+    // 考虑到按键时间的移动向量
+    pub(super) movement_delta: Vec3,
     keys: Vec<Keycode>,
+    last_movement_update: Instant,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            mouse_delta: (0.0, 0.0),
+            movement_delta: Vec3::ZERO,
+            keys: Vec::new(),
+            last_movement_update: Instant::now(),
+        }
+    }
 }
 
 impl InputState {
     pub(super) fn is_pressed(&self, key: Keycode) -> bool {
         self.keys.contains(&key)
+    }
+
+    fn movement_direction(&self) -> Vec3 {
+        Vec3::NEG_Z * axis(self.is_pressed(Keycode::W), self.is_pressed(Keycode::S))
+            + Vec3::X * axis(self.is_pressed(Keycode::D), self.is_pressed(Keycode::A))
+            + Vec3::Y * axis(self.is_pressed(Keycode::Space), self.is_pressed(Keycode::LShift))
+    }
+
+    fn movement_for(&self, elapsed: Duration) -> Vec3 {
+        self.movement_direction().normalize_or_zero() * elapsed.as_secs_f32()
+    }
+
+    fn accumulate_movement(&mut self) {
+        let now = Instant::now();
+        self.movement_delta += self.movement_for(now - self.last_movement_update);
+        self.last_movement_update = now;
+    }
+
+    fn set_key(&mut self, key: Keycode, down: bool) {
+        let index = self.keys.iter().position(|&pressed| pressed == key);
+        if index.is_some() == down {
+            return;
+        }
+        // 按键变化前先结算旧组合，避免把新状态应用到整个帧间隔。
+        if is_movement_key(key) {
+            self.accumulate_movement();
+        }
+        if let Some(index) = index {
+            self.keys.swap_remove(index);
+        } else {
+            self.keys.push(key);
+        }
+    }
+
+    fn reset_movement(&mut self) {
+        self.movement_delta = Vec3::ZERO;
+        self.last_movement_update = Instant::now();
+    }
+
+    fn sample_into(&mut self, snapshot: &mut Self) {
+        self.accumulate_movement();
+        snapshot.keys.clone_from(&self.keys);
+        snapshot.last_movement_update = self.last_movement_update;
+        snapshot.mouse_delta = std::mem::take(&mut self.mouse_delta);
+        snapshot.movement_delta = std::mem::take(&mut self.movement_delta);
     }
 }
 
@@ -28,7 +95,7 @@ pub(super) struct RenderControl {
 }
 
 impl RenderControl {
-    pub(super) fn handle_key_down_event(&self, key: Keycode, _keymod: Mod, repeat: bool, mouse: &MouseUtil, window: &Window) {
+    pub(super) fn handle_key_down_event(&self, key: Keycode, repeat: bool, mouse: &MouseUtil, window: &Window) {
         if repeat {
             return;
         }
@@ -68,24 +135,23 @@ impl RenderControl {
 
     pub(super) fn set_key(&self, key: Keycode, down: bool) {
         let mut input = self.input.lock().unwrap();
-        if down {
-            if !input.is_pressed(key) {
-                input.keys.push(key);
-            }
-        } else if let Some(index) = input.keys.iter().position(|&pressed| pressed == key) {
-            input.keys.swap_remove(index);
-        }
+        input.set_key(key, down);
     }
 
     pub(super) fn clear_input(&self) {
         let mut input = self.input.lock().unwrap();
         input.mouse_delta = (0.0, 0.0);
         input.keys.clear();
+        input.reset_movement();
+    }
+
+    pub(super) fn reset_movement(&self) {
+        let mut input = self.input.lock().unwrap();
+        input.reset_movement();
     }
 
     pub(super) fn sample_input(&self, snapshot: &mut InputState) {
         let mut input = self.input.lock().unwrap();
-        snapshot.keys.clone_from(&input.keys);
-        snapshot.mouse_delta = std::mem::take(&mut input.mouse_delta);
+        input.sample_into(snapshot);
     }
 }
