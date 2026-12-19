@@ -1,3 +1,4 @@
+use super::binary::ShaderBinary;
 use super::super::{cache::open_cache, compilation::CacheCallbacks};
 use super::{PipelineDescriptorSetId, SHADER_SPV, ShaderEntry};
 use redb::{Database, ReadableDatabase, TableDefinition, TableHandle};
@@ -15,7 +16,7 @@ pub(super) struct ShaderObjectCache {
     db: Database,
     table_name: String,
     layout_hashes: [u64; PipelineDescriptorSetId::COUNT],
-    pending: Mutex<BTreeMap<Key, Vec<u8>>>,
+    pending: Mutex<BTreeMap<Key, ShaderBinary>>,
 }
 
 impl ShaderObjectCache {
@@ -63,7 +64,7 @@ impl ShaderObjectCache {
         Ok(self.db.begin_read()?.open_table(self.table())?.get(key)?)
     }
 
-    pub(super) fn queue(&self, key: Key, binary: Vec<u8>) {
+    pub(super) fn queue(&self, key: Key, binary: ShaderBinary) {
         self.pending.lock().unwrap().insert(key, binary);
     }
 
