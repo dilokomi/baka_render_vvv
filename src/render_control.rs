@@ -18,11 +18,16 @@ fn is_movement_key(key: Keycode) -> bool {
     )
 }
 
-// 持续按键跨帧保留,鼠标和键盘的累计位移在采样后清零.
-pub(super) struct InputState {
+/// 自上次采样以来累计的输入增量.
+#[derive(Default)]
+pub(super) struct FrameInput {
     pub(super) mouse_delta: (f32, f32),
     /// 考虑到按键时间的移动向量,尚未乘移动速度.
     pub(super) movement_delta: Vec3,
+}
+
+struct InputState {
+    pending: FrameInput,
     keys: Vec<Keycode>,
     last_movement_update: Instant,
 }
@@ -30,8 +35,7 @@ pub(super) struct InputState {
 impl Default for InputState {
     fn default() -> Self {
         Self {
-            mouse_delta: (0.0, 0.0),
-            movement_delta: Vec3::ZERO,
+            pending: FrameInput::default(),
             keys: Vec::new(),
             last_movement_update: Instant::now(),
         }
@@ -39,7 +43,7 @@ impl Default for InputState {
 }
 
 impl InputState {
-    pub(super) fn is_pressed(&self, key: Keycode) -> bool {
+    fn is_pressed(&self, key: Keycode) -> bool {
         self.keys.contains(&key)
     }
 
@@ -51,15 +55,15 @@ impl InputState {
 
     fn movement_for(&self, elapsed: Duration) -> Vec3 {
         let movement = self.movement_direction().normalize_or_zero() * elapsed.as_secs_f32();
-        if self.mouse_delta.0 == 0.0 || movement == Vec3::ZERO {
+        if self.pending.mouse_delta.0 == 0.0 || movement == Vec3::ZERO {
             return movement;
         }
-        mouse_heading_delta(self.mouse_delta.0) * movement
+        mouse_heading_delta(self.pending.mouse_delta.0) * movement
     }
 
     fn accumulate_movement(&mut self) {
         let now = Instant::now();
-        self.movement_delta += self.movement_for(now - self.last_movement_update);
+        self.pending.movement_delta += self.movement_for(now - self.last_movement_update);
         self.last_movement_update = now;
     }
 
@@ -80,16 +84,8 @@ impl InputState {
     }
 
     fn reset_movement(&mut self) {
-        self.movement_delta = Vec3::ZERO;
+        self.pending.movement_delta = Vec3::ZERO;
         self.last_movement_update = Instant::now();
-    }
-
-    fn sample_into(&mut self, snapshot: &mut Self) {
-        self.accumulate_movement();
-        snapshot.keys.clone_from(&self.keys);
-        snapshot.last_movement_update = self.last_movement_update;
-        snapshot.mouse_delta = std::mem::take(&mut self.mouse_delta);
-        snapshot.movement_delta = std::mem::take(&mut self.movement_delta);
     }
 }
 
@@ -130,7 +126,7 @@ impl RenderControl {
     fn clear_motion(&self) {
         let mut input = self.input.lock().unwrap();
         input.accumulate_movement();
-        input.mouse_delta = (0.0, 0.0);
+        input.pending.mouse_delta = (0.0, 0.0);
     }
 
     pub(super) fn add_motion(&self, dx: f32, dy: f32) {
@@ -138,8 +134,8 @@ impl RenderControl {
         if dx != 0.0 {
             input.accumulate_movement();
         }
-        input.mouse_delta.0 += dx;
-        input.mouse_delta.1 += dy;
+        input.pending.mouse_delta.0 += dx;
+        input.pending.mouse_delta.1 += dy;
     }
 
     /// 更新按键状态.移动键发生变化时,先按原按键组合累计移动量.
@@ -153,9 +149,9 @@ impl RenderControl {
 
     pub(super) fn clear_input(&self) {
         let mut input = self.input.lock().unwrap();
-        input.mouse_delta = (0.0, 0.0);
+        input.pending = FrameInput::default();
         input.keys.clear();
-        input.reset_movement();
+        input.last_movement_update = Instant::now();
     }
 
     pub(super) fn reset_movement(&self) {
@@ -163,9 +159,10 @@ impl RenderControl {
         input.reset_movement();
     }
 
-    /// 将本次输入写入 `snapshot`,复用其中的按键缓冲区.
-    pub(super) fn sample_input(&self, snapshot: &mut InputState) {
+    /// 取走本帧增量,按键状态和计时起点保留到下一帧.
+    pub(super) fn sample_input(&self) -> FrameInput {
         let mut input = self.input.lock().unwrap();
-        input.sample_into(snapshot);
+        input.accumulate_movement();
+        std::mem::take(&mut input.pending)
     }
 }

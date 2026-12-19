@@ -3,7 +3,7 @@
 //! 访问 SDL 窗口时需通过 [`crate::run_on_main_thread_sync`] 同步调用主线程.
 //! 调用前须释放窗口快照的借用
 
-use crate::render_control::{InputState, RenderControl};
+use crate::render_control::RenderControl;
 use crate::{
     camera::Camera,
     frame_pacer::FramePacer,
@@ -85,7 +85,6 @@ fn run(mut window_rx: watch::Receiver<WindowState>, control: &RenderControl) {
     control.reset_movement();
 
     let mut camera = Camera::default();
-    let mut frame_input = InputState::default();
     let mut last_progress = Vec::new();
     let _span = tracing::info_span!("render loop").entered();
     while let Some(state) = next_window_state(&mut window_rx, &mut pacer, control) {
@@ -97,9 +96,7 @@ fn run(mut window_rx: watch::Receiver<WindowState>, control: &RenderControl) {
         //前置阻塞以尽可能晚地获取输入,减少输入延迟.
         match renderer.acquire_next_image() {
             Ok(frame) => {
-                //传入mut而不是自己获取输出,避免重复堆分配
-                control.sample_input(&mut frame_input);
-                camera.update(&frame_input);
+                camera.update(control.sample_input());
                 frame.draw(camera.view_matrix());
                 //控制帧数的sleep也发生在这一步
                 pacer.finish_frame();

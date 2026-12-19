@@ -1,4 +1,4 @@
-use crate::render_control::InputState;
+use crate::render_control::FrameInput;
 use glam::{Mat4, Quat, Vec3};
 
 const MOVE_SPEED: f32 = 2.0;
@@ -51,7 +51,7 @@ impl Camera {
         self.view_rotation = (mouse_heading_delta(dx) * heading * tilt).normalize();
     }
 
-    pub(super) fn update(&mut self, input: &InputState) {
+    pub(super) fn update(&mut self, input: FrameInput) {
         // 位移已包含采样期间的转向,只应用采样开始时的水平朝向.
         let heading = self.heading();
         self.position += self.body_rotation * (heading * input.movement_delta) * MOVE_SPEED;
