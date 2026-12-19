@@ -18,7 +18,13 @@ image = { version = "0", default-features = false, features = ["rayon"] }
 half = "2"
 strum = "0"
 strum_macros = "0"
-
+[package.metadata.multivers.x86_64]
+cpus = [
+    "x86-64",
+    "x86-64-v3",
+    "alderlake", #我自己用的是这个
+    "novalake",
+]
 [profile.dev]
 panic = "abort"
 debug = "line-tables-only"
