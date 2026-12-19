@@ -9,12 +9,12 @@ redb = "3"
 tokio = { version = "1", features = ["full"] }
 tracing = "0"
 tracing-subscriber = "0"
-sdl3 = { version = "0", features = ["ash"] }
+sdl3 = { version = "0", features = ["ash","build-from-source-static"] }
 bitflags = "2"
 bytemuck = "1"
 spin_sleep = "1"
 glam = "0"
-image = { version = "0", default-features = false, features = ["rayon"] }
+image = { version = "0", default-features = false, features = ["png"] }
 half = "2"
 strum = "0"
 strum_macros = "0"
