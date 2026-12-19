@@ -110,7 +110,7 @@ impl PipelineStore {
         key: GraphicsStateKey,
         flags: vk::PipelineCreateFlags,
     ) -> Result<vk::Pipeline, vk::Result> {
-        // 先按需创建四个库，再获取缓存读锁，避免在等待库编译时递归加锁。
+        // 先按需创建四个库,再获取缓存读锁,避免在等待库编译时递归加锁.
         let libraries = self.libraries.as_ref().expect("GPL is disabled").for_pipeline(self, key);
         let mut link = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
         let info = vk::GraphicsPipelineCreateInfo::default()
@@ -154,7 +154,7 @@ impl PipelineStore {
     }
 
     fn create_pipeline(&self, info: vk::GraphicsPipelineCreateInfo<'_>) -> Result<vk::Pipeline, vk::Result> {
-        // 读锁覆盖管线创建，避免与缓存导出并发。
+        // 读锁覆盖管线创建,避免与缓存导出并发.
         let cache = self.pipeline_cache.handle.read().unwrap();
         unsafe { self.vulkan_device.create_graphics_pipelines(*cache, &[info], None) }
             .map(|handles| handles[0])

@@ -26,7 +26,7 @@ struct ShaderStore {
 
 impl Drop for ShaderStore {
     fn drop(&mut self) {
-        // 提前关机时只销毁已经创建的 Shader。
+        // 提前关机时只销毁已经创建的 Shader.
         for shader in self
             .vertex_shaders
             .iter()

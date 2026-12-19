@@ -13,7 +13,7 @@ pub(super) fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let is_main = unsafe { sdl3::sys::init::SDL_IsMainThread() };
         if PANIC_IN_PROGRESS.swap(true, Ordering::SeqCst) {
-            // 首次 panic 可能正在等待主线程弹窗，主线程不能再阻塞。
+            // 首次 panic 可能正在等待主线程弹窗,主线程不能再阻塞.
             if is_main {
                 std::process::abort();
             }
@@ -22,9 +22,9 @@ pub(super) fn install_panic_hook() {
             }
         }
         let msg = format!("{info}\nbacktrace:\n{}", std::backtrace::Backtrace::force_capture());
-        //自定义钩子会顶掉默认的 panic 打印，所以这里要自己把原因写出来
+        //自定义钩子会顶掉默认的 panic 打印,所以这里要自己把原因写出来
         eprintln!("{msg}");
-        //崩溃调试信息来不及写盘，所以这里直接同步写入文件
+        //崩溃调试信息来不及写盘,所以这里直接同步写入文件
         let _ = std::fs::OpenOptions::new()
             .append(true)
             .open("app.log")

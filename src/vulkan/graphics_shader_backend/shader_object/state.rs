@@ -4,7 +4,7 @@ use crate::vulkan::Vertex;
 use ash::vk;
 
 impl ShaderStore {
-    /// 设置着色器对象专用的动态状态。viewport、scissor、拓扑、剔除和正面方向由渲染器统一设置。
+    /// 设置着色器对象专用的动态状态.viewport,scissor,拓扑,剔除和正面方向由渲染器统一设置.
     pub(super) fn set_dynamic_state(&self, cmd: vk::CommandBuffer, input: VertexInputId, formats: ColorFormatsId) {
         let loader = &self.loader;
         unsafe {
@@ -35,7 +35,7 @@ impl ShaderStore {
             self.device.cmd_set_depth_bias_enable(cmd, false);
             self.device.cmd_set_stencil_test_enable(cmd, false);
 
-            // 格式由动态渲染的 ImageView 确定，混合和写入掩码按附件设置。
+            // 格式由动态渲染的 ImageView 确定,混合和写入掩码按附件设置.
             for i in 0..formats.formats().len() as u32 {
                 loader.cmd_set_color_blend_enable(cmd, i, &[vk::FALSE]);
                 loader.cmd_set_color_write_mask(cmd, i, &[vk::ColorComponentFlags::RGBA]);

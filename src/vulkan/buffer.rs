@@ -9,7 +9,7 @@ fn memory_type_index(types: &[vk::MemoryType], bits: u32, required: vk::MemoryPr
         .find_map(|(i, ty)| (bits & (1 << i) != 0 && ty.property_flags.contains(required)).then_some(i as u32))
 }
 
-/// 独占一次分配。调用者必须保证释放前 GPU 已完成最后一次使用。
+/// 独占一次分配.调用者必须保证释放前 GPU 已完成最后一次使用.
 pub(super) struct GpuBuffer {
     device: Arc<DeviceContext>,
     handle: vk::Buffer,
@@ -29,7 +29,7 @@ impl GpuBuffer {
             .size(size)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // 先接管句柄，后续任一步返回 Err 时，Drop 只释放已经取得的资源。
+        // 先接管句柄,后续任一步返回 Err 时,Drop 只释放已经取得的资源.
         let mut buffer = Self {
             device: Arc::clone(device),
             handle: unsafe { device.create_buffer(&info, None)? },
@@ -69,7 +69,7 @@ impl Drop for GpuBuffer {
     }
 }
 
-/// 仅用于 HOST_COHERENT 内存。映射指针不离开本模块。
+/// 仅用于 HOST_COHERENT 内存.映射指针不离开本模块.
 pub(super) struct MappedBuffer {
     buffer: GpuBuffer,
     mapped: NonNull<u8>,
@@ -98,11 +98,11 @@ impl MappedBuffer {
         self.buffer.handle()
     }
 
-    /// 调用前须等待上次读取此区间的 GPU 操作结束，数据布局由调用方与 shader 约定。
+    /// 调用前须等待上次读取此区间的 GPU 操作结束,数据布局由调用方与 shader 约定.
     pub(super) fn write<T: Copy>(&mut self, data: &[T]) {
         let len = std::mem::size_of_val(data);
         assert!(len as u64 <= self.buffer.size, "Write exceeds mapped buffer size");
-        // 按字节复制，不要求映射地址按 T 对齐。映射不对外暴露，源和目标不重叠。
+        // 按字节复制,不要求映射地址按 T 对齐.映射不对外暴露,源和目标不重叠.
         unsafe { self.mapped.as_ptr().copy_from_nonoverlapping(data.as_ptr().cast(), len) };
     }
 }
@@ -110,6 +110,6 @@ impl MappedBuffer {
 impl Drop for MappedBuffer {
     fn drop(&mut self) {
         unsafe { self.buffer.device.unmap_memory(self.buffer.memory) };
-        // 随后自动析构 buffer。
+        // 随后自动析构 buffer.
     }
 }

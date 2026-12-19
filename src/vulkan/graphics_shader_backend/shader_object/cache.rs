@@ -34,7 +34,7 @@ impl ShaderObjectCache {
             pending: Mutex::default(),
         };
 
-        // 只清理以 16 位十六进制 Hash 命名的旧 SPIR-V 表。
+        // 只清理以 16 位十六进制 Hash 命名的旧 SPIR-V 表.
         let txn = cache.db.begin_write()?;
         let tables: Vec<_> = txn.list_tables()?.collect();
         for table in tables {

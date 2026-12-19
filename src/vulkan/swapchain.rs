@@ -8,7 +8,7 @@ use tracing::info;
 #[derive(Clone, Copy)]
 pub(super) struct ImageIndex(u32);
 
-/// 交换链图像及其配套资源。图像归交换链所有，视图和呈现信号量随图像一起重建。
+/// 交换链图像及其配套资源.图像归交换链所有,视图和呈现信号量随图像一起重建.
 pub(super) struct SwapchainImage {
     device: Arc<DeviceContext>,
     pub image: vk::Image,
@@ -71,7 +71,7 @@ impl Swapchain {
             .render_features
             .contains(RenderFeatures::HDRMetadata)
             .then(|| ash::ext::hdr_metadata::Device::new(context.instance(), &vulkan_device));
-        // 初始化和重建共用一条路径。窗口在初始化期间最小化时，延迟创建首条交换链。
+        // 初始化和重建共用一条路径.窗口在初始化期间最小化时,延迟创建首条交换链.
         let mut swapchain = Self {
             vulkan_device,
             loader,
@@ -88,7 +88,7 @@ impl Swapchain {
         swapchain
     }
 
-    /// 按需重建交换链，返回当前是否可以获取图像。
+    /// 按需重建交换链,返回当前是否可以获取图像.
     pub(super) fn ensure_ready(&mut self, context: &VulkanContext, window: &WindowState) -> bool {
         if self.needs_recreation || window.requires_recreation(self.window_state) {
             self.recreate(context, window);
@@ -115,12 +115,12 @@ impl Swapchain {
         if !first {
             unsafe { self.vulkan_device.device_wait_idle().unwrap() };
         }
-        // NVIDIA 在 Wayland 上查询格式和创建交换链时都会协商色彩管理。
-        // 避免 SDL 在另一线程同时分发事件，导致驱动丢失色彩能力通知。
+        // NVIDIA 在 Wayland 上查询格式和创建交换链时都会协商色彩管理.
+        // 避免 SDL 在另一线程同时分发事件,导致驱动丢失色彩能力通知.
         let create = || {
             let format = Self::choose_swapchain_format(physical_device, surface_loader, surface, features, window);
             let present_mode = Self::choose_swapchain_present_mode(physical_device, surface_loader, surface);
-            // 先把旧句柄交给驱动复用资源，新交换链创建成功后再释放旧资源。
+            // 先把旧句柄交给驱动复用资源,新交换链创建成功后再释放旧资源.
             let handle = Self::create_swapchain(
                 surface,
                 &self.loader,
@@ -175,9 +175,9 @@ impl Swapchain {
         &self.images[index.0 as usize]
     }
 
-    /// 释放交换链及其图像资源。调用前须等待设备空闲，返回后才能销毁表面和设备。
+    /// 释放交换链及其图像资源.调用前须等待设备空闲,返回后才能销毁表面和设备.
     fn release_resources(&mut self) {
-        //把self.handle取出并置为null，避免重复销毁
+        //把self.handle取出并置为null,避免重复销毁
         let handle = std::mem::take(&mut self.handle);
         if handle == vk::SwapchainKHR::null() {
             return;
@@ -264,7 +264,7 @@ impl Swapchain {
     }
 
     fn choose_sdr_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
-        // 优先使用硬件 sRGB 编码，只有 UNORM 可用时由片元着色器编码。
+        // 优先使用硬件 sRGB 编码,只有 UNORM 可用时由片元着色器编码.
         //无论这里选什么格式,着色器内部都是rgba
         [
             vk::Format::B8G8R8A8_SRGB,
@@ -382,7 +382,7 @@ impl Swapchain {
             .white_point(vk::XYColorEXT { x: 0.3127, y: 0.3290 })
             /*
                 max_luminance 是母版显示器峰值,不是用户显示器峰值;
-                MaxCLL > max_luminance 时驱动会丢弃整份 mastering metadata,退回 SDR 范围。
+                MaxCLL > max_luminance 时驱动会丢弃整份 mastering metadata,退回 SDR 范围.
                 有MaxCLL的情况下色调映射会使用MaxCLL,否则使用max_luminance
 
                 https://github.com/KDE/kwin/blob/f213b9afd80bfaaca1d7c4cb74250dbf4a0cc714/src/wayland/colormanagement_v1.cpp#L307

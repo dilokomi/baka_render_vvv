@@ -18,10 +18,10 @@ fn is_movement_key(key: Keycode) -> bool {
     )
 }
 
-// 持续按键跨帧保留，鼠标和键盘的累计位移在采样后清零。
+// 持续按键跨帧保留,鼠标和键盘的累计位移在采样后清零.
 pub(super) struct InputState {
     pub(super) mouse_delta: (f32, f32),
-    /// 考虑到按键时间的移动向量，尚未乘移动速度。
+    /// 考虑到按键时间的移动向量,尚未乘移动速度.
     pub(super) movement_delta: Vec3,
     keys: Vec<Keycode>,
     last_movement_update: Instant,
@@ -68,7 +68,7 @@ impl InputState {
         if index.is_some() == down {
             return;
         }
-        // 按键变化前先结算旧组合，避免把新状态应用到整个帧间隔。
+        // 按键变化前先结算旧组合,避免把新状态应用到整个帧间隔.
         if is_movement_key(key) {
             self.accumulate_movement();
         }
@@ -142,10 +142,10 @@ impl RenderControl {
         input.mouse_delta.1 += dy;
     }
 
-    /// 更新按键状态。移动键发生变化时，先按原按键组合累计移动量。
+    /// 更新按键状态.移动键发生变化时,先按原按键组合累计移动量.
     ///
-    /// SDL 事件时间戳与 Rust 的 [`Instant`] 未必共用时间原点。为避免回溯已结算的移动量，
-    /// 统一以处理事件时的 [`Instant::now`] 为准。主线程应及时处理 SDL 事件，避免阻塞影响按键时长。
+    /// SDL 事件时间戳与 Rust 的 [`Instant`] 未必共用时间原点.为避免回溯已结算的移动量,
+    /// 统一以处理事件时的 [`Instant::now`] 为准.主线程应及时处理 SDL 事件,避免阻塞影响按键时长.
     pub(super) fn set_key(&self, key: Keycode, down: bool) {
         let mut input = self.input.lock().unwrap();
         input.set_key(key, down);
@@ -163,7 +163,7 @@ impl RenderControl {
         input.reset_movement();
     }
 
-    /// 将本次输入写入 `snapshot`，复用其中的按键缓冲区。
+    /// 将本次输入写入 `snapshot`,复用其中的按键缓冲区.
     pub(super) fn sample_input(&self, snapshot: &mut InputState) {
         let mut input = self.input.lock().unwrap();
         input.sample_into(snapshot);

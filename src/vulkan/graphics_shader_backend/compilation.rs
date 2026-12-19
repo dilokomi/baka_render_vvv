@@ -12,14 +12,14 @@ pub(crate) struct StageProgress {
     pub total: usize,
 }
 
-/// 并行执行索引范围为 `0..count` 的编译任务，全部完成后才进入下一阶段。
+/// 并行执行索引范围为 `0..count` 的编译任务,全部完成后才进入下一阶段.
 pub(super) struct CompilationStage {
     pub count: usize,
     pub compile: CompileFn,
 }
 
 pub(super) struct CacheCallbacks {
-    /// 仅由调度任务调用，允许闭包直接记录上一次保存时的计数
+    /// 仅由调度任务调用,允许闭包直接记录上一次保存时的计数
     pub should_flush: Box<dyn FnMut() -> bool + Send>,
     pub flush: Arc<dyn Fn() + Send + Sync>,
 }
@@ -57,7 +57,7 @@ impl CompilationState {
     }
 
     fn snapshot(&self) -> Vec<StageProgress> {
-        // 逆序读取避免跨阶段时看到前一阶段尚未完成，返回时恢复编译计划顺序。
+        // 逆序读取避免跨阶段时看到前一阶段尚未完成,返回时恢复编译计划顺序.
         let mut progress = Vec::with_capacity(self.stages.len());
         for stage in self.stages.iter().rev() {
             progress.push(StageProgress {
@@ -73,7 +73,7 @@ impl CompilationState {
         let state = Arc::clone(self);
         Arc::new(move |index| {
             compile(index);
-            // 任务可能乱序返回。只统计完成的初始化任务，排队和运行时优化均不计入。
+            // 任务可能乱序返回.只统计完成的初始化任务,排队和运行时优化均不计入.
             state.stages[stage].completed.fetch_add(1, Ordering::Release);
         })
     }
@@ -107,7 +107,7 @@ impl CompilationDispatcher {
 impl Drop for CompilationDispatcher {
     fn drop(&mut self) {
         self.request_shutdown();
-        // 渲染线程已进入共享 Runtime，等待在飞编译和缓存落盘完成。
+        // 渲染线程已进入共享 Runtime,等待在飞编译和缓存落盘完成.
         tokio::runtime::Handle::current()
             .block_on(&mut self.handle)
             .expect("Background compilation failed");

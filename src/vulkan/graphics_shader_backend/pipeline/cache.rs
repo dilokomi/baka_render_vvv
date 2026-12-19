@@ -75,7 +75,7 @@ impl PipelineCache {
 
 impl Drop for PipelineCache {
     fn drop(&mut self) {
-        // 预热任务结束后，运行时按需链接仍可能更新缓存。
+        // 预热任务结束后,运行时按需链接仍可能更新缓存.
         self.flush();
         unsafe {
             self.vulkan_device
@@ -117,7 +117,7 @@ fn save_pipeline(db: &Database, hash: u64, binary: &[u8]) -> Result<(), redb::Er
     {
         let mut table = txn.open_table(PIPELINE)?;
         table.insert(hash, binary)?;
-        // 仅保留本次插入的记录。
+        // 仅保留本次插入的记录.
         table.retain(|key, _| key == hash)?;
     }
     txn.commit()?;

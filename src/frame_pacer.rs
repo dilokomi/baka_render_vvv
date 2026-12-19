@@ -4,7 +4,7 @@ use std::{
 };
 use tracing::info;
 
-/// 目标帧率为 1000 FPS 时的帧间隔。
+/// 目标帧率为 1000 FPS 时的帧间隔.
 const TARGET_FRAME_INTERVAL: Duration = Duration::from_millis(1);
 const FPS_WINDOW_DURATION: Duration = Duration::from_secs(2);
 
@@ -34,17 +34,17 @@ impl FramePacer {
         self.deadline = now;
     }
 
-    /// 记录帧间隔并按需休眠以限制帧率。休眠时间计入下一帧的间隔。
+    /// 记录帧间隔并按需休眠以限制帧率.休眠时间计入下一帧的间隔.
     pub(super) fn finish_frame(&mut self) {
         let frame_end = Instant::now();
 
-        // 第一帧从初始化或上次重置时开始计时，后续帧取相邻两次 frame_end 之差。
+        // 第一帧从初始化或上次重置时开始计时,后续帧取相邻两次 frame_end 之差.
         let interval = frame_end - self.last_frame_end;
         self.last_frame_end = frame_end;
 
         self.frame_interval_history.push_back((frame_end, interval));
 
-        // 样本按时间排序。pop_front_if 仅在队首过期时移除它，遇到首个有效样本或空队列即停止。
+        // 样本按时间排序.pop_front_if 仅在队首过期时移除它,遇到首个有效样本或空队列即停止.
         while self
             .frame_interval_history
             .pop_front_if(|(time, _)| frame_end - *time >= FPS_WINDOW_DURATION)
@@ -52,7 +52,7 @@ impl FramePacer {
         {}
 
         if frame_end - self.last_fps_report >= Duration::from_secs(1) {
-            let frame_count = self.frame_interval_history.len() as u32; // Duration 的整数除数类型为 u32。
+            let frame_count = self.frame_interval_history.len() as u32; // Duration 的整数除数类型为 u32.
             let mut total_frame_time = Duration::ZERO;
             let mut max_interval = Duration::ZERO;
             for &(_, interval) in &self.frame_interval_history {

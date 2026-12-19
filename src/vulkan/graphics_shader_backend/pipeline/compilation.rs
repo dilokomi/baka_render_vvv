@@ -7,15 +7,15 @@ use std::sync::{Arc, atomic::Ordering};
 use strum::{EnumCount, VariantArray};
 
 impl GraphicsStateKey {
-    /// 五维图形状态展平后的槽位总数。维度从高位到低位依次为
-    /// `vertex_input`、`vertex`、`fragment`、`descriptor_set_layouts` 和 `color_formats`。
+    /// 五维图形状态展平后的槽位总数.维度从高位到低位依次为
+    /// `vertex_input`,`vertex`,`fragment`,`descriptor_set_layouts` 和 `color_formats`.
     pub(super) const COUNT: usize = VertexInputId::COUNT
         * VertexShader::COUNT
         * FragmentShader::COUNT
         * PipelineDescriptorSetId::COUNT
         * ColorFormatsId::COUNT;
 
-    /// 从槽位下标还原图形状态。各枚举的判别值须从 0 开始连续递增。
+    /// 从槽位下标还原图形状态.各枚举的判别值须从 0 开始连续递增.
     fn from_index(mut index: usize) -> Self {
         assert!(index < Self::COUNT);
         let mut take = |count: usize| {
@@ -39,7 +39,7 @@ impl GraphicsStateKey {
 }
 
 impl From<GraphicsStateKey> for usize {
-    /// 按 [`GraphicsStateKey::COUNT`] 所列的维度顺序将图形状态转换为槽位下标。
+    /// 按 [`GraphicsStateKey::COUNT`] 所列的维度顺序将图形状态转换为槽位下标.
     fn from(key: GraphicsStateKey) -> usize {
         let index = key.vertex_input as usize * VertexShader::COUNT + key.vertex as usize;
         let index = index * FragmentShader::COUNT + key.fragment as usize;
@@ -63,7 +63,7 @@ pub(super) fn create_plan(store: &Arc<PipelineStore>) -> CompilationPlan {
     }
 }
 
-// 管线库预热使用临时的连续索引，阶段结束时随闭包释放键表。
+// 管线库预热使用临时的连续索引,阶段结束时随闭包释放键表.
 fn library_stage(store: Arc<PipelineStore>) -> CompilationStage {
     let keys: Box<[_]> = LibraryKey::all().collect();
     CompilationStage {
@@ -75,7 +75,7 @@ fn library_stage(store: Arc<PipelineStore>) -> CompilationStage {
 }
 
 fn pipeline_stage(store: Arc<PipelineStore>) -> CompilationStage {
-    // 每个槽位对应一种完整的状态组合，包括当前渲染路径未使用的组合。
+    // 每个槽位对应一种完整的状态组合,包括当前渲染路径未使用的组合.
     CompilationStage {
         count: GraphicsStateKey::COUNT,
         compile: Arc::new(move |index| {

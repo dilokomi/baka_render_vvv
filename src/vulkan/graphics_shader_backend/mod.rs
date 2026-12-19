@@ -21,7 +21,7 @@ pub(super) enum VertexInputId {
     Mesh,
 }
 
-// 枚举成员与 Slang 入口同名，编译期生成以 NUL 结尾的静态 C 字符串。
+// 枚举成员与 Slang 入口同名,编译期生成以 NUL 结尾的静态 C 字符串.
 macro_rules! shader_entries {
     ($name:ident { $($entry:ident),+ $(,)? }) => {
         #[allow(non_camel_case_types)]
@@ -141,7 +141,7 @@ pub(super) fn choose_backend(
     }
 }
 
-/// 同步切换期间临时占位的后端。它不持有 GPU 资源或数据库锁，也不能用于绘制。
+/// 同步切换期间临时占位的后端.它不持有 GPU 资源或数据库锁,也不能用于绘制.
 struct EmptyBackend;
 
 impl GraphicsShaderBackend for EmptyBackend {
@@ -161,7 +161,7 @@ impl GraphicsShaderBackend for EmptyBackend {
         unreachable!("Cannot query compilation during a backend switch")
     }
 
-    // 新后端初始化失败时，渲染器的析构路径仍可安全请求关闭。
+    // 新后端初始化失败时,渲染器的析构路径仍可安全请求关闭.
     fn request_shutdown(&mut self) {}
 }
 
@@ -183,9 +183,9 @@ pub(super) fn switch_backend(
             .expect("Failed to wait for device before switching graphics backend");
     }
 
-    // 直接赋值 choose_backend(...) 会先构造新后端，再销毁旧后端。
-    // 此时旧后端仍独占 pipeline.cache，新后端打开 redb 会失败。
-    // 先换入空后端并销毁旧后端，等编译任务结束、缓存落盘、文件锁释放后再创建新后端。
+    // 直接赋值 choose_backend(...) 会先构造新后端,再销毁旧后端.
+    // 此时旧后端仍独占 pipeline.cache,新后端打开 redb 会失败.
+    // 先换入空后端并销毁旧后端,等编译任务结束,缓存落盘,文件锁释放后再创建新后端.
     drop(std::mem::replace(backend, Box::new(EmptyBackend)));
     *backend = choose_backend(Arc::clone(device), features, Arc::clone(layouts), Some(use_shader_object));
 }
