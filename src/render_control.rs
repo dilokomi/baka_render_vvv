@@ -1,4 +1,8 @@
-use sdl3::keyboard::{Keycode, Mod};
+use sdl3::{
+    keyboard::{Keycode, Mod},
+    mouse::MouseUtil,
+    video::Window,
+};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -12,8 +16,8 @@ pub(super) struct InputState {
 }
 
 impl InputState {
-    pub(super) fn pressed_keys(&self) -> &[Keycode] {
-        &self.keys
+    pub(super) fn is_pressed(&self, key: Keycode) -> bool {
+        self.keys.contains(&key)
     }
 }
 
@@ -24,8 +28,17 @@ pub(super) struct RenderControl {
 }
 
 impl RenderControl {
-    pub(super) fn handle_key_down_event(&self, key: Keycode, _keymod: Mod, repeat: bool) {
+    pub(super) fn handle_key_down_event(&self, key: Keycode, _keymod: Mod, repeat: bool, mouse: &MouseUtil, window: &Window) {
         if repeat {
+            return;
+        }
+        if key == Keycode::F5 {
+            let enabled = !mouse.relative_mouse_mode(window);
+            mouse.set_relative_mouse_mode(window, enabled);
+            self.clear_motion();
+            if mouse.relative_mouse_mode(window) != enabled {
+                tracing::warn!("Failed to switch relative mouse mode: {}", sdl3::get_error());
+            }
             return;
         }
         self.set_key(key, true);
@@ -43,6 +56,10 @@ impl RenderControl {
         self.backend_toggle.swap(false, Ordering::Relaxed)
     }
 
+    fn clear_motion(&self) {
+        self.input.lock().unwrap().mouse_delta = (0.0, 0.0);
+    }
+
     pub(super) fn add_motion(&self, dx: f32, dy: f32) {
         let mut input = self.input.lock().unwrap();
         input.mouse_delta.0 += dx;
@@ -52,10 +69,10 @@ impl RenderControl {
     pub(super) fn set_key(&self, key: Keycode, down: bool) {
         let mut input = self.input.lock().unwrap();
         if down {
-            if !input.pressed_keys().contains(&key) {
+            if !input.is_pressed(key) {
                 input.keys.push(key);
             }
-        } else if let Some(index) = input.pressed_keys().iter().position(|&pressed| pressed == key) {
+        } else if let Some(index) = input.keys.iter().position(|&pressed| pressed == key) {
             input.keys.swap_remove(index);
         }
     }
