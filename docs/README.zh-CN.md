@@ -4,25 +4,31 @@
 > 本项目采用 [GNU GPLv3](../LICENSE) 许可证。分发基于本项目的衍生作品时，必须将整个衍生作品按 GPLv3 授权。
 > 分发本项目或其衍生作品的二进制版本时，还必须按许可证第 6 条的规定提供完整的对应源代码。
 
-## 运行时要求
+## 项目约定
+
+### 区分摄像机物体的角度与摄像机视角的角度
+
+移动平面由摄像机物体姿态决定
+
+## vulkan
 
 [vulkan1.3](https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements)
 
 其他扩展必须写兼容性
 
-## shader object
+### shader object
 
 自己维护传统管线后端而不是使用兼容层
 
 许多新的移动设备不支持shader object或是Graphics pipeline libraries Fast Linking.这些设备性能通常足够,卡顿是不可接受的.
 
-## Graphics pipeline libraries
+### Graphics pipeline libraries
 
 支持Fast Linking时不再使用 优化linking
 
 性能通常与Unlinked Shader Object接近。
 
-## 着色器接口要求
+### 着色器接口要求
 
 顶点着色器（VS）与片元着色器（FS）独立编译。修改 [shader.slang](../shaders/shader.slang) 时，对每一种允许的 VS 与 FS 组合检查以下要求。
 

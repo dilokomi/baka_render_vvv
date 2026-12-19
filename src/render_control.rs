@@ -1,3 +1,4 @@
+use crate::camera::mouse_heading_delta;
 use glam::Vec3;
 use sdl3::{keyboard::Keycode, mouse::MouseUtil, video::Window};
 use std::sync::{
@@ -20,7 +21,7 @@ fn is_movement_key(key: Keycode) -> bool {
 // 持续按键跨帧保留，鼠标和键盘的累计位移在采样后清零。
 pub(super) struct InputState {
     pub(super) mouse_delta: (f32, f32),
-    // 考虑到按键时间的移动向量
+    // 考虑到按键时间的移动向量，尚未乘移动速度。
     pub(super) movement_delta: Vec3,
     keys: Vec<Keycode>,
     last_movement_update: Instant,
@@ -49,7 +50,11 @@ impl InputState {
     }
 
     fn movement_for(&self, elapsed: Duration) -> Vec3 {
-        self.movement_direction().normalize_or_zero() * elapsed.as_secs_f32()
+        let movement = self.movement_direction().normalize_or_zero() * elapsed.as_secs_f32();
+        if self.mouse_delta.0 == 0.0 || movement == Vec3::ZERO {
+            return movement;
+        }
+        mouse_heading_delta(self.mouse_delta.0) * movement
     }
 
     fn accumulate_movement(&mut self) {
@@ -124,11 +129,16 @@ impl RenderControl {
     }
 
     fn clear_motion(&self) {
-        self.input.lock().unwrap().mouse_delta = (0.0, 0.0);
+        let mut input = self.input.lock().unwrap();
+        input.accumulate_movement();
+        input.mouse_delta = (0.0, 0.0);
     }
 
     pub(super) fn add_motion(&self, dx: f32, dy: f32) {
         let mut input = self.input.lock().unwrap();
+        if dx != 0.0 {
+            input.accumulate_movement();
+        }
         input.mouse_delta.0 += dx;
         input.mouse_delta.1 += dy;
     }
