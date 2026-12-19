@@ -2,7 +2,7 @@ use sdl3::{
     properties::{Getter, names::WINDOW_HDR_ENABLED_BOOLEAN},
     video::{Window, WindowFlags},
 };
-/// 主线程采集的窗口快照。渲染线程不持有 SDL 窗口。
+/// 主线程采集的窗口快照.渲染线程不持有 SDL 窗口.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WindowState {
     pub(super) width: u32,

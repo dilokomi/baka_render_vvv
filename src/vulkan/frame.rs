@@ -33,7 +33,7 @@ impl FrameManager {
     }
 }
 
-// 命令缓冲区和描述符集随共享池释放，帧槽只拥有相机缓冲区和同步对象。
+// 命令缓冲区和描述符集随共享池释放,帧槽只拥有相机缓冲区和同步对象.
 pub(super) struct FrameResources {
     device: Arc<DeviceContext>,
     pub command_buffer: vk::CommandBuffer,
@@ -56,7 +56,7 @@ impl FrameResources {
             .descriptor_pool(descriptor_pool)
             .set_layouts(layouts);
         let descriptor_sets = unsafe { device.allocate_descriptor_sets(&alloc)? }.into_boxed_slice();
-        // Mesh 的第 0 组是 Camera，其他组不写入相机数据。
+        // Mesh 的第 0 组是 Camera,其他组不写入相机数据.
         let info = [vk::DescriptorBufferInfo::default().buffer(camera.handle()).range(camera_size)];
         let write = vk::WriteDescriptorSet::default()
             .dst_set(descriptor_sets[0])

@@ -12,15 +12,15 @@ pub(super) fn mouse_heading_delta(dx: f32) -> Quat {
 ///俯仰180的角度限制取决于摄像头物体角度而不是世界角度
 pub(super) struct Camera {
     position: Vec3,
-    /// 机身相对于世界坐标系的姿态。
+    /// 机身相对于世界坐标系的姿态.
     body_rotation: Quat,
-    /// 视角相对于机身的姿态。
+    /// 视角相对于机身的姿态.
     view_rotation: Quat,
 }
 
 impl Default for Camera {
     fn default() -> Self {
-        // 从 (1, 1, 1) 看向原点。
+        // 从 (1, 1, 1) 看向原点.
         Self {
             position: Vec3::ONE,
             body_rotation: Quat::IDENTITY,
@@ -32,7 +32,7 @@ impl Default for Camera {
 
 impl Camera {
     fn heading(&self) -> Quat {
-        // 无翻滚时，投影到四元数的 Y、W 分量即可分离水平旋转，直视上下时仍有效。
+        // 无翻滚时,投影到四元数的 Y,W 分量即可分离水平旋转,直视上下时仍有效.
         let q = self.view_rotation;
         Quat::from_xyzw(0.0, q.y, 0.0, q.w).normalize()
     }
@@ -41,10 +41,10 @@ impl Camera {
         let local = heading.conjugate() * self.view_rotation;
         let tilt = Quat::from_xyzw(local.x, 0.0, 0.0, local.w).normalize();
 
-        // 单次俯仰最多跨越 180°，防止大幅输入绕过上下限。
+        // 单次俯仰最多跨越 180°,防止大幅输入绕过上下限.
         let delta = (-dy * MOUSE_SENSITIVITY).clamp(-std::f32::consts::PI, std::f32::consts::PI);
         let mut tilt = tilt * Quat::from_rotation_x(delta);
-        // x 和 w 分别为半角的正弦和余弦，|x| > w 表示超过 ±90°。
+        // x 和 w 分别为半角的正弦和余弦,|x| > w 表示超过 ±90°.
         if tilt.x.abs() > tilt.w {
             tilt = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2.copysign(tilt.x));
         }
@@ -52,7 +52,7 @@ impl Camera {
     }
 
     pub(super) fn update(&mut self, input: &InputState) {
-        // 位移已包含采样期间的转向，只应用采样开始时的水平朝向。
+        // 位移已包含采样期间的转向,只应用采样开始时的水平朝向.
         let heading = self.heading();
         self.position += self.body_rotation * (heading * input.movement_delta) * MOVE_SPEED;
 

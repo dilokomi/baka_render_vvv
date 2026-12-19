@@ -23,10 +23,10 @@ struct PipelineStore {
     shader_module: vk::ShaderModule,
     libraries: Option<Box<PipelineLibraries>>,
     pipeline_layouts_manager: Arc<PipelineLayoutsManager>,
-    /// 每个槽位只发布一次最终管线，直到 GPU 空闲且预热结束后统一销毁。
+    /// 每个槽位只发布一次最终管线,直到 GPU 空闲且预热结束后统一销毁.
     pipelines: [OnceLock<vk::Pipeline>; GraphicsStateKey::COUNT],
     fast_linking: bool,
-    /// 已占用的槽位数，包括正在编译的管线。
+    /// 已占用的槽位数,包括正在编译的管线.
     occupied_slot_count: AtomicUsize,
 }
 

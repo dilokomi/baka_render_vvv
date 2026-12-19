@@ -57,9 +57,9 @@ async fn main() {
             .build()
             .unwrap(),
     );
-    //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
+    //窗口创建成功后,panic 钩子才能拿到它作为弹窗的父窗口
     MAIN_WINDOW.set(Some(Rc::clone(&window)));
-    // 禁用屏幕保护程序。
+    // 禁用屏幕保护程序.
     video_subsystem.disable_screen_saver().unwrap();
     let displays = video_subsystem.displays().expect("Failed to get displays");
     info!("Number of displays: {}", displays.len());
@@ -79,7 +79,7 @@ async fn main() {
 
     info!("Starting the main loop");
     'events: while EVENT_LOOP_RUNNING.load(Ordering::Acquire) {
-        // 等待首个事件，再处理队列中已有的事件。
+        // 等待首个事件,再处理队列中已有的事件.
         let mut first_event = Some(event_pump.wait_event());
         let mut refresh_window = false;
         while let Some(event) = first_event.take().or_else(|| event_pump.poll_event()) {
@@ -112,7 +112,7 @@ async fn main() {
             }
         }
         if refresh_window {
-            // 合并本轮窗口事件，读取实际像素尺寸而非逻辑尺寸。
+            // 合并本轮窗口事件,读取实际像素尺寸而非逻辑尺寸.
             let latest = WindowState::from_window(&window);
             window_tx.send_if_modified(|state| {
                 if *state == latest {
@@ -133,7 +133,7 @@ fn destroy_render_thread(
     event_pump: &mut sdl3::EventPump,
 ) {
     window_tx.send_modify(|state| state.shutdown_requested = true);
-    // 渲染线程释放 Surface 前仍可能同步调用主线程，此时只泵送 SDL 回调。
+    // 渲染线程释放 Surface 前仍可能同步调用主线程,此时只泵送 SDL 回调.
     while !render_thread.is_finished() {
         event_pump.pump_events();
     }
@@ -151,11 +151,11 @@ where
         result: Option<std::thread::Result<R>>,
     }
 
-    // 将 Rust 闭包包装成 SDL_RunOnMainThread 所需的 C 回调。
+    // 将 Rust 闭包包装成 SDL_RunOnMainThread 所需的 C 回调.
     unsafe extern "C" fn trampoline<F: FnOnce() -> R, R>(userdata: *mut c_void) {
         let call = unsafe { &mut *userdata.cast::<Call<F, R>>() };
         if let Some(task) = call.task.take() {
-            // 不允许 panic 跨越 C ABI 边界。
+            // 不允许 panic 跨越 C ABI 边界.
             call.result = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)));
         }
     }
@@ -164,7 +164,7 @@ where
         task: Some(f),
         result: None,
     };
-    // wait_complete 必须为 true，保证回调结束前栈上的 call 始终有效。
+    // wait_complete 必须为 true,保证回调结束前栈上的 call 始终有效.
     let userdata = std::ptr::from_mut(&mut call).cast();
     let ok = unsafe { sdl3::sys::init::SDL_RunOnMainThread(Some(trampoline::<F, R>), userdata, true) };
     if !ok {

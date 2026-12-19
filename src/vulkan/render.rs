@@ -54,7 +54,7 @@ struct UniformBufferObject {
     mvp: Mat4,
 }
 
-// 持有渲染器的可变借用，确保在提交前不会再次获取图像或重建交换链。
+// 持有渲染器的可变借用,确保在提交前不会再次获取图像或重建交换链.
 #[must_use = "Acquired images must be submitted and presented"]
 pub(crate) struct AcquiredFrame<'a> {
     renderer: &'a mut BakaRender,
@@ -78,7 +78,7 @@ pub(crate) struct BakaRender {
     vertex_buffer: GpuBuffer,
     index_buffer: GpuBuffer,
     descriptor_pool: vk::DescriptorPool,
-    // 按声明顺序先销毁交换链，再由 context 释放 surface。
+    // 按声明顺序先销毁交换链,再由 context 释放 surface.
     context: VulkanContext,
 }
 impl BakaRender {
@@ -101,7 +101,7 @@ impl BakaRender {
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
                         .queue_family_index(context.queue_family_index)
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), // 允许单独重置命令缓冲区。
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), // 允许单独重置命令缓冲区.
                     None,
                 )
                 .expect("Failed to create a command pool")
@@ -244,7 +244,7 @@ impl BakaRender {
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )
         .expect("Failed to create a device-local buffer");
-        // copy_buffer 等待队列空闲后返回，staging 在函数结束时即可释放。
+        // copy_buffer 等待队列空闲后返回,staging 在函数结束时即可释放.
         Self::copy_buffer(device, command_pool, context.queue, staging.handle(), buffer.handle(), size);
         buffer
     }
@@ -253,7 +253,7 @@ impl BakaRender {
         let descriptor_pool_create_info = vk::DescriptorPoolCreateInfo::default()
             .pool_sizes(&pool_sizes)
             .max_sets(max_sets)
-            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET); //允许单独释放描述符集，如果没有此标志，则必须一起释放所有描述符集
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET); //允许单独释放描述符集,如果没有此标志,则必须一起释放所有描述符集
         unsafe {
             vulkan_device
                 .create_descriptor_pool(&descriptor_pool_create_info, None)
@@ -269,7 +269,7 @@ impl BakaRender {
             width: image.width(),
             height: image.height(),
         };
-        // 将 16 位整数和 32 位浮点 RGB/RGBA 图像统一转换为半精度浮点 RGBA。
+        // 将 16 位整数和 32 位浮点 RGB/RGBA 图像统一转换为半精度浮点 RGBA.
         let (image_format, rgba8_pixels, rgba16f_pixels) = match image {
             DynamicImage::ImageRgb16(_)
             | DynamicImage::ImageRgba16(_)
@@ -365,9 +365,9 @@ impl BakaRender {
             //         .max_depth(1.0)],
             // );
             device.cmd_set_scissor_with_count(command_buffer, &[render_area]);
-            device.cmd_set_primitive_topology(command_buffer, vk::PrimitiveTopology::TRIANGLE_LIST); // 每3个顶点组成三角形，不复用
+            device.cmd_set_primitive_topology(command_buffer, vk::PrimitiveTopology::TRIANGLE_LIST); // 每3个顶点组成三角形,不复用
             device.cmd_set_primitive_restart_enable(command_buffer, false); //复用顶点的格式需要这个
-            device.cmd_set_rasterizer_discard_enable(command_buffer, false); //如果启用，所有的图元都会被丢弃，光栅化阶段会被跳过.
+            device.cmd_set_rasterizer_discard_enable(command_buffer, false); //如果启用,所有的图元都会被丢弃,光栅化阶段会被跳过.
             device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::BACK);
             device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE); //逆时针为正面
             // device.cmd_set_depth_bias_enable(command_buffer, false);//深度偏移,解决Z-fighting
@@ -409,7 +409,7 @@ impl BakaRender {
         };
     }
     fn update_uniform_buffer(&mut self, view: Mat4) {
-        // 四边形以原点为中心，每 4 秒绕 Z 轴旋转一周。
+        // 四边形以原点为中心,每 4 秒绕 Z 轴旋转一周.
         let phase = (self.animation_start.elapsed().as_secs_f64() % 4.0) as f32;
         let model = Mat4::from_rotation_z(phase * std::f32::consts::FRAC_PI_2);
         let proj = rh::proj::vulkan::perspective(
@@ -431,7 +431,7 @@ impl BakaRender {
         self.shader_backend.is_shader_object()
     }
 
-    /// 在帧边界切换渲染后端。须在获取下一张交换链图像前调用。
+    /// 在帧边界切换渲染后端.须在获取下一张交换链图像前调用.
     pub(crate) fn switch_backend(&mut self, use_shader_object: bool) {
         super::graphics_shader_backend::switch_backend(
             &mut self.shader_backend,
@@ -512,7 +512,7 @@ impl Drop for BakaRender {
             //所以必须在销毁descriptor set layout之前
             device.destroy_descriptor_pool(self.descriptor_pool, None);
 
-            // 销毁命令池会一并释放其分配的命令缓冲区。
+            // 销毁命令池会一并释放其分配的命令缓冲区.
             device.destroy_command_pool(self.command_pool, None);
         }
     }

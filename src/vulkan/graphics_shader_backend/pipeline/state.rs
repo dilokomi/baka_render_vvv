@@ -49,7 +49,7 @@ pub(super) fn shader_stage(
 }
 
 pub(super) fn input_assembly() -> vk::PipelineInputAssemblyStateCreateInfo<'static> {
-    // 动态拓扑仍需指定初始拓扑类别。
+    // 动态拓扑仍需指定初始拓扑类别.
     vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST)
 }
 
