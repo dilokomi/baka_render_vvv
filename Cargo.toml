@@ -11,7 +11,7 @@ tracing = "0"
 tracing-subscriber = "0"
 sdl3 = { version = "0", features = ["ash","build-from-source-static"] }
 bitflags = "2"
-bytemuck = "1"
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 spin_sleep = "1"
 glam = "0"
 image = { version = "0", default-features = false, features = ["png"] }

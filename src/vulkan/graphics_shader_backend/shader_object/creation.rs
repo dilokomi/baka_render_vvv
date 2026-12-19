@@ -1,4 +1,4 @@
-use super::{PipelineDescriptorSetId, ShaderStore, compilation::ShaderEntry};
+use super::{PipelineDescriptorSetId, ShaderStore, binary::ShaderBinary, compilation::ShaderEntry};
 use ash::vk;
 
 impl ShaderStore {
@@ -18,10 +18,8 @@ impl ShaderStore {
             match self.cache.load(key) {
                 Ok(Some(data)) => {
                     let bytes = data.value();
-                    // Vulkan 要求 Binary 的地址按 16 字节对齐，codeSize 仍为原始长度。
-                    let mut aligned = vec![0u128; bytes.len().div_ceil(16)];
-                    let code = &mut bytemuck::cast_slice_mut(&mut aligned)[..bytes.len()];
-                    code.copy_from_slice(bytes);
+                    let aligned = ShaderBinary::copy_if_unaligned(bytes);
+                    let code = aligned.as_ref().map_or(bytes, ShaderBinary::as_slice);
                     let binary = info.code_type(vk::ShaderCodeTypeEXT::BINARY).code(code);
                     match unsafe { self.loader.create_shaders(&[binary], None) } {
                         Ok(shaders) => return shaders[0],
@@ -37,9 +35,8 @@ impl ShaderStore {
                 .code(bytemuck::cast_slice(&self.spirv));
             let shader = unsafe { self.loader.create_shaders(&[spirv], None) }
                 .unwrap_or_else(|(_, err)| panic!("Failed to create {:?}: {err:?}", shader_entry.name()))[0];
-            //16 字节对齐约束的是内存起始地址，Binary 长度本身不要求是 16 的倍数, 所以没法按16字节对齐存
-            match unsafe { self.loader.get_shader_binary_data(shader) } {
-                Ok(bytes) => self.cache.queue(key, bytes),
+            match unsafe { ShaderBinary::export(&self.loader, shader) } {
+                Ok(binary) => self.cache.queue(key, binary),
                 Err(error) => tracing::warn!(?error, "Failed to export shader binary"),
             }
             shader

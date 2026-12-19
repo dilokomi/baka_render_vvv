@@ -1,3 +1,4 @@
+mod binary;
 mod cache;
 mod compilation;
 mod creation;
