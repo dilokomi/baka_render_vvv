@@ -1,4 +1,3 @@
-use super::super::compilation::CacheCallbacks;
 use super::binary::ShaderBinary;
 use super::{PipelineDescriptorSetId, SHADER_SPV, ShaderEntry};
 use redb::{Database, ReadableDatabase, TableDefinition, TableHandle};
@@ -64,20 +63,11 @@ impl ShaderObjectCache {
         self.pending.lock().unwrap().insert(key, binary);
     }
 
-    pub(super) fn callbacks(self: &Arc<Self>) -> CacheCallbacks {
-        let counter = Arc::clone(self);
-        let writer = Arc::clone(self);
-        CacheCallbacks {
-            should_flush: Box::new(move || counter.pending.lock().unwrap().len() >= 32),
-            flush: Arc::new(move || {
-                if let Err(error) = writer.flush() {
-                    tracing::warn!(%error, "Failed to flush shader object cache");
-                }
-            }),
-        }
+    pub(super) fn should_flush(&self) -> bool {
+        self.pending.lock().unwrap().len() >= 32
     }
 
-    fn flush(&self) -> Result<(), redb::Error> {
+    pub(super) fn flush(&self) -> Result<(), redb::Error> {
         //拿走整张表并用空表替换,确保不重复写入
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         if pending.is_empty() {

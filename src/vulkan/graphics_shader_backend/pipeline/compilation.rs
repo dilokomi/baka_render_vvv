@@ -1,9 +1,9 @@
-use super::super::compilation::{CacheCallbacks, CompilationPlan, CompilationStage};
+use super::super::compilation::{CompilationBackend, StageRunner};
 use super::creation::LibraryKey;
 use super::{
     ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineStore, VertexInputId, VertexShader,
 };
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::atomic::Ordering;
 use strum::{EnumCount, VariantArray};
 
 impl GraphicsStateKey {
@@ -48,59 +48,72 @@ impl From<GraphicsStateKey> for usize {
     }
 }
 
-impl PipelineStore {
-    pub fn create_plan(self: &Arc<Self>) -> CompilationPlan {
-        let mut stages = Vec::new();
-        if self.libraries.is_some() {
-            stages.push(library_stage(Arc::clone(self)));
-        }
-        //只有在不支持fast link的时候才需要预热完整的管线
-        if !self.fast_linking {
-            stages.push(pipeline_stage(Arc::clone(self)));
-        }
-        CompilationPlan {
-            stages,
-            cache: Some(cache_callbacks(self)),
+#[derive(Clone, Copy)]
+pub enum PipelineStage {
+    Libraries,
+    Pipelines,
+}
+
+pub struct FlushPolicy {
+    interval: usize,
+    last_flush: usize,
+}
+
+impl Default for FlushPolicy {
+    fn default() -> Self {
+        Self {
+            interval: std::thread::available_parallelism().map_or(4, usize::from) * 8,
+            last_flush: 0,
         }
     }
 }
 
-// 管线库预热使用临时的连续索引,阶段结束时随闭包释放键表.
-fn library_stage(store: Arc<PipelineStore>) -> CompilationStage {
-    let keys: Box<[_]> = LibraryKey::all().collect();
-    CompilationStage {
-        count: keys.len(),
-        compile: Arc::new(move |i| {
-            store.libraries.as_ref().unwrap().get_or_create(&store, keys[i]);
-        }),
-    }
-}
+impl CompilationBackend for PipelineStore {
+    type Stage = PipelineStage;
+    type FlushPolicy = FlushPolicy;
 
-fn pipeline_stage(store: Arc<PipelineStore>) -> CompilationStage {
-    // 每个槽位对应一种完整的状态组合,包括当前渲染路径未使用的组合.
-    CompilationStage {
-        count: GraphicsStateKey::COUNT,
-        compile: Arc::new(move |index| {
-            store.get_or_create_pipeline(GraphicsStateKey::from_index(index));
-        }),
+    fn stages(&self) -> impl Iterator<Item = (Self::Stage, usize)> + Clone + Send + 'static {
+        let libraries = self
+            .libraries
+            .as_ref()
+            .map(|_| (PipelineStage::Libraries, LibraryKey::all().count()));
+        // 只有在不支持 fast link 时才需要预热完整的管线.
+        let pipelines = (!self.fast_linking).then_some((PipelineStage::Pipelines, GraphicsStateKey::COUNT));
+        libraries.into_iter().chain(pipelines)
     }
-}
 
-fn cache_callbacks(store: &Arc<PipelineStore>) -> CacheCallbacks {
-    let interval = std::thread::available_parallelism().map_or(4, usize::from) * 8;
-    let mut last_flush = 0;
-    let counter = Arc::clone(store);
-    let writer = Arc::clone(store);
-    CacheCallbacks {
-        should_flush: Box::new(move || {
-            let occupied = counter.occupied_slot_count.load(Ordering::Relaxed);
-            if occupied - last_flush < interval {
-                return false;
+    async fn run_stage(stage: Self::Stage, runner: &mut StageRunner<Self>) {
+        match stage {
+            PipelineStage::Libraries => {
+                runner
+                    .run(LibraryKey::all(), |store, key| {
+                        store.libraries.as_ref().unwrap().get_or_create(store, key);
+                    })
+                    .await;
             }
-            last_flush = occupied;
-            true
-        }),
-        flush: Arc::new(move || writer.pipeline_cache.flush()),
+            PipelineStage::Pipelines => {
+                // 每个槽位对应一种完整的状态组合,包括当前渲染路径未使用的组合.
+                let keys = (0..GraphicsStateKey::COUNT).map(GraphicsStateKey::from_index);
+                runner
+                    .run(keys, |store, key| {
+                        store.get_or_create_pipeline(key);
+                    })
+                    .await;
+            }
+        }
+    }
+
+    fn should_flush(&self, policy: &mut FlushPolicy) -> bool {
+        let occupied = self.occupied_slot_count.load(Ordering::Relaxed);
+        if occupied - policy.last_flush < policy.interval {
+            return false;
+        }
+        policy.last_flush = occupied;
+        true
+    }
+
+    fn flush(&self) {
+        self.pipeline_cache.flush();
     }
 }
 

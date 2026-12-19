@@ -17,7 +17,7 @@ pub(super) struct ShaderStore {
     device: Arc<DeviceContext>,
     loader: ash::ext::shader_object::Device,
     layouts: Arc<PipelineLayoutsManager>,
-    cache: Arc<cache::ShaderObjectCache>,
+    cache: cache::ShaderObjectCache,
     spirv: Box<[u32]>,
     vertex_shaders: [[OnceLock<vk::ShaderEXT>; PipelineDescriptorSetId::COUNT]; VertexShader::COUNT],
     fragment_shaders: [[OnceLock<vk::ShaderEXT>; PipelineDescriptorSetId::COUNT]; FragmentShader::COUNT],
@@ -43,7 +43,7 @@ impl ShaderStore {
         Self {
             loader: ash::ext::shader_object::Device::new(device.instance(), &device),
             layouts,
-            cache: Arc::new(cache::ShaderObjectCache::new(db).expect("Failed to initialize shader object cache")),
+            cache: cache::ShaderObjectCache::new(db).expect("Failed to initialize shader object cache"),
             spirv: ash::util::read_spv(&mut std::io::Cursor::new(SHADER_SPV))
                 .expect("Invalid SPIR-V")
                 .into_boxed_slice(),
