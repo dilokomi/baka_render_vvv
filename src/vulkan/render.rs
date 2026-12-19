@@ -5,8 +5,9 @@ use ash::vk;
 use glam::{Mat4, Vec2, Vec3, camera::rh};
 use half::{f16, vec::HalfFloatVecExt};
 use image::DynamicImage;
+use std::mem::offset_of;
 use std::sync::Arc;
-use std::{mem::offset_of, time};
+use std::time::Instant;
 
 use tracing::info;
 
@@ -61,12 +62,13 @@ pub(crate) struct AcquiredFrame<'a> {
 }
 
 impl AcquiredFrame<'_> {
-    pub(crate) fn draw(self) {
-        self.renderer.draw_frame(self.image);
+    pub(crate) fn draw(self, view: Mat4) {
+        self.renderer.draw_frame(self.image, view);
     }
 }
 
 pub(crate) struct BakaRender {
+    animation_start: Instant,
     frames: FrameManager,
     shader_backend: Box<dyn GraphicsShaderBackend>,
     pipeline_layouts_manager: Arc<PipelineLayoutsManager>,
@@ -132,6 +134,7 @@ impl BakaRender {
         }));
         info!("Vulkan initialized successfully with features: {:?}", context.render_features);
         BakaRender {
+            animation_start: Instant::now(),
             frames,
             shader_backend,
             pipeline_layouts_manager,
@@ -405,11 +408,10 @@ impl BakaRender {
                 .expect("Failed to end the command buffer")
         };
     }
-    fn update_uniform_buffer(&mut self) {
-        static ANIMATION_START: std::sync::OnceLock<time::Instant> = std::sync::OnceLock::new();
-        let elapsed = ANIMATION_START.get_or_init(time::Instant::now).elapsed();
-        let model = Mat4::from_rotation_z(elapsed.as_secs_f32() * 90f32.to_radians());
-        let view = rh::view::look_at_mat4(Vec3::ONE, Vec3::ZERO, Vec3::Y);
+    fn update_uniform_buffer(&mut self, view: Mat4) {
+        // 四边形以原点为中心，每 4 秒绕 Z 轴旋转一周。
+        let phase = (self.animation_start.elapsed().as_secs_f64() % 4.0) as f32;
+        let model = Mat4::from_rotation_z(phase * std::f32::consts::FRAC_PI_2);
         let proj = rh::proj::vulkan::perspective(
             //这里要用vulkan的perspective,和opengl的y轴方向相反
             45f32.to_radians(),
@@ -464,8 +466,8 @@ impl BakaRender {
         Ok(AcquiredFrame { renderer: self, image })
     }
 
-    fn draw_frame(&mut self, image_index: ImageIndex) {
-        self.update_uniform_buffer();
+    fn draw_frame(&mut self, image_index: ImageIndex, view: Mat4) {
+        self.update_uniform_buffer(view);
         self.record_command_buffer(image_index);
         let frame = self.frames.current();
         let command_buffer = frame.command_buffer;

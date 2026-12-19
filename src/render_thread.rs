@@ -3,6 +3,7 @@
 //禁止在主线程阻塞等待渲染线程。
 use crate::render_control::{InputState, RenderControl};
 use crate::{
+    camera::Camera,
     frame_pacer::FramePacer,
     vulkan::{StageProgress, render::BakaRender},
     window_state::WindowState,
@@ -74,6 +75,7 @@ fn run(mut window_rx: watch::Receiver<WindowState>, control: &RenderControl) {
     let mut renderer = BakaRender::new(&initial_window);
     pacer.reset();
 
+    let mut camera = Camera::default();
     let mut frame_input = InputState::default();
     let mut last_progress = Vec::new();
     let _span = tracing::info_span!("render loop").entered();
@@ -88,7 +90,8 @@ fn run(mut window_rx: watch::Receiver<WindowState>, control: &RenderControl) {
             Ok(frame) => {
                 //传入mut而不是自己获取输出,避免重复堆分配
                 control.sample_input(&mut frame_input);
-                frame.draw();
+                camera.update(&frame_input, pacer.input_interval());
+                frame.draw(camera.view_matrix());
                 //控制帧数的sleep也发生在这一步
                 pacer.finish_frame();
             }

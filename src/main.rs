@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+mod camera;
 mod frame_pacer;
 mod panic_hook;
 mod render_control;
@@ -68,7 +69,8 @@ async fn main() {
     info!("Primary display: {}", display_name);
     let _display_mode = display.get_mode().unwrap(); //获取当前显示模式
     let _display_modes = display.get_fullscreen_modes().unwrap();
-    // sdl_context.mouse().set_relative_mouse_mode(&window, true);
+    let mouse = sdl_context.mouse();
+    mouse.set_relative_mouse_mode(&window, true);
     let mut event_pump = sdl_context.event_pump().unwrap();
     let (window_tx, window_rx) = watch::channel(WindowState::from_window(&window));
     EVENT_LOOP_RUNNING.store(true, Ordering::Release);
@@ -96,14 +98,16 @@ async fn main() {
                         control.clear_input();
                     }
                 }
-                Event::MouseMotion { xrel, yrel, .. } => control.add_motion(xrel, yrel),
+                Event::MouseMotion { xrel, yrel, .. } if mouse.relative_mouse_mode(&window) && window.has_input_focus() => {
+                    control.add_motion(xrel, yrel);
+                }
                 Event::KeyUp { keycode: Some(key), .. } => control.set_key(key, false),
                 Event::KeyDown {
                     keycode: Some(key),
                     keymod,
                     repeat,
                     ..
-                } => control.handle_key_down_event(key, keymod, repeat), //里面会set_key
+                } => control.handle_key_down_event(key, keymod, repeat, &mouse, &window),
 
                 _ => {}
             }
