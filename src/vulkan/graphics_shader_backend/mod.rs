@@ -141,8 +141,7 @@ pub(super) fn choose_backend(
     }
 }
 
-// 仅在同步切换期间占位，让渲染器始终持有 Box<dyn GraphicsShaderBackend>。
-// 它不持有 GPU 资源或数据库锁，也不能参与绘制。
+/// 同步切换期间临时占位的后端。它不持有 GPU 资源或数据库锁，也不能用于绘制。
 struct EmptyBackend;
 
 impl GraphicsShaderBackend for EmptyBackend {

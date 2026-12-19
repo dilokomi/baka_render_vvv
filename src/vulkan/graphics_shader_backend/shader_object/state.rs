@@ -4,7 +4,7 @@ use crate::vulkan::Vertex;
 use ash::vk;
 
 impl ShaderStore {
-    // viewport、scissor、拓扑、剔除和正面方向等共用状态仍由 render.rs 设置。
+    /// 设置着色器对象专用的动态状态。viewport、scissor、拓扑、剔除和正面方向由渲染器统一设置。
     pub(super) fn set_dynamic_state(&self, cmd: vk::CommandBuffer, input: VertexInputId, formats: ColorFormatsId) {
         let loader = &self.loader;
         unsafe {

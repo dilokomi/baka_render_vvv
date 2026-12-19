@@ -1,5 +1,5 @@
-use super::binary::ShaderBinary;
 use super::super::{cache::open_cache, compilation::CacheCallbacks};
+use super::binary::ShaderBinary;
 use super::{PipelineDescriptorSetId, SHADER_SPV, ShaderEntry};
 use redb::{Database, ReadableDatabase, TableDefinition, TableHandle};
 use std::{
@@ -9,7 +9,7 @@ use std::{
 };
 use strum::{EnumCount, VariantArray};
 
-// Vulkan 着色器类型、入口名、布局定义的 Hash。
+/// 缓存键: Vulkan 着色器类型,入口名,布局定义的 Hash
 type Key = (u32, &'static str, u64);
 
 pub(super) struct ShaderObjectCache {

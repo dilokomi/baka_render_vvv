@@ -3,7 +3,7 @@ use std::{io::ErrorKind, path::Path};
 
 const CACHE_PATH: &str = "pipeline.cache";
 
-// 两个后端共用数据库和损坏恢复逻辑。
+/// 打开两个渲染后端共用的缓存数据库。缓存损坏或版本不兼容时重建数据库。
 pub(super) fn open_cache() -> Result<Database, redb::Error> {
     open_cache_at(Path::new(CACHE_PATH))
 }

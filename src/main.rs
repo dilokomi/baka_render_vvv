@@ -59,7 +59,7 @@ async fn main() {
     );
     //窗口创建成功后，panic 钩子才能拿到它作为弹窗的父窗口
     MAIN_WINDOW.set(Some(Rc::clone(&window)));
-    //禁用屏幕保护程序
+    // 禁用屏幕保护程序。
     video_subsystem.disable_screen_saver().unwrap();
     let displays = video_subsystem.displays().expect("Failed to get displays");
     info!("Number of displays: {}", displays.len());
@@ -101,9 +101,6 @@ async fn main() {
                 Event::MouseMotion { xrel, yrel, .. } if mouse.relative_mouse_mode(&window) && window.has_input_focus() => {
                     control.add_motion(xrel, yrel);
                 }
-                //使用rust的now而不是sdl按下按键的时间
-                //因为不能保证二者使用同一个时间原点
-                //所以必须要保证sdl事件处理迅速无阻塞
                 Event::KeyUp { keycode: Some(key), .. } => control.set_key(key, false),
                 Event::KeyDown {
                     keycode: Some(key),
@@ -143,6 +140,7 @@ fn destroy_render_thread(
     render_thread.join().expect("Render thread panicked");
 }
 
+/// 在主线程上同步执行闭包
 fn run_on_main_thread_sync<F, R>(f: F) -> Result<R, sdl3::Error>
 where
     F: FnOnce() -> R + Send,
@@ -152,7 +150,8 @@ where
         task: Option<F>,
         result: Option<std::thread::Result<R>>,
     }
-    //SDL_RunOnMainThread需要c风格的回调函数，这里包装一下
+
+    // 将 Rust 闭包包装成 SDL_RunOnMainThread 所需的 C 回调。
     unsafe extern "C" fn trampoline<F: FnOnce() -> R, R>(userdata: *mut c_void) {
         let call = unsafe { &mut *userdata.cast::<Call<F, R>>() };
         if let Some(task) = call.task.take() {

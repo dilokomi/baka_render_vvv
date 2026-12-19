@@ -101,7 +101,7 @@ impl BakaRender {
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
                         .queue_family_index(context.queue_family_index)
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), //允许单独重新记录命令缓冲区，如果没有此标志，则必须一起重置所有命令缓冲区
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), // 允许单独重置命令缓冲区。
                     None,
                 )
                 .expect("Failed to create a command pool")
@@ -269,7 +269,7 @@ impl BakaRender {
             width: image.width(),
             height: image.height(),
         };
-        //大于f16的格式会被缩限到f16
+        // 将 16 位整数和 32 位浮点 RGB/RGBA 图像统一转换为半精度浮点 RGBA。
         let (image_format, rgba8_pixels, rgba16f_pixels) = match image {
             DynamicImage::ImageRgb16(_)
             | DynamicImage::ImageRgba16(_)
@@ -431,7 +431,7 @@ impl BakaRender {
         self.shader_backend.is_shader_object()
     }
 
-    // 仅在帧边界调用，此时尚未获取下一张交换链图像。
+    /// 在帧边界切换渲染后端。须在获取下一张交换链图像前调用。
     pub(crate) fn switch_backend(&mut self, use_shader_object: bool) {
         super::graphics_shader_backend::switch_backend(
             &mut self.shader_backend,
@@ -512,7 +512,7 @@ impl Drop for BakaRender {
             //所以必须在销毁descriptor set layout之前
             device.destroy_descriptor_pool(self.descriptor_pool, None);
 
-            //命令池会一并释放从它分配的命令缓冲区
+            // 销毁命令池会一并释放其分配的命令缓冲区。
             device.destroy_command_pool(self.command_pool, None);
         }
     }

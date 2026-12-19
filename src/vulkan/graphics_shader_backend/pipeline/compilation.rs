@@ -7,14 +7,15 @@ use std::sync::{Arc, atomic::Ordering};
 use strum::{EnumCount, VariantArray};
 
 impl GraphicsStateKey {
-    /// 五个维度拍平后的槽位总数，维度顺序：[vertex_input][vertex][fragment][descriptor_set_layouts][color_formats]
+    /// 五维图形状态展平后的槽位总数。维度从高位到低位依次为
+    /// `vertex_input`、`vertex`、`fragment`、`descriptor_set_layouts` 和 `color_formats`。
     pub(super) const COUNT: usize = VertexInputId::COUNT
         * VertexShader::COUNT
         * FragmentShader::COUNT
         * PipelineDescriptorSetId::COUNT
         * ColorFormatsId::COUNT;
 
-    // 与 From 的拍平顺序相反。各枚举的判别值必须从 0 开始连续递增。
+    /// 从槽位下标还原图形状态。各枚举的判别值须从 0 开始连续递增。
     fn from_index(mut index: usize) -> Self {
         assert!(index < Self::COUNT);
         let mut take = |count: usize| {
@@ -38,7 +39,7 @@ impl GraphicsStateKey {
 }
 
 impl From<GraphicsStateKey> for usize {
-    /// 拍平下标，顺序与 `GraphicsStateKey::COUNT` 一致；这是唯一的下标计算入口，避免手写维度顺序时写错
+    /// 按 [`GraphicsStateKey::COUNT`] 所列的维度顺序将图形状态转换为槽位下标。
     fn from(key: GraphicsStateKey) -> usize {
         let index = key.vertex_input as usize * VertexShader::COUNT + key.vertex as usize;
         let index = index * FragmentShader::COUNT + key.fragment as usize;

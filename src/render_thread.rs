@@ -1,6 +1,8 @@
-//主线程通过 `watch<WindowState>` 发布窗口状态和退出请求。
-//渲染线程需要访问 SDL 窗口时使用 `run_on_main_thread_sync`，不能在回调期间持有窗口状态的借用。
-//禁止在主线程阻塞等待渲染线程。
+//! 主线程通过 `watch<WindowState>` 发布窗口状态和退出请求。
+//!
+//! 访问 SDL 窗口时需通过 [`crate::run_on_main_thread_sync`] 同步调用主线程。
+//! 调用前须释放窗口快照的借用
+
 use crate::render_control::{InputState, RenderControl};
 use crate::{
     camera::Camera,
@@ -24,7 +26,7 @@ pub(super) fn spawn(window_rx: watch::Receiver<WindowState>, control: Arc<Render
         .expect("Failed to start the render thread")
 }
 
-// 复制快照后立即释放 watch 借用，不持锁等待主线程或 GPU。
+/// 等待可渲染的窗口快照。收到退出请求或通道关闭时返回 `None`。
 fn next_window_state(
     rx: &mut watch::Receiver<WindowState>,
     pacer: &mut FramePacer,
@@ -45,7 +47,7 @@ fn next_window_state(
     }
 }
 
-// 初始编译或交换链尚未就绪时跳过本帧，下一轮继续处理窗口和后端切换请求。
+/// 处理后端切换请求并准备交换链。初始编译未完成或交换链尚未就绪时返回 `false`，跳过本帧。
 fn prepare_frame(
     renderer: &mut BakaRender,
     control: &RenderControl,
