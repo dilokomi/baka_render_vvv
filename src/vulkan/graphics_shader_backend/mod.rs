@@ -10,7 +10,7 @@ use std::ffi::CStr;
 use std::sync::Arc;
 use strum_macros::{EnumCount, EnumIter, IntoStaticStr, VariantArray};
 
-use compilation::{CompilationDispatcher, CompilationPlan};
+use compilation::CompilationDispatcher;
 use pipeline::PipelineStore;
 use redb::Database;
 use shader_object::ShaderStore;
@@ -137,10 +137,10 @@ impl Backend {
         }
     }
 
-    fn create_plan(&self) -> CompilationPlan {
+    fn start_compilation(&self) -> CompilationDispatcher {
         match self {
-            Self::Pipeline(store) => store.create_plan(),
-            Self::ShaderObject(store) => store.create_plan(),
+            Self::Pipeline(store) => CompilationDispatcher::new(Arc::clone(store)),
+            Self::ShaderObject(store) => CompilationDispatcher::new(Arc::clone(store)),
         }
     }
 }
@@ -163,7 +163,7 @@ impl GraphicsShaderBackend {
         let database = Arc::new(cache::open_cache().expect("Failed to open graphics cache"));
         let use_shader_object = features.contains(RenderFeatures::ShaderObject);
         let backend = Backend::new(&device, features, &layouts, &database, use_shader_object);
-        let dispatcher = CompilationDispatcher::new(backend.create_plan());
+        let dispatcher = backend.start_compilation();
         Self {
             dispatcher,
             backend,
@@ -198,7 +198,7 @@ impl GraphicsShaderBackend {
 
         // 旧任务通过 Arc 保持资源有效.新预热可以先启动,替换调度器时由旧调度器的 Drop 等待收尾.
         self.backend = Backend::new(&self.device, self.features, &self.layouts, &self.database, use_shader_object);
-        self.dispatcher = CompilationDispatcher::new(self.backend.create_plan());
+        self.dispatcher = self.backend.start_compilation();
         true
     }
 

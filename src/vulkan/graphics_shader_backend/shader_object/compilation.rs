@@ -1,7 +1,7 @@
-use super::super::compilation::{CompilationPlan, CompilationStage};
+use super::super::compilation::{CompilationBackend, StageRunner};
 use super::{FragmentShader, PipelineDescriptorSetId, ShaderStore, VertexShader};
-use std::{ffi::CStr, sync::Arc};
-use strum::IntoEnumIterator;
+use std::ffi::CStr;
+use strum::{EnumCount, IntoEnumIterator};
 
 #[derive(Clone, Copy)]
 pub(super) enum ShaderEntry {
@@ -26,28 +26,37 @@ impl ShaderEntry {
     }
 }
 
-fn initial_shader_entries() -> Box<[(ShaderEntry, PipelineDescriptorSetId)]> {
+fn initial_shader_entries() -> impl Iterator<Item = (ShaderEntry, PipelineDescriptorSetId)> {
     VertexShader::iter()
         .map(ShaderEntry::Vertex)
         .chain(FragmentShader::iter().map(ShaderEntry::Fragment))
         .flat_map(|shader_entry| PipelineDescriptorSetId::iter().map(move |layout| (shader_entry, layout)))
-        .collect()
 }
 
-impl ShaderStore {
-    pub fn create_plan(self: &Arc<Self>) -> CompilationPlan {
-        let shader_entries = initial_shader_entries();
-        let cache = self.cache.callbacks();
-        let store = Arc::clone(self);
-        CompilationPlan {
-            stages: vec![CompilationStage {
-                count: shader_entries.len(),
-                compile: Arc::new(move |i| {
-                    let (shader_entry, layout) = shader_entries[i];
-                    store.get_or_create_shader(shader_entry, layout);
-                }),
-            }],
-            cache: Some(cache),
+impl CompilationBackend for ShaderStore {
+    type Stage = ();
+    type FlushPolicy = ();
+
+    fn stages(&self) -> impl Iterator<Item = ((), usize)> + Clone + Send + 'static {
+        let count = (VertexShader::COUNT + FragmentShader::COUNT) * PipelineDescriptorSetId::COUNT;
+        std::iter::once(((), count))
+    }
+
+    async fn run_stage(_: (), runner: &mut StageRunner<Self>) {
+        runner
+            .run(initial_shader_entries(), |store, (entry, layout)| {
+                store.get_or_create_shader(entry, layout);
+            })
+            .await;
+    }
+
+    fn should_flush(&self, _: &mut ()) -> bool {
+        self.cache.should_flush()
+    }
+
+    fn flush(&self) {
+        if let Err(error) = self.cache.flush() {
+            tracing::warn!(%error, "Failed to flush shader object cache");
         }
     }
 }

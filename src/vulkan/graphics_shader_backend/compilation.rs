@@ -4,29 +4,20 @@ use std::sync::{
 };
 use tokio::task::{self, JoinSet};
 
-pub(super) type CompileFn = Arc<dyn Fn(usize) + Send + Sync>;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StageProgress {
     pub completed: usize,
     pub total: usize,
 }
 
-/// 并行执行索引范围为 `0..count` 的编译任务,全部完成后才进入下一阶段.
-pub(super) struct CompilationStage {
-    pub count: usize,
-    pub compile: CompileFn,
-}
+pub(super) trait CompilationBackend: Send + Sync + Sized + 'static {
+    type Stage: Send;
+    type FlushPolicy: Default + Send;
 
-pub(super) struct CacheCallbacks {
-    /// 仅由调度任务调用,允许闭包直接记录上一次保存时的计数
-    pub should_flush: Box<dyn FnMut() -> bool + Send>,
-    pub flush: Arc<dyn Fn() + Send + Sync>,
-}
-
-pub(super) struct CompilationPlan {
-    pub stages: Vec<CompilationStage>,
-    pub cache: Option<CacheCallbacks>,
+    fn stages(&self) -> impl Iterator<Item = (Self::Stage, usize)> + Clone + Send + 'static;
+    fn run_stage(stage: Self::Stage, runner: &mut StageRunner<Self>) -> impl Future<Output = ()> + Send;
+    fn should_flush(&self, policy: &mut Self::FlushPolicy) -> bool;
+    fn flush(&self);
 }
 
 struct StageCounter {
@@ -42,11 +33,10 @@ struct CompilationState {
 }
 
 impl CompilationState {
-    fn new(stages: &[CompilationStage]) -> Self {
+    fn new<S>(stages: impl Iterator<Item = (S, usize)>) -> Self {
         let stages = stages
-            .iter()
-            .map(|stage| StageCounter {
-                total: stage.count,
+            .map(|(_, total)| StageCounter {
+                total,
                 completed: AtomicUsize::new(0),
             })
             .collect();
@@ -68,15 +58,6 @@ impl CompilationState {
         progress.reverse();
         progress
     }
-
-    fn tracked_compile(self: &Arc<Self>, stage: usize, compile: CompileFn) -> CompileFn {
-        let state = Arc::clone(self);
-        Arc::new(move |index| {
-            compile(index);
-            // 任务可能乱序返回.只统计完成的初始化任务,排队和运行时优化均不计入.
-            state.stages[stage].completed.fetch_add(1, Ordering::Release);
-        })
-    }
 }
 
 pub(super) struct CompilationDispatcher {
@@ -85,9 +66,10 @@ pub(super) struct CompilationDispatcher {
 }
 
 impl CompilationDispatcher {
-    pub(super) fn new(plan: CompilationPlan) -> Self {
-        let state = Arc::new(CompilationState::new(&plan.stages));
-        let handle = tokio::spawn(run_dispatcher(plan, Arc::clone(&state)));
+    pub(super) fn new<B: CompilationBackend>(backend: Arc<B>) -> Self {
+        let stages = backend.stages();
+        let state = Arc::new(CompilationState::new(stages.clone()));
+        let handle = tokio::spawn(run_dispatcher(backend, stages, Arc::clone(&state)));
         Self { state, handle }
     }
 
@@ -114,47 +96,75 @@ impl Drop for CompilationDispatcher {
     }
 }
 
-async fn run_dispatcher(plan: CompilationPlan, state: Arc<CompilationState>) {
-    let CompilationPlan { stages, mut cache } = plan;
+async fn run_dispatcher<B: CompilationBackend>(
+    backend: Arc<B>,
+    stages: impl Iterator<Item = (B::Stage, usize)> + Send,
+    state: Arc<CompilationState>,
+) {
     let started = std::time::Instant::now();
     let cores = std::thread::available_parallelism().map_or(4, usize::from);
-    let concurrency = cores.max(2) - 1;
-    let mut tasks = JoinSet::new();
-    'initial: for (stage_index, stage) in stages.into_iter().enumerate() {
-        let compile = state.tracked_compile(stage_index, stage.compile);
-        for index in 0..stage.count {
-            wait_for_slot(&mut tasks, concurrency).await;
-            if state.shutting_down.load(Ordering::Acquire) {
-                break 'initial;
+    let mut runner = StageRunner {
+        policy: B::FlushPolicy::default(),
+        backend,
+        state,
+        stage_index: 0,
+        concurrency: cores.max(2) - 1,
+    };
+    for (index, (stage, _)) in stages.enumerate() {
+        runner.stage_index = index;
+        B::run_stage(stage, &mut runner).await;
+        if runner.state.shutting_down.load(Ordering::Acquire) {
+            break;
+        }
+    }
+
+    if !runner.state.shutting_down.load(Ordering::Acquire) {
+        runner.state.initial_complete.store(true, Ordering::Release);
+        tracing::info!(elapsed = ?started.elapsed(), "Initial compilation complete");
+    }
+    flush_cache(runner.backend).await;
+}
+
+pub(super) struct StageRunner<B: CompilationBackend> {
+    backend: Arc<B>,
+    state: Arc<CompilationState>,
+    stage_index: usize,
+    concurrency: usize,
+    policy: B::FlushPolicy,
+}
+
+impl<B: CompilationBackend> StageRunner<B> {
+    /// 阶段内并行编译,即使收到关闭请求也要等待已提交的任务完成.
+    pub(super) async fn run<I, F>(&mut self, jobs: I, compile: F)
+    where
+        I: Iterator<Item: Send + 'static> + Send,
+        F: Fn(&B, I::Item) + Copy + Send + 'static,
+    {
+        let mut tasks = JoinSet::new();
+        let stage = self.stage_index;
+        for job in jobs {
+            wait_for_slot(&mut tasks, self.concurrency).await;
+            if self.state.shutting_down.load(Ordering::Acquire) {
+                break;
             }
-            schedule(&mut tasks, &compile, index, &mut cache).await;
+            let backend = Arc::clone(&self.backend);
+            let state = Arc::clone(&self.state);
+            tasks.spawn_blocking(move || {
+                compile(&backend, job);
+                state.stages[stage].completed.fetch_add(1, Ordering::Release);
+            });
+            if self.backend.should_flush(&mut self.policy) {
+                flush_cache(Arc::clone(&self.backend)).await;
+            }
         }
         finish_tasks(&mut tasks).await;
     }
-
-    if !state.shutting_down.load(Ordering::Acquire) {
-        state.initial_complete.store(true, Ordering::Release);
-        tracing::info!(elapsed = ?started.elapsed(), "Initial compilation complete");
-    }
-
-    finish_tasks(&mut tasks).await;
-    if let Some(cache) = cache {
-        flush_cache(cache.flush).await;
-    }
 }
 
-async fn schedule(tasks: &mut JoinSet<()>, compile: &CompileFn, index: usize, cache: &mut Option<CacheCallbacks>) {
-    let compile = Arc::clone(compile);
-    tasks.spawn_blocking(move || compile(index));
-    if let Some(cache) = cache
-        && (cache.should_flush)()
-    {
-        flush_cache(Arc::clone(&cache.flush)).await;
-    }
-}
-
-async fn flush_cache(flush: Arc<dyn Fn() + Send + Sync>) {
-    task::spawn_blocking(move || flush()).await.expect("Cache flush failed");
+async fn flush_cache<B: CompilationBackend>(backend: Arc<B>) {
+    task::spawn_blocking(move || backend.flush())
+        .await
+        .expect("Cache flush failed");
 }
 
 async fn wait_for_slot(tasks: &mut JoinSet<()>, concurrency: usize) {
