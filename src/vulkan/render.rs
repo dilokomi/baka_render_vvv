@@ -6,14 +6,13 @@ use glam::{Mat4, Vec2, Vec3, camera::rh};
 use half::{f16, vec::HalfFloatVecExt};
 use image::DynamicImage;
 use std::mem::offset_of;
-use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::info;
 
 use super::frame::{FrameManager, FrameResources, MAX_FRAMES_IN_FLIGHT};
-use super::graphics_shader_backend::{ColorFormatsId, GraphicsShaderBackend, GraphicsStateKey, choose_backend};
-use super::pipeline_layouts_manager::{PipelineDescriptorSetId, PipelineLayoutsManager, descriptor_pool_requirements};
+use super::graphics_shader_backend::{ColorFormatsId, GraphicsShaderBackend, GraphicsStateKey};
+use super::pipeline_layouts_manager::{PipelineDescriptorSetId, descriptor_pool_requirements};
 use super::swapchain::{ImageIndex, Swapchain};
 use super::{INDICES, VERTICES};
 
@@ -70,8 +69,7 @@ impl AcquiredFrame<'_> {
 pub(crate) struct BakaRender {
     animation_start: Instant,
     frames: FrameManager,
-    shader_backend: Box<dyn GraphicsShaderBackend>,
-    pipeline_layouts_manager: Arc<PipelineLayoutsManager>,
+    shader_backend: GraphicsShaderBackend,
     swapchain: Swapchain,
 
     command_pool: vk::CommandPool,
@@ -88,13 +86,7 @@ impl BakaRender {
         let context = VulkanContext::new();
         let vulkan_device = &context.vulkan_device;
         let swapchain = Swapchain::new(&context, window);
-        let pipeline_layouts_manager = Arc::new(PipelineLayoutsManager::new(Arc::clone(vulkan_device)));
-        let shader_backend = choose_backend(
-            Arc::clone(vulkan_device),
-            context.render_features,
-            Arc::clone(&pipeline_layouts_manager),
-            None,
-        );
+        let shader_backend = GraphicsShaderBackend::new(&context);
 
         let command_pool = unsafe {
             vulkan_device
@@ -121,7 +113,7 @@ impl BakaRender {
         .expect("Failed to allocate Vulkan Command Buffers")
         .try_into()
         .expect("Failed to convert the Vulkan Command Buffers to a fixed-size array");
-        let layouts = pipeline_layouts_manager.descriptor_set_layouts(PipelineDescriptorSetId::Mesh);
+        let layouts = shader_backend.descriptor_set_layouts(PipelineDescriptorSetId::Mesh);
         let frames = FrameManager::new(command_buffers.map(|command_buffer| {
             FrameResources::new(
                 vulkan_device,
@@ -137,7 +129,6 @@ impl BakaRender {
             animation_start: Instant::now(),
             frames,
             shader_backend,
-            pipeline_layouts_manager,
             swapchain,
             context,
             command_pool,
@@ -377,7 +368,7 @@ impl BakaRender {
             device.cmd_bind_descriptor_sets(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.pipeline_layouts_manager.pipeline_layout(PipelineDescriptorSetId::Mesh),
+                self.shader_backend.pipeline_layout(key.descriptor_set_layouts),
                 0,
                 &self.frames.current().descriptor_sets,
                 &[],
@@ -427,19 +418,9 @@ impl BakaRender {
             .write(std::slice::from_ref(&uniform_buffer_object));
     }
 
-    pub(crate) fn is_shader_object(&self) -> bool {
-        self.shader_backend.is_shader_object()
-    }
-
-    /// 在帧边界切换渲染后端.须在获取下一张交换链图像前调用.
-    pub(crate) fn switch_backend(&mut self, use_shader_object: bool) {
-        super::graphics_shader_backend::switch_backend(
-            &mut self.shader_backend,
-            &self.context.vulkan_device,
-            self.context.render_features,
-            &self.pipeline_layouts_manager,
-            use_shader_object,
-        );
+    /// 在获取下一张交换链图像前切换后端,返回是否实际切换.
+    pub(crate) fn toggle_backend(&mut self) -> bool {
+        self.shader_backend.toggle_backend()
     }
 
     pub(crate) fn initial_compilation_complete(&self) -> bool {

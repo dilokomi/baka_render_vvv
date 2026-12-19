@@ -9,15 +9,15 @@ use cache::PipelineCache;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use super::compilation::CompilationDispatcher;
 use super::{
-    ColorFormatsId, FragmentShader, GraphicsShaderBackend, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager,
-    SHADER_SPV, VertexInputId, VertexShader,
+    ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager, SHADER_SPV, VertexInputId,
+    VertexShader,
 };
 use crate::vulkan::context::RenderFeatures;
 use creation::PipelineLibraries;
+use redb::Database;
 
-struct PipelineStore {
+pub(super) struct PipelineStore {
     vulkan_device: Arc<DeviceContext>,
     pipeline_cache: PipelineCache,
     shader_module: vk::ShaderModule,
@@ -31,12 +31,21 @@ struct PipelineStore {
 }
 
 impl PipelineStore {
-    fn new(
+    pub(super) fn bind(&self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey) {
+        let pipeline = self.get_or_create_pipeline(key);
+        unsafe {
+            self.vulkan_device
+                .cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
+        }
+    }
+
+    pub(super) fn new(
         vulkan_device: Arc<DeviceContext>,
         render_features: RenderFeatures,
         pipeline_layouts_manager: Arc<PipelineLayoutsManager>,
+        db: Arc<Database>,
     ) -> Self {
-        let pipeline_cache = PipelineCache::open(Arc::clone(&vulkan_device));
+        let pipeline_cache = PipelineCache::new(Arc::clone(&vulkan_device), db);
         let shader_module = unsafe {
             let mut cursor = std::io::Cursor::new(SHADER_SPV);
             let shader_code = ash::util::read_spv(&mut cursor).expect("embedded SPIR-V is invalid");
@@ -91,50 +100,5 @@ impl Drop for PipelineStore {
         unsafe {
             self.vulkan_device.destroy_shader_module(self.shader_module, None);
         }
-    }
-}
-
-pub(super) struct PipelineBackend {
-    dispatcher: CompilationDispatcher,
-    store: Arc<PipelineStore>,
-}
-
-impl PipelineBackend {
-    pub(super) fn new(
-        vulkan_device: Arc<DeviceContext>,
-        render_features: RenderFeatures,
-        pipeline_layouts_manager: Arc<PipelineLayoutsManager>,
-    ) -> Self {
-        let store = Arc::new(PipelineStore::new(vulkan_device, render_features, pipeline_layouts_manager));
-        let plan = compilation::create_plan(&store);
-        let dispatcher = CompilationDispatcher::new(plan);
-        Self { dispatcher, store }
-    }
-}
-
-impl GraphicsShaderBackend for PipelineBackend {
-    fn is_shader_object(&self) -> bool {
-        false
-    }
-
-    fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey) {
-        let pipeline = self.store.get_or_create_pipeline(key);
-        unsafe {
-            self.store
-                .vulkan_device
-                .cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
-        }
-    }
-
-    fn initial_compilation_complete(&self) -> bool {
-        self.dispatcher.initial_compilation_complete()
-    }
-
-    fn initial_compilation_progress(&self) -> Vec<super::StageProgress> {
-        self.dispatcher.initial_compilation_progress()
-    }
-
-    fn request_shutdown(&mut self) {
-        self.dispatcher.request_shutdown();
     }
 }

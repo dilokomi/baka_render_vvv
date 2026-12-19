@@ -48,18 +48,20 @@ impl From<GraphicsStateKey> for usize {
     }
 }
 
-pub(super) fn create_plan(store: &Arc<PipelineStore>) -> CompilationPlan {
-    let mut stages = Vec::new();
-    if store.libraries.is_some() {
-        stages.push(library_stage(Arc::clone(store)));
-    }
-    //只有在不支持fast link的时候才需要预热完整的管线
-    if !store.fast_linking {
-        stages.push(pipeline_stage(Arc::clone(store)));
-    }
-    CompilationPlan {
-        stages,
-        cache: Some(cache_callbacks(store)),
+impl PipelineStore {
+    pub fn create_plan(self: &Arc<Self>) -> CompilationPlan {
+        let mut stages = Vec::new();
+        if self.libraries.is_some() {
+            stages.push(library_stage(Arc::clone(self)));
+        }
+        //只有在不支持fast link的时候才需要预热完整的管线
+        if !self.fast_linking {
+            stages.push(pipeline_stage(Arc::clone(self)));
+        }
+        CompilationPlan {
+            stages,
+            cache: Some(cache_callbacks(self)),
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-use super::super::{cache::open_cache, compilation::CacheCallbacks};
+use super::super::compilation::CacheCallbacks;
 use super::binary::ShaderBinary;
 use super::{PipelineDescriptorSetId, SHADER_SPV, ShaderEntry};
 use redb::{Database, ReadableDatabase, TableDefinition, TableHandle};
@@ -13,20 +13,16 @@ use strum::{EnumCount, VariantArray};
 type Key = (u32, &'static str, u64);
 
 pub(super) struct ShaderObjectCache {
-    db: Database,
+    db: Arc<Database>,
     table_name: String,
     layout_hashes: [u64; PipelineDescriptorSetId::COUNT],
     pending: Mutex<BTreeMap<Key, ShaderBinary>>,
 }
 
 impl ShaderObjectCache {
-    pub(super) fn open() -> Result<Self, redb::Error> {
-        Self::new(open_cache()?, SHADER_SPV)
-    }
-
-    fn new(db: Database, spirv: &[u8]) -> Result<Self, redb::Error> {
+    pub(super) fn new(db: Arc<Database>) -> Result<Self, redb::Error> {
         let mut hasher = DefaultHasher::new();
-        spirv.hash(&mut hasher);
+        SHADER_SPV.hash(&mut hasher);
         let cache = Self {
             db,
             table_name: format!("{:016x}", hasher.finish()),
