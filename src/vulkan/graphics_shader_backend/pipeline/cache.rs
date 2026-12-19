@@ -1,4 +1,3 @@
-use super::super::cache::open_cache;
 use super::DeviceContext;
 use ash::vk;
 use redb::{Database, ReadableDatabase, TableDefinition};
@@ -16,13 +15,12 @@ const PIPELINE: TableDefinition<u64, &[u8]> = TableDefinition::new("pipeline");
 pub(super) struct PipelineCache {
     vulkan_device: Arc<DeviceContext>,
     pub(super) handle: RwLock<vk::PipelineCache>,
-    db: Database,
+    db: Arc<Database>,
     last_cache_hash: AtomicU64,
 }
 
 impl PipelineCache {
-    pub(super) fn open(vulkan_device: Arc<DeviceContext>) -> Self {
-        let db = open_cache().expect("Failed to open pipeline cache database");
+    pub(super) fn new(vulkan_device: Arc<DeviceContext>, db: Arc<Database>) -> Self {
         let binary = load_pipeline(&db).expect("Failed to read pipeline cache");
         let (hash, initial_data) = binary.as_ref().map(|(hash, data)| (*hash, data.value())).unwrap_or_default();
         let last_cache_hash = AtomicU64::new(hash);

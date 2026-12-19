@@ -4,13 +4,16 @@ mod pipeline;
 mod shader_object;
 
 use super::pipeline_layouts_manager::{PipelineDescriptorSetId, PipelineLayoutsManager};
-use crate::vulkan::context::{DeviceContext, RenderFeatures};
+use crate::vulkan::context::{DeviceContext, RenderFeatures, VulkanContext};
 use ash::vk;
 use std::ffi::CStr;
 use std::sync::Arc;
 use strum_macros::{EnumCount, EnumIter, IntoStaticStr, VariantArray};
 
-use pipeline::PipelineBackend;
+use compilation::{CompilationDispatcher, CompilationPlan};
+use pipeline::PipelineStore;
+use redb::Database;
+use shader_object::ShaderStore;
 
 /// 内嵌的 SPIR-V shader
 const SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv"));
@@ -109,83 +112,112 @@ impl GraphicsStateKey {
 
 pub(crate) use compilation::StageProgress;
 
-pub(super) trait GraphicsShaderBackend {
-    fn is_shader_object(&self) -> bool;
-    fn bind_graphics_state(&mut self, command_buffer: vk::CommandBuffer, key: GraphicsStateKey);
-
-    fn initial_compilation_complete(&self) -> bool;
-    fn initial_compilation_progress(&self) -> Vec<StageProgress>;
-    fn request_shutdown(&mut self);
+enum Backend {
+    Pipeline(Arc<PipelineStore>),
+    ShaderObject(Arc<ShaderStore>),
 }
 
-fn select_shader_object(features: RenderFeatures, requested: Option<bool>) -> bool {
-    let supported = features.contains(RenderFeatures::ShaderObject);
-    if requested == Some(true) && !supported {
-        tracing::warn!("Shader Object is unavailable, using Pipeline");
+impl Backend {
+    fn new(
+        device: &Arc<DeviceContext>,
+        features: RenderFeatures,
+        layouts: &Arc<PipelineLayoutsManager>,
+        db: &Arc<Database>,
+        use_shader_object: bool,
+    ) -> Self {
+        let device = Arc::clone(device);
+        let layouts = Arc::clone(layouts);
+        let db = Arc::clone(db);
+        if use_shader_object {
+            tracing::info!("Initializing Shader Object backend");
+            Self::ShaderObject(Arc::new(ShaderStore::new(device, layouts, db)))
+        } else {
+            tracing::info!("Initializing Pipeline backend");
+            Self::Pipeline(Arc::new(PipelineStore::new(device, features, layouts, db)))
+        }
     }
-    requested.unwrap_or(true) && supported
+
+    fn create_plan(&self) -> CompilationPlan {
+        match self {
+            Self::Pipeline(store) => store.create_plan(),
+            Self::ShaderObject(store) => store.create_plan(),
+        }
+    }
 }
 
-pub(super) fn choose_backend(
-    vulkan_device: Arc<DeviceContext>,
-    render_features: RenderFeatures,
-    layouts: Arc<PipelineLayoutsManager>,
-    use_shader_object: Option<bool>,
-) -> Box<dyn GraphicsShaderBackend> {
-    if select_shader_object(render_features, use_shader_object) {
-        tracing::info!("Initializing Shader Object backend");
-        Box::new(shader_object::ShaderObjectBackend::new(vulkan_device, layouts))
-    } else {
-        tracing::info!("Initializing Pipeline backend");
-        Box::new(PipelineBackend::new(vulkan_device, render_features, layouts))
-    }
-}
-
-/// 同步切换期间临时占位的后端.它不持有 GPU 资源或数据库锁,也不能用于绘制.
-struct EmptyBackend;
-
-impl GraphicsShaderBackend for EmptyBackend {
-    fn is_shader_object(&self) -> bool {
-        unreachable!("Cannot query the backend during a switch")
-    }
-
-    fn bind_graphics_state(&mut self, _: vk::CommandBuffer, _: GraphicsStateKey) {
-        unreachable!("Cannot draw during a backend switch")
-    }
-
-    fn initial_compilation_complete(&self) -> bool {
-        unreachable!("Cannot query compilation during a backend switch")
-    }
-
-    fn initial_compilation_progress(&self) -> Vec<StageProgress> {
-        unreachable!("Cannot query compilation during a backend switch")
-    }
-
-    // 新后端初始化失败时,渲染器的析构路径仍可安全请求关闭.
-    fn request_shutdown(&mut self) {}
-}
-
-pub(super) fn switch_backend(
-    backend: &mut Box<dyn GraphicsShaderBackend>,
-    device: &Arc<DeviceContext>,
+pub(super) struct GraphicsShaderBackend {
+    // 按声明顺序先等待预热和缓存落盘,再释放后端资源.
+    dispatcher: CompilationDispatcher,
+    backend: Backend,
+    device: Arc<DeviceContext>,
     features: RenderFeatures,
-    layouts: &Arc<PipelineLayoutsManager>,
-    use_shader_object: bool,
-) {
-    if backend.is_shader_object() == select_shader_object(features, Some(use_shader_object)) {
-        return;
+    layouts: Arc<PipelineLayoutsManager>,
+    database: Arc<Database>,
+}
+
+impl GraphicsShaderBackend {
+    pub(super) fn new(context: &VulkanContext) -> Self {
+        let device = Arc::clone(&context.vulkan_device);
+        let features = context.render_features;
+        let layouts = Arc::new(PipelineLayoutsManager::new(Arc::clone(&device)));
+        let database = Arc::new(cache::open_cache().expect("Failed to open graphics cache"));
+        let use_shader_object = features.contains(RenderFeatures::ShaderObject);
+        let backend = Backend::new(&device, features, &layouts, &database, use_shader_object);
+        let dispatcher = CompilationDispatcher::new(backend.create_plan());
+        Self {
+            dispatcher,
+            backend,
+            device,
+            features,
+            layouts,
+            database,
+        }
     }
 
-    backend.request_shutdown();
-    unsafe {
-        device
-            .device_wait_idle()
-            .expect("Failed to wait for device before switching graphics backend");
+    pub(super) fn descriptor_set_layouts(&self, id: PipelineDescriptorSetId) -> &[vk::DescriptorSetLayout] {
+        self.layouts.descriptor_set_layouts(id)
     }
 
-    // 直接赋值 choose_backend(...) 会先构造新后端,再销毁旧后端.
-    // 此时旧后端仍独占 pipeline.cache,新后端打开 redb 会失败.
-    // 先换入空后端并销毁旧后端,等编译任务结束,缓存落盘,文件锁释放后再创建新后端.
-    drop(std::mem::replace(backend, Box::new(EmptyBackend)));
-    *backend = choose_backend(Arc::clone(device), features, Arc::clone(layouts), Some(use_shader_object));
+    pub(super) fn pipeline_layout(&self, id: PipelineDescriptorSetId) -> vk::PipelineLayout {
+        self.layouts.pipeline_layout(id)
+    }
+
+    pub(super) fn toggle_backend(&mut self) -> bool {
+        if !self.features.contains(RenderFeatures::ShaderObject) {
+            tracing::warn!("Shader Object is unavailable, using Pipeline");
+            return false;
+        }
+
+        let use_shader_object = matches!(self.backend, Backend::Pipeline(_));
+        self.request_shutdown();
+        unsafe {
+            self.device
+                .device_wait_idle()
+                .expect("Failed to wait for device before switching graphics backend");
+        }
+
+        // 旧任务通过 Arc 保持资源有效.新预热可以先启动,替换调度器时由旧调度器的 Drop 等待收尾.
+        self.backend = Backend::new(&self.device, self.features, &self.layouts, &self.database, use_shader_object);
+        self.dispatcher = CompilationDispatcher::new(self.backend.create_plan());
+        true
+    }
+
+    pub(super) fn bind_graphics_state(&self, cmd: vk::CommandBuffer, key: GraphicsStateKey) {
+        match &self.backend {
+            Backend::Pipeline(store) => store.bind(cmd, key),
+            Backend::ShaderObject(store) => store.bind(cmd, key),
+        }
+    }
+
+    pub(super) fn initial_compilation_complete(&self) -> bool {
+        self.dispatcher.initial_compilation_complete()
+    }
+
+    pub(super) fn initial_compilation_progress(&self) -> Vec<StageProgress> {
+        self.dispatcher.initial_compilation_progress()
+    }
+
+    pub(super) fn request_shutdown(&mut self) {
+        self.dispatcher.request_shutdown();
+    }
 }

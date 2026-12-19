@@ -34,18 +34,20 @@ fn initial_shader_entries() -> Box<[(ShaderEntry, PipelineDescriptorSetId)]> {
         .collect()
 }
 
-pub(super) fn create_plan(store: &Arc<ShaderStore>) -> CompilationPlan {
-    let shader_entries = initial_shader_entries();
-    let cache = store.cache.callbacks();
-    let store = Arc::clone(store);
-    CompilationPlan {
-        stages: vec![CompilationStage {
-            count: shader_entries.len(),
-            compile: Arc::new(move |i| {
-                let (shader_entry, layout) = shader_entries[i];
-                store.get_or_create_shader(shader_entry, layout);
-            }),
-        }],
-        cache: Some(cache),
+impl ShaderStore {
+    pub fn create_plan(self: &Arc<Self>) -> CompilationPlan {
+        let shader_entries = initial_shader_entries();
+        let cache = self.cache.callbacks();
+        let store = Arc::clone(self);
+        CompilationPlan {
+            stages: vec![CompilationStage {
+                count: shader_entries.len(),
+                compile: Arc::new(move |i| {
+                    let (shader_entry, layout) = shader_entries[i];
+                    store.get_or_create_shader(shader_entry, layout);
+                }),
+            }],
+            cache: Some(cache),
+        }
     }
 }

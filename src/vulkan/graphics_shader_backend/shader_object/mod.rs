@@ -4,17 +4,16 @@ mod compilation;
 mod creation;
 mod state;
 
-use super::compilation::CompilationDispatcher;
 use super::{
-    DeviceContext, FragmentShader, GraphicsShaderBackend, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager,
-    SHADER_SPV, StageProgress, VertexShader,
+    DeviceContext, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager, SHADER_SPV, VertexShader,
 };
 use ash::vk;
 use compilation::ShaderEntry;
+use redb::Database;
 use std::sync::{Arc, OnceLock};
 use strum::EnumCount;
 
-struct ShaderStore {
+pub(super) struct ShaderStore {
     device: Arc<DeviceContext>,
     loader: ash::ext::shader_object::Device,
     layouts: Arc<PipelineLayoutsManager>,
@@ -39,57 +38,32 @@ impl Drop for ShaderStore {
     }
 }
 
-pub(super) struct ShaderObjectBackend {
-    dispatcher: CompilationDispatcher,
-    store: Arc<ShaderStore>,
-}
-
-impl ShaderObjectBackend {
-    pub(super) fn new(device: Arc<DeviceContext>, layouts: Arc<PipelineLayoutsManager>) -> Self {
-        let store = Arc::new(ShaderStore {
+impl ShaderStore {
+    pub(super) fn new(device: Arc<DeviceContext>, layouts: Arc<PipelineLayoutsManager>, db: Arc<Database>) -> Self {
+        Self {
             loader: ash::ext::shader_object::Device::new(device.instance(), &device),
             layouts,
-            cache: Arc::new(cache::ShaderObjectCache::open().expect("Failed to initialize shader object cache")),
+            cache: Arc::new(cache::ShaderObjectCache::new(db).expect("Failed to initialize shader object cache")),
             spirv: ash::util::read_spv(&mut std::io::Cursor::new(SHADER_SPV))
                 .expect("Invalid SPIR-V")
                 .into_boxed_slice(),
             vertex_shaders: std::array::from_fn(|_| Default::default()),
             fragment_shaders: std::array::from_fn(|_| Default::default()),
             device,
-        });
-        let dispatcher = CompilationDispatcher::new(compilation::create_plan(&store));
-        Self { dispatcher, store }
-    }
-}
-
-impl GraphicsShaderBackend for ShaderObjectBackend {
-    fn is_shader_object(&self) -> bool {
-        true
+        }
     }
 
-    fn bind_graphics_state(&mut self, cmd: vk::CommandBuffer, key: GraphicsStateKey) {
+    pub(super) fn bind(&self, cmd: vk::CommandBuffer, key: GraphicsStateKey) {
         let layout = key.descriptor_set_layouts;
-        let vertex = self.store.get_or_create_shader(ShaderEntry::Vertex(key.vertex), layout);
-        let fragment = self.store.get_or_create_shader(ShaderEntry::Fragment(key.fragment), layout);
+        let vertex = self.get_or_create_shader(ShaderEntry::Vertex(key.vertex), layout);
+        let fragment = self.get_or_create_shader(ShaderEntry::Fragment(key.fragment), layout);
         unsafe {
-            self.store.loader.cmd_bind_shaders(
+            self.loader.cmd_bind_shaders(
                 cmd,
                 &[vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT],
                 &[vertex, fragment],
             );
         }
-        self.store.set_dynamic_state(cmd, key.vertex_input, key.color_formats);
-    }
-
-    fn initial_compilation_complete(&self) -> bool {
-        self.dispatcher.initial_compilation_complete()
-    }
-
-    fn initial_compilation_progress(&self) -> Vec<StageProgress> {
-        self.dispatcher.initial_compilation_progress()
-    }
-
-    fn request_shutdown(&mut self) {
-        self.dispatcher.request_shutdown();
+        self.set_dynamic_state(cmd, key.vertex_input, key.color_formats);
     }
 }

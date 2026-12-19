@@ -55,8 +55,7 @@ fn prepare_frame(
     last_progress: &mut Vec<StageProgress>,
     pacer: &mut FramePacer,
 ) -> bool {
-    if control.take_backend_toggle() {
-        renderer.switch_backend(!renderer.is_shader_object());
+    if control.take_backend_toggle() && renderer.toggle_backend() {
         last_progress.clear();
         pacer.reset();
     }
