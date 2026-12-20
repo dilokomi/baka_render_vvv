@@ -17,35 +17,45 @@ bitflags! {
         const GraphicsPipelineLibraryFastLinking    = 1<<4;
     }
 }
-
-pub(super) struct DeviceContext {
+//这个结构体只用作raii封装,为了保证析构顺序
+struct RawDevice {
     //这个变量必须保活 https://docs.rs/ash/latest/ash/struct.Entry.html#safety
     _entry: ash::Entry,
     //instance也放进来因为ash::Device被arc到处传,要保证销毁顺序
     instance: ash::Instance,
     device: ash::Device,
-    pub(super) memory_properties: vk::PhysicalDeviceMemoryProperties,
+}
+
+impl Drop for RawDevice {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+pub(super) struct DeviceContext {
+    // 字段按声明顺序析构
+    // vk_mem实现了raii所以不需要放到raw里面
+    allocator: vk_mem::Allocator,
+    raw: RawDevice,
 }
 
 impl DeviceContext {
+    pub(super) fn allocator(&self) -> &vk_mem::Allocator {
+        &self.allocator
+    }
+
     pub(super) fn instance(&self) -> &ash::Instance {
-        &self.instance
+        &self.raw.instance
     }
 }
 
 impl std::ops::Deref for DeviceContext {
     type Target = ash::Device;
     fn deref(&self) -> &Self::Target {
-        &self.device
-    }
-}
-
-impl Drop for DeviceContext {
-    fn drop(&mut self) {
-        unsafe {
-            self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
-        }
+        &self.raw.device
     }
 }
 
@@ -76,14 +86,19 @@ impl VulkanContext {
             Self::pick_physical_device(&vulkan_instance, &surface_loader, vulkan_surface, &mut render_features);
 
         let device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index, render_features);
-        let mut memory_properties = vk::PhysicalDeviceMemoryProperties2::default();
-        unsafe { vulkan_instance.get_physical_device_memory_properties2(vulkan_physical_device, &mut memory_properties) };
-        let vulkan_device = Arc::new(DeviceContext {
+        let raw = RawDevice {
             _entry: vulkan_entry,
             instance: vulkan_instance,
             device,
-            memory_properties: memory_properties.memory_properties,
+        };
+        let mut allocator_info = vk_mem::AllocatorCreateInfo::new(&raw.instance, &raw.device, vulkan_physical_device);
+        allocator_info.vulkan_api_version = VK_API_VERSION;
+        let allocator = unsafe { vk_mem::Allocator::new(allocator_info) }.unwrap_or_else(|err| {
+            // VulkanContext 尚未接管 surface,须在实例析构前释放.
+            unsafe { surface_loader.destroy_surface(vulkan_surface, None) };
+            panic!("Failed to create VMA allocator: {err:?}");
         });
+        let vulkan_device = Arc::new(DeviceContext { allocator, raw });
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
         Self {

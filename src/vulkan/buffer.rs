@@ -1,115 +1,217 @@
 use super::context::DeviceContext;
 use ash::vk;
-use std::{ptr::NonNull, sync::Arc};
+use std::sync::Arc;
 
-fn memory_type_index(types: &[vk::MemoryType], bits: u32, required: vk::MemoryPropertyFlags) -> Option<u32> {
-    types
-        .iter()
-        .enumerate()
-        .find_map(|(i, ty)| (bits & (1 << i) != 0 && ty.property_flags.contains(required)).then_some(i as u32))
+pub(super) trait StagingResource {
+    fn take_staging(&mut self) -> Option<RawBuffer>;
 }
 
-/// 独占一次分配.调用者必须保证释放前 GPU 已完成最后一次使用.
-pub(super) struct GpuBuffer {
+pub(super) struct RawBuffer {
     device: Arc<DeviceContext>,
     handle: vk::Buffer,
-    memory: vk::DeviceMemory,
+    allocation: vk_mem::Allocation,
     size: vk::DeviceSize,
 }
 
-impl GpuBuffer {
-    pub(super) fn new(
+impl RawBuffer {
+    fn new(
         device: &Arc<DeviceContext>,
         size: vk::DeviceSize,
         usage: vk::BufferUsageFlags,
-        properties: vk::MemoryPropertyFlags,
+        memory: vk_mem::MemoryUsage,
+        extra_flags: vk_mem::AllocationCreateFlags,
     ) -> Result<Self, vk::Result> {
         assert!(size > 0, "Buffer size must be nonzero");
         let info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // 先接管句柄,后续任一步返回 Err 时,Drop 只释放已经取得的资源.
-        let mut buffer = Self {
-            device: Arc::clone(device),
-            handle: unsafe { device.create_buffer(&info, None)? },
-            memory: vk::DeviceMemory::null(),
-            size,
+        let alloc = vk_mem::AllocationCreateInfo {
+            usage: memory,
+            flags: vk_mem::AllocationCreateFlags::MAPPED
+                | vk_mem::AllocationCreateFlags::HOST_ACCESS_SEQUENTIAL_WRITE
+                | vk_mem::AllocationCreateFlags::STRATEGY_MIN_MEMORY//分配时优先考虑最小内存占用
+                | extra_flags,
+            ..Default::default()
         };
-        let requirements = unsafe { device.get_buffer_memory_requirements(buffer.handle) };
-        let index = memory_type_index(
-            device.memory_properties.memory_types_as_slice(),
-            requirements.memory_type_bits,
-            properties,
+
+        let (handle, allocation) = unsafe { vk_mem::Alloc::create_buffer(device.allocator(), &info, &alloc)? };
+        Ok(Self {
+            device: Arc::clone(device),
+            handle,
+            allocation,
+            size,
+        })
+    }
+
+    pub(super) fn staging(device: &Arc<DeviceContext>, size: vk::DeviceSize) -> Result<Self, vk::Result> {
+        Self::new(
+            device,
+            size,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk_mem::MemoryUsage::AutoPreferHost,
+            vk_mem::AllocationCreateFlags::empty(),
         )
-        .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
-        let allocation = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(index);
-        unsafe {
-            buffer.memory = device.allocate_memory(&allocation, None)?;
-            device.bind_buffer_memory(buffer.handle, buffer.memory, 0)?;
-        }
-        Ok(buffer)
     }
 
     pub(super) fn handle(&self) -> vk::Buffer {
         self.handle
     }
-}
 
-impl Drop for GpuBuffer {
-    fn drop(&mut self) {
-        unsafe {
-            self.device.destroy_buffer(self.handle, None);
-            if self.memory != vk::DeviceMemory::null() {
-                self.device.free_memory(self.memory, None);
-            }
+    pub(super) fn write<T: Copy>(&mut self, offset: u64, data: &[T]) -> Result<(), vk::Result> {
+        let len = std::mem::size_of_val(data);
+        range_size(self.size, offset, len as u64);
+        let dst = self.mapped_data();
+        if dst.is_null() {
+            return Err(vk::Result::ERROR_MEMORY_MAP_FAILED);
         }
+        let offset = usize::try_from(offset).expect("Mapped offset exceeds address space");
+        unsafe { dst.add(offset).copy_from_nonoverlapping(data.as_ptr().cast(), len) };
+        Ok(())
+    }
+
+    fn mapped_data(&self) -> *mut u8 {
+        self.device
+            .allocator()
+            .get_allocation_info(&self.allocation)
+            .mapped_data
+            .cast()
+    }
+
+    pub(super) fn flush(&self, offset: u64, size: u64) -> Result<(), vk::Result> {
+        self.device.allocator().flush_allocation(&self.allocation, offset, size)
     }
 }
 
-/// 仅用于 HOST_COHERENT 内存.映射指针不离开本模块.
-pub(super) struct MappedBuffer {
-    buffer: GpuBuffer,
-    mapped: NonNull<u8>,
+impl Drop for RawBuffer {
+    fn drop(&mut self) {
+        unsafe { self.device.allocator().destroy_buffer(self.handle, &mut self.allocation) };
+    }
+}
+///检查访问范围是否合法，并将 vk::WHOLE_SIZE 转换为实际字节数
+fn range_size(capacity: u64, offset: u64, size: u64) -> u64 {
+    let remaining = capacity.checked_sub(offset).expect("Buffer offset out of bounds");
+    if size == vk::WHOLE_SIZE {
+        return remaining;
+    }
+    assert!(size <= remaining, "Buffer range out of bounds");
+    size
 }
 
-impl MappedBuffer {
-    pub(super) fn new(
+/// 释放或覆盖前须等待 GPU 完成对相应资源的使用.
+pub(super) struct GpuBuffer {
+    buffer: RawBuffer,
+    staging: Option<RawBuffer>,
+}
+
+impl GpuBuffer {
+    pub(super) fn new(device: &Arc<DeviceContext>, size: u64, usage: vk::BufferUsageFlags) -> Result<Self, vk::Result> {
+        let buffer = RawBuffer::new(
+            device,
+            size,
+            usage | vk::BufferUsageFlags::TRANSFER_DST,
+            vk_mem::MemoryUsage::AutoPreferDevice,
+            vk_mem::AllocationCreateFlags::HOST_ACCESS_ALLOW_TRANSFER_INSTEAD,
+        )?;
+        Ok(Self { buffer, staging: None })
+    }
+    ///创建直接映射的 Buffer,可能是cpu only
+    pub(super) fn new_direct_mapped(
         device: &Arc<DeviceContext>,
-        size: vk::DeviceSize,
+        size: u64,
         usage: vk::BufferUsageFlags,
     ) -> Result<Self, vk::Result> {
-        let buffer = GpuBuffer::new(
+        let buffer = RawBuffer::new(
             device,
             size,
             usage,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk_mem::MemoryUsage::AutoPreferDevice,
+            vk_mem::AllocationCreateFlags::empty(),
         )?;
-        let mapped = unsafe { device.map_memory(buffer.memory, 0, size, vk::MemoryMapFlags::empty())? };
-        Ok(Self {
-            buffer,
-            mapped: NonNull::new(mapped.cast()).expect("Vulkan returned a null mapping"),
-        })
+        Ok(Self { buffer, staging: None })
     }
 
     pub(super) fn handle(&self) -> vk::Buffer {
         self.buffer.handle()
     }
 
-    /// 调用前须等待上次读取此区间的 GPU 操作结束,数据布局由调用方与 shader 约定.
-    pub(super) fn write<T: Copy>(&mut self, data: &[T]) {
+    pub(super) fn size(&self) -> u64 {
+        self.buffer.size
+    }
+
+    /// 数据布局由调用方与 shader 约定,offset 以字节为单位.
+    pub(super) fn write<T: Copy>(&mut self, offset: u64, data: &[T]) -> Result<(), vk::Result> {
         let len = std::mem::size_of_val(data);
-        assert!(len as u64 <= self.buffer.size, "Write exceeds mapped buffer size");
-        // 按字节复制,不要求映射地址按 T 对齐.映射不对外暴露,源和目标不重叠.
-        unsafe { self.mapped.as_ptr().copy_from_nonoverlapping(data.as_ptr().cast(), len) };
+        range_size(self.size(), offset, len as u64);
+        if len == 0 {
+            return Ok(());
+        }
+        if self.buffer.mapped_data().is_null() {
+            if self.staging.is_none() {
+                self.staging = Some(RawBuffer::staging(&self.buffer.device, self.size())?);
+            }
+            // 使用 staging buffer 写入数据
+            return self.staging.as_mut().unwrap().write(offset, data);
+        }
+        self.buffer.write(offset, data)
+    }
+
+    /// 仅供直接映射的 Buffer 使用,不需要命令缓冲区.
+    pub(super) fn flush_direct(&self, offset: u64, size: u64) -> Result<(), vk::Result> {
+        let size = range_size(self.size(), offset, size);
+        if size == 0 {
+            return Ok(());
+        }
+        if self.buffer.mapped_data().is_null() {
+            return Err(vk::Result::ERROR_MEMORY_MAP_FAILED);
+        }
+        self.buffer.flush(offset, size)
+    }
+
+    /// Staging 路径要求整个复制区间有效
+    /// 这里传一个闭包是为了按需创建命令缓冲区
+    /// 直接映射的 Buffer 不需要命令缓冲区.
+    pub(super) fn record_upload(
+        &self,
+        command_buffer: impl FnOnce() -> Result<vk::CommandBuffer, vk::Result>,
+        offset: u64,
+        size: u64,
+    ) -> Result<(), vk::Result> {
+        let Some(src) = &self.staging else {
+            return self.flush_direct(offset, size);
+        };
+        let size = range_size(self.size(), offset, size);
+        if size == 0 {
+            return Ok(());
+        }
+        src.flush(offset, size)?;
+        let cmd = command_buffer()?;
+        let regions = [vk::BufferCopy2::default().src_offset(offset).dst_offset(offset).size(size)];
+        let copy = vk::CopyBufferInfo2::default()
+            .src_buffer(src.handle())
+            .dst_buffer(self.handle())
+            .regions(&regions);
+        let barriers = [vk::BufferMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(self.handle())
+            .offset(offset)
+            .size(size)];
+        let dependency = vk::DependencyInfo::default().buffer_memory_barriers(&barriers);
+        unsafe {
+            self.buffer.device.cmd_copy_buffer2(cmd, &copy);
+            self.buffer.device.cmd_pipeline_barrier2(cmd, &dependency);
+        }
+        Ok(())
     }
 }
 
-impl Drop for MappedBuffer {
-    fn drop(&mut self) {
-        unsafe { self.buffer.device.unmap_memory(self.buffer.memory) };
-        // 随后自动析构 buffer.
+impl StagingResource for GpuBuffer {
+    fn take_staging(&mut self) -> Option<RawBuffer> {
+        self.staging.take()
     }
 }

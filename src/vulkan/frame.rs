@@ -1,4 +1,4 @@
-use super::{buffer::MappedBuffer, context::DeviceContext};
+use super::{buffer::GpuBuffer, context::DeviceContext};
 use ash::vk;
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ impl FrameManager {
 pub(super) struct FrameResources {
     device: Arc<DeviceContext>,
     pub command_buffer: vk::CommandBuffer,
-    pub camera: MappedBuffer,
+    pub camera: GpuBuffer,
     pub descriptor_sets: Box<[vk::DescriptorSet]>,
     pub image_available: vk::Semaphore,
     pub in_flight: vk::Fence,
@@ -51,7 +51,7 @@ impl FrameResources {
         layouts: &[vk::DescriptorSetLayout],
         camera_size: vk::DeviceSize,
     ) -> Result<Self, vk::Result> {
-        let camera = MappedBuffer::new(device, camera_size, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        let camera = GpuBuffer::new_direct_mapped(device, camera_size, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
         let alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)
             .set_layouts(layouts);

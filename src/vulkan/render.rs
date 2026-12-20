@@ -1,11 +1,11 @@
-use super::buffer::{GpuBuffer, MappedBuffer};
-use super::context::VulkanContext;
+use super::buffer::GpuBuffer;
+use super::context::{DeviceContext, VulkanContext};
+use super::uploader::Uploader;
 use crate::window_state::WindowState;
 use ash::vk;
 use glam::{Mat4, Vec2, Vec3, camera::rh};
-use half::{f16, vec::HalfFloatVecExt};
-use image::DynamicImage;
 use std::mem::offset_of;
+use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::info;
@@ -66,13 +66,26 @@ impl AcquiredFrame<'_> {
     }
 }
 
+struct CommandPool {
+    device: Arc<DeviceContext>,
+    handle: vk::CommandPool,
+}
+
+impl Drop for CommandPool {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_command_pool(self.handle, None) };
+    }
+}
+
 pub(crate) struct BakaRender {
     animation_start: Instant,
     frames: FrameManager,
     shader_backend: GraphicsShaderBackend,
     swapchain: Swapchain,
 
-    command_pool: vk::CommandPool,
+    // 按声明顺序先回收上传批次,再销毁共享命令池.
+    uploader: Uploader,
+    _command_pool: CommandPool,
     vertex_buffer: GpuBuffer,
     index_buffer: GpuBuffer,
     descriptor_pool: vk::DescriptorPool,
@@ -88,24 +101,24 @@ impl BakaRender {
         let swapchain = Swapchain::new(&context, window);
         let shader_backend = GraphicsShaderBackend::new(&context);
 
-        let command_pool = unsafe {
-            vulkan_device
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(context.queue_family_index)
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), // 允许单独重置命令缓冲区.
-                    None,
-                )
-                .expect("Failed to create a command pool")
+        let command_pool = CommandPool {
+            device: Arc::clone(vulkan_device),
+            handle: unsafe {
+                vulkan_device
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(context.queue_family_index)
+                            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), // 允许单独重置命令缓冲区.
+                        None,
+                    )
+                    .expect("Failed to create a command pool")
+            },
         };
-        let vertex_buffer =
-            Self::create_device_local_buffer(&context, command_pool, &VERTICES, vk::BufferUsageFlags::VERTEX_BUFFER);
-        let index_buffer = Self::create_device_local_buffer(&context, command_pool, &INDICES, vk::BufferUsageFlags::INDEX_BUFFER);
         let descriptor_pool = Self::create_descriptor_pool(vulkan_device);
         let command_buffers: [vk::CommandBuffer; MAX_FRAMES_IN_FLIGHT] = unsafe {
             vulkan_device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(command_pool)
+                    .command_pool(command_pool.handle)
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(MAX_FRAMES_IN_FLIGHT as u32),
             )
@@ -124,6 +137,8 @@ impl BakaRender {
             )
             .expect("Failed to create frame resources")
         }));
+        let mut uploader = Uploader::new(&context, command_pool.handle);
+        let (vertex_buffer, index_buffer) = Self::upload_mesh(&context, &mut uploader).expect("Failed to upload mesh");
         info!("Vulkan initialized successfully with features: {:?}", context.render_features);
         BakaRender {
             animation_start: Instant::now(),
@@ -131,7 +146,8 @@ impl BakaRender {
             shader_backend,
             swapchain,
             context,
-            command_pool,
+            uploader,
+            _command_pool: command_pool,
             vertex_buffer,
             index_buffer,
             descriptor_pool,
@@ -172,73 +188,29 @@ impl BakaRender {
             );
         }
     }
-    fn copy_buffer(
-        vulkan_device: &ash::Device,
-        command_pool: vk::CommandPool,
-        submit_queue: vk::Queue,
-        src_buffer: vk::Buffer,
-        dst_buffer: vk::Buffer,
-        size: vk::DeviceSize,
-    ) {
-        let alloc_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(command_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        let command_buffer =
-            unsafe { vulkan_device.allocate_command_buffers(&alloc_info) }.expect("Failed to allocate command buffers")[0];
-        unsafe {
-            vulkan_device
-                .begin_command_buffer(
-                    command_buffer,
-                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .expect("Failed to begin recording the command buffer");
-        }
-        let regions = [vk::BufferCopy2::default().src_offset(0).dst_offset(0).size(size)];
-        let copy_buffer_info = vk::CopyBufferInfo2::default()
-            .src_buffer(src_buffer)
-            .dst_buffer(dst_buffer)
-            .regions(&regions);
-        unsafe {
-            vulkan_device.cmd_copy_buffer2(command_buffer, &copy_buffer_info);
-            vulkan_device
-                .end_command_buffer(command_buffer)
-                .expect("Failed to finish recording the command buffer");
-        }
-        let command_buffer_submit_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(command_buffer)];
-        let submit_info = vk::SubmitInfo2::default().command_buffer_infos(&command_buffer_submit_infos);
-        unsafe {
-            vulkan_device
-                .queue_submit2(submit_queue, &[submit_info], vk::Fence::null())
-                .expect("Failed to submit the copy command buffer");
-            vulkan_device
-                .queue_wait_idle(submit_queue)
-                .expect("Failed to wait for the queue to become idle");
-            vulkan_device.free_command_buffers(command_pool, &[command_buffer]);
-        }
-    }
-    fn create_device_local_buffer<T: Copy>(
-        context: &VulkanContext,
-        command_pool: vk::CommandPool,
-        data: &[T],
-        usage: vk::BufferUsageFlags,
-    ) -> GpuBuffer {
+    fn upload_mesh(context: &VulkanContext, uploader: &mut Uploader) -> Result<(GpuBuffer, GpuBuffer), vk::Result> {
         let device = &context.vulkan_device;
-        let size = std::mem::size_of_val(data) as vk::DeviceSize;
-        let mut staging =
-            MappedBuffer::new(device, size, vk::BufferUsageFlags::TRANSFER_SRC).expect("Failed to create a staging buffer");
-        staging.write(data);
-        let buffer = GpuBuffer::new(
+        let mut vertices = GpuBuffer::new(
             device,
-            size,
-            usage | vk::BufferUsageFlags::TRANSFER_DST,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )
-        .expect("Failed to create a device-local buffer");
-        // copy_buffer 等待队列空闲后返回,staging 在函数结束时即可释放.
-        Self::copy_buffer(device, command_pool, context.queue, staging.handle(), buffer.handle(), size);
-        buffer
+            std::mem::size_of_val(&VERTICES) as u64,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        )?;
+        let mut indices = GpuBuffer::new(
+            device,
+            std::mem::size_of_val(&INDICES) as u64,
+            vk::BufferUsageFlags::INDEX_BUFFER,
+        )?;
+        vertices.write(0, &VERTICES)?;
+        indices.write(0, &INDICES)?;
+        let mut batch = uploader.begin();
+        batch.flush(&vertices, 0, vk::WHOLE_SIZE)?;
+        batch.flush(&indices, 0, vk::WHOLE_SIZE)?;
+        batch.release_staging(&mut vertices);
+        batch.release_staging(&mut indices);
+        batch.submit()?;
+        Ok((vertices, indices))
     }
+
     fn create_descriptor_pool(vulkan_device: &ash::Device) -> vk::DescriptorPool {
         let (max_sets, pool_sizes) = descriptor_pool_requirements(MAX_FRAMES_IN_FLIGHT as u32);
         let descriptor_pool_create_info = vk::DescriptorPoolCreateInfo::default()
@@ -250,39 +222,6 @@ impl BakaRender {
                 .create_descriptor_pool(&descriptor_pool_create_info, None)
                 .expect("Failed to create a descriptor pool")
         }
-    }
-    fn prepare_texture_staging_buffer(
-        &self,
-        image_path: &str,
-    ) -> Result<(MappedBuffer, vk::Format, vk::Extent2D), Box<dyn std::error::Error>> {
-        let image = image::open(image_path)?;
-        let extent = vk::Extent2D {
-            width: image.width(),
-            height: image.height(),
-        };
-        // 将 16 位整数和 32 位浮点 RGB/RGBA 图像统一转换为半精度浮点 RGBA.
-        let (image_format, rgba8_pixels, rgba16f_pixels) = match image {
-            DynamicImage::ImageRgb16(_)
-            | DynamicImage::ImageRgba16(_)
-            | DynamicImage::ImageRgb32F(_)
-            | DynamicImage::ImageRgba32F(_) => (
-                vk::Format::R16G16B16A16_SFLOAT,
-                vec![],
-                Vec::<f16>::from_f32_slice(&image.into_rgba32f().into_raw()),
-            ),
-            _ => (vk::Format::R8G8B8A8_SRGB, image.into_rgba8().into_raw(), vec![]),
-        };
-        let size = std::mem::size_of_val(rgba8_pixels.as_slice()) + std::mem::size_of_val(rgba16f_pixels.as_slice());
-        if size == 0 {
-            return Err("Empty texture".into());
-        }
-        let mut staging = MappedBuffer::new(&self.context.vulkan_device, size as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        if rgba8_pixels.is_empty() {
-            staging.write(&rgba16f_pixels);
-        } else {
-            staging.write(&rgba8_pixels);
-        }
-        Ok((staging, image_format, extent))
     }
     fn record_command_buffer(&mut self, image_index: ImageIndex) {
         let target = self.swapchain.image(image_index);
@@ -412,10 +351,11 @@ impl BakaRender {
         );
         let mvp = proj * view * model;
         let uniform_buffer_object = UniformBufferObject { model, view, proj, mvp };
-        self.frames
-            .current_mut()
-            .camera
-            .write(std::slice::from_ref(&uniform_buffer_object));
+        let camera = &mut self.frames.current_mut().camera;
+        camera
+            .write(0, std::slice::from_ref(&uniform_buffer_object))
+            .and_then(|_| camera.flush_direct(0, vk::WHOLE_SIZE))
+            .expect("Failed to update camera buffer");
     }
 
     /// 在获取下一张交换链图像前切换后端,返回是否实际切换.
@@ -436,6 +376,7 @@ impl BakaRender {
     }
 
     pub(crate) fn acquire_next_image(&mut self) -> Result<AcquiredFrame<'_>, vk::Result> {
+        self.uploader.collect()?;
         let frame = self.frames.current();
         unsafe {
             self.context
@@ -492,9 +433,6 @@ impl Drop for BakaRender {
             //descriptor set是从池里分配的,销毁池会一并释放它们,
             //所以必须在销毁descriptor set layout之前
             device.destroy_descriptor_pool(self.descriptor_pool, None);
-
-            // 销毁命令池会一并释放其分配的命令缓冲区.
-            device.destroy_command_pool(self.command_pool, None);
         }
     }
 }
