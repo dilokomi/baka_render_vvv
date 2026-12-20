@@ -44,3 +44,5 @@ Graphics pipeline libraries Fast Linking 也需要满足这些要求.
 允许跳过着色器初始化编译,用到了再编译.
 
 适配镜面时使用镜像几何变换而不是虚拟摄像头
+
+使用基于帕尼尼投影的软件光栅化
