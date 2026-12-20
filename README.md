@@ -37,3 +37,4 @@ These rules help unlinked shader objects perform comparably to linked shader obj
 
 - Allow shader compilation to be deferred from initialization until first use.
 - Implement mirrors by reflecting geometry instead of using a virtual camera.
+- Use a fully software-based rasterizer for Panini projection. This rules out a hybrid architecture like Nanite's.
