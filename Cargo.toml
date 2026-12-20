@@ -18,6 +18,7 @@ image = { version = "0", default-features = false, features = ["png"] }
 half = "2"
 strum = "0"
 strum_macros = "0"
+vk-mem = "0"
 [package.metadata.multivers.x86_64]
 cpus = [
     "x86-64",
