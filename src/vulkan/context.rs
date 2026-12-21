@@ -2,6 +2,7 @@ use crate::{run_on_main_thread_sync, with_main_window};
 use ash::vk;
 use bitflags::bitflags;
 use std::ffi::{CString, c_char};
+use std::ops::Deref;
 use std::sync::Arc;
 use tracing::info;
 
@@ -52,7 +53,7 @@ impl DeviceContext {
     }
 }
 
-impl std::ops::Deref for DeviceContext {
+impl Deref for DeviceContext {
     type Target = ash::Device;
     fn deref(&self) -> &Self::Target {
         &self.raw.device
