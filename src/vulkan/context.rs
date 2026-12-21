@@ -16,6 +16,8 @@ bitflags! {
         const GraphicsPipelineLibrary               = 1<<2;
         const ShaderObject                          = 1<<3;
         const GraphicsPipelineLibraryFastLinking    = 1<<4;
+        ///一些设备支持但是这种情况下不能ShaderReadOnlyOptimal,此时不启用
+        const HostImageCopy                         = 1<<5;
     }
 }
 //这个结构体只用作raii封装,为了保证析构顺序
@@ -40,10 +42,15 @@ pub(super) struct DeviceContext {
     // 字段按声明顺序析构
     // vk_mem实现了raii所以不需要放到raw里面
     allocator: vk_mem::Allocator,
+    host_image_copy: Option<ash::ext::host_image_copy::Device>,
     raw: RawDevice,
 }
 
 impl DeviceContext {
+    pub(super) fn host_image_copy(&self) -> Option<&ash::ext::host_image_copy::Device> {
+        self.host_image_copy.as_ref()
+    }
+
     pub(super) fn allocator(&self) -> &vk_mem::Allocator {
         &self.allocator
     }
@@ -99,7 +106,14 @@ impl VulkanContext {
             unsafe { surface_loader.destroy_surface(vulkan_surface, None) };
             panic!("Failed to create VMA allocator: {err:?}");
         });
-        let vulkan_device = Arc::new(DeviceContext { allocator, raw });
+        let host_image_copy = render_features
+            .contains(RenderFeatures::HostImageCopy)
+            .then(|| ash::ext::host_image_copy::Device::new(&raw.instance, &raw.device));
+        let vulkan_device = Arc::new(DeviceContext {
+            allocator,
+            host_image_copy,
+            raw,
+        });
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
         Self {
@@ -244,15 +258,19 @@ impl VulkanContext {
             if Self::has_extension(&available_extensions, vk::EXT_HDR_METADATA_NAME) {
                 render_features.insert(RenderFeatures::HDRMetadata);
             }
+            let mut supported_host_image_copy = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
             let mut supported_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
             let mut supported_graphics_pipeline_library = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
             let mut supported_features = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut supported_host_image_copy)
                 .push_next(&mut supported_shader_object)
                 .push_next(&mut supported_graphics_pipeline_library);
             unsafe {
                 vulkan_instance.get_physical_device_features2(physical_device, &mut supported_features);
             }
             // 仅当设备同时支持扩展和对应特性时才启用.
+            let supports_host_image_copy = Self::has_extension(&available_extensions, vk::EXT_HOST_IMAGE_COPY_NAME)
+                && supported_host_image_copy.host_image_copy == vk::TRUE;
             if Self::has_extension(&available_extensions, vk::EXT_SHADER_OBJECT_NAME)
                 && supported_shader_object.shader_object == vk::TRUE
             {
@@ -264,17 +282,18 @@ impl VulkanContext {
             {
                 render_features.insert(RenderFeatures::GraphicsPipelineLibrary);
             }
-        }
-        {
+
+            let mut host_copy_properties = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default();
             let mut gpl_properties = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
             let mut properties = vk::PhysicalDeviceProperties2::default();
+            if supports_host_image_copy {
+                properties = properties.push_next(&mut host_copy_properties);
+            }
             if render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
                 properties = properties.push_next(&mut gpl_properties);
             }
-            let api_version = {
-                unsafe { vulkan_instance.get_physical_device_properties2(physical_device, &mut properties) };
-                properties.properties.api_version
-            };
+            unsafe { vulkan_instance.get_physical_device_properties2(physical_device, &mut properties) };
+            let api_version = properties.properties.api_version;
             info!(
                 "Selected physical device API version: {}.{}.{}",
                 vk::api_version_major(api_version),
@@ -284,6 +303,16 @@ impl VulkanContext {
 
             let physical_device_name = properties.properties.device_name_as_c_str().unwrap().to_string_lossy();
             info!("Selected Physical Device: {:?}", physical_device_name);
+            if supports_host_image_copy {
+                let mut layouts = vec![vk::ImageLayout::UNDEFINED; host_copy_properties.copy_dst_layout_count as usize];
+                let mut copy = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default().copy_dst_layouts(&mut layouts);
+                let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut copy);
+                //第一次查询的时候还不知道列表长度,这一次才知道长度
+                unsafe { vulkan_instance.get_physical_device_properties2(physical_device, &mut properties) };
+                if layouts.contains(&vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) {
+                    render_features.insert(RenderFeatures::HostImageCopy);
+                }
+            }
             if gpl_properties.graphics_pipeline_library_fast_linking == vk::TRUE {
                 render_features.insert(RenderFeatures::GraphicsPipelineLibraryFastLinking);
             }
@@ -329,6 +358,7 @@ impl VulkanContext {
         }
         None
     }
+
     fn create_logical_device(
         vulkan_instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
@@ -338,8 +368,12 @@ impl VulkanContext {
         let _span = tracing::info_span!("create a logical device").entered();
 
         let use_gpl = render_features.contains(RenderFeatures::GraphicsPipelineLibrary);
-        let mut extension_ptrs = Vec::with_capacity(5);
+        let use_host_copy = render_features.contains(RenderFeatures::HostImageCopy);
+        let mut extension_ptrs = Vec::with_capacity(6);
         extension_ptrs.push(vk::KHR_SWAPCHAIN_NAME.as_ptr());
+        if use_host_copy {
+            extension_ptrs.push(vk::EXT_HOST_IMAGE_COPY_NAME.as_ptr());
+        }
         if render_features.contains(RenderFeatures::HDRMetadata) {
             extension_ptrs.push(vk::EXT_HDR_METADATA_NAME.as_ptr());
         }
@@ -368,6 +402,10 @@ impl VulkanContext {
             .push_next(&mut enabled_features_1_2)
             .push_next(&mut enabled_features_1_3);
         //上面是必须的features,下面是可选的
+        let mut enabled_host_copy = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default().host_image_copy(true);
+        if use_host_copy {
+            enabled_features = enabled_features.push_next(&mut enabled_host_copy);
+        }
         let mut enabled_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default() //
             .shader_object(true);
         let mut enabled_graphics_pipeline_library =

@@ -33,7 +33,7 @@ impl GpuImage {
         Vec::<f16>::from_f32_slice(image.into_rgba32f().as_raw())
     }
 
-    /// 解码并暂存像素.首次采样前需调用 batch.flush_image 并提交.
+    /// 解码图片并写入纹理.
     pub(super) fn from_file(device: &Arc<DeviceContext>, path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
         let image = image::open(path)?;
         let extent = vk::Extent3D {
@@ -45,6 +45,11 @@ impl GpuImage {
             return Err("Empty texture".into());
         }
         let format = Self::image_format(&image);
+        let upload_usage = if device.host_image_copy().is_some() {
+            vk::ImageUsageFlags::HOST_TRANSFER_EXT
+        } else {
+            vk::ImageUsageFlags::TRANSFER_DST
+        };
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
@@ -53,7 +58,7 @@ impl GpuImage {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+            .usage(upload_usage | vk::ImageUsageFlags::SAMPLED)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let alloc = vk_mem::AllocationCreateInfo {
@@ -92,7 +97,8 @@ impl GpuImage {
         self.view
     }
 
-    /// 整张替换.调用前须等待上一次读取 staging 的复制完成.
+    /// 整张替换.直接上传前须等待 GPU 对图像的访问结束,
+    /// 复用 staging 前须等待上一次读取它的复制完成.
     pub(super) fn write(&mut self, image: DynamicImage) -> Result<(), Box<dyn std::error::Error>> {
         if image.width() != self.extent.width || image.height() != self.extent.height {
             return Err("Texture dimensions changed".into());
@@ -106,6 +112,9 @@ impl GpuImage {
     }
 
     fn write_pixels<T: Copy>(&mut self, pixels: &[T]) -> Result<(), vk::Result> {
+        if let Some(host) = self.device.host_image_copy() {
+            return self.upload_host(host, pixels);
+        }
         if self.staging.is_none() {
             let size = std::mem::size_of_val(pixels) as u64;
             self.staging = Some(RawBuffer::staging(&self.device, size)?);
@@ -113,11 +122,41 @@ impl GpuImage {
         self.staging.as_mut().unwrap().write(0, pixels)
     }
 
+    fn layers() -> vk::ImageSubresourceLayers {
+        vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .layer_count(1)
+    }
+
+    fn upload_host<T: Copy>(&self, host: &ash::ext::host_image_copy::Device, pixels: &[T]) -> Result<(), vk::Result> {
+        // 每次都覆盖整张纹理,可以丢弃原内容.
+        let transition = vk::HostImageLayoutTransitionInfoEXT::default()
+            .image(self.handle)
+            .subresource_range(Self::range())
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let regions = [vk::MemoryToImageCopyEXT::default()
+            .host_pointer(pixels.as_ptr().cast())
+            .image_subresource(Self::layers())
+            .image_extent(self.extent)];
+        let copy = vk::CopyMemoryToImageInfoEXT::default()
+            .dst_image(self.handle)
+            .dst_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .regions(&regions);
+        unsafe {
+            host.transition_image_layout(&[transition])?;
+            host.copy_memory_to_image(&copy)
+        }
+    }
+
     /// 在图形队列的 Rendering 之外录制整图上传,调用方负责提交.
     pub(super) fn record_upload(
         &self,
         command_buffer: impl FnOnce() -> Result<vk::CommandBuffer, vk::Result>,
     ) -> Result<(), vk::Result> {
+        if self.device.host_image_copy().is_some() {
+            return Ok(());
+        }
         let staging = self.staging.as_ref().ok_or(vk::Result::ERROR_MEMORY_MAP_FAILED)?;
         staging.flush(0, vk::WHOLE_SIZE)?;
         let cmd = command_buffer()?;
@@ -135,11 +174,7 @@ impl GpuImage {
             .dst_stage_mask(vk::PipelineStageFlags2::COPY)
             .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
         let regions = [vk::BufferImageCopy2::default()
-            .image_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .layer_count(1),
-            )
+            .image_subresource(Self::layers())
             .image_extent(self.extent)];
         let copy = vk::CopyBufferToImageInfo2::default()
             .src_buffer(staging.handle())

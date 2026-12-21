@@ -16,7 +16,7 @@ pub(super) struct Uploader {
 
 struct PendingUpload {
     device: Arc<DeviceContext>,
-    pool: vk::CommandPool,//销毁需要用
+    pool: vk::CommandPool, //销毁需要用
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     staging: Vec<RawBuffer>,
