@@ -4,12 +4,6 @@
 > 本项目采用 [GNU GPLv3](../LICENSE) 许可证.分发基于本项目的衍生作品时,必须将整个衍生作品按 GPLv3 授权.
 > 分发本项目或其衍生作品的二进制版本时,还必须按许可证第 6 条的规定提供完整的对应源代码.
 
-## 项目约定
-
-### 区分摄像机物体的角度与摄像机视角的角度
-
-移动平面由摄像机物体姿态决定
-
 ## vulkan
 
 [vulkan1.3](https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements)

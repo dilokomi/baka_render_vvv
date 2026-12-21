@@ -8,13 +8,9 @@ pub(super) fn mouse_heading_delta(dx: f32) -> Quat {
     Quat::from_rotation_y(-dx * MOUSE_SENSITIVITY)
 }
 
-///分开摄像机物体的角度和摄像机视角的角度
-///俯仰180的角度限制取决于摄像头物体角度而不是世界角度
 pub(super) struct Camera {
     position: Vec3,
-    /// 机身相对于世界坐标系的姿态.
-    body_rotation: Quat,
-    /// 视角相对于机身的姿态.
+    /// 视角相对于世界坐标系的姿态,俯仰范围为 ±90°.
     view_rotation: Quat,
 }
 
@@ -23,7 +19,6 @@ impl Default for Camera {
         // 从 (1, 1, 1) 看向原点.
         Self {
             position: Vec3::ONE,
-            body_rotation: Quat::IDENTITY,
             view_rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_4)
                 * Quat::from_rotation_x((-Vec3::ONE.normalize().y).asin()),
         }
@@ -54,7 +49,7 @@ impl Camera {
     pub(super) fn update(&mut self, input: FrameInput) {
         // 位移已包含采样期间的转向,只应用采样开始时的水平朝向.
         let heading = self.heading();
-        self.position += self.body_rotation * (heading * input.movement_delta) * MOVE_SPEED;
+        self.position += heading * input.movement_delta * MOVE_SPEED;
 
         let (dx, dy) = input.mouse_delta;
         if dx != 0.0 || dy != 0.0 {
@@ -63,7 +58,6 @@ impl Camera {
     }
 
     pub(super) fn view_matrix(&self) -> Mat4 {
-        let world_rotation = self.body_rotation * self.view_rotation;
-        Mat4::from_quat(world_rotation.conjugate()) * Mat4::from_translation(-self.position)
+        Mat4::from_quat(self.view_rotation.conjugate()) * Mat4::from_translation(-self.position)
     }
 }

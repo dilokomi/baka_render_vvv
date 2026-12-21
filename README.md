@@ -6,12 +6,6 @@
 > This project is licensed under the [GNU GPLv3](LICENSE). If you distribute a derivative work, you must license the entire derivative work under GPLv3.
 > If you distribute binaries of this project or a derivative work, you must also provide the complete corresponding source code as specified in Section 6 of the license.
 
-## Project conventions
-
-### Keep camera body orientation separate from view orientation
-
-The camera body's orientation determines the plane of movement.
-
 ## Vulkan
 
 The renderer requires [Vulkan 1.3](https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements). Provide a fallback for each additional extension you use.
