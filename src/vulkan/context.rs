@@ -1,6 +1,7 @@
 use crate::{run_on_main_thread_sync, with_main_window};
 use ash::vk;
 use bitflags::bitflags;
+use std::collections::HashMap;
 use std::ffi::{CString, c_char};
 use std::ops::Deref;
 use std::sync::Arc;
@@ -43,10 +44,43 @@ pub(super) struct DeviceContext {
     // vk_mem实现了raii所以不需要放到raw里面
     allocator: vk_mem::Allocator,
     host_image_copy: Option<ash::ext::host_image_copy::Device>,
+    texture_limits: HashMap<vk::Format, Result<vk::Extent3D, vk::Result>>,
     raw: RawDevice,
 }
 
 impl DeviceContext {
+    //获取image格式信息(最大长宽)也需要这个,所以放到DeviceContext
+    pub(super) fn texture_usage(&self) -> vk::ImageUsageFlags {
+        vk::ImageUsageFlags::SAMPLED
+            | if self.host_image_copy.is_some() {
+                vk::ImageUsageFlags::HOST_TRANSFER_EXT
+            } else {
+                vk::ImageUsageFlags::TRANSFER_DST
+            }
+    }
+
+    fn query_texture_limits(&mut self, physical: vk::PhysicalDevice) {
+        let usage = self.texture_usage();
+        for (_, format) in super::image::FORMATS {
+            let info = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(format)
+                .ty(vk::ImageType::TYPE_2D)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage);
+            let mut props = vk::ImageFormatProperties2::default();
+            let result = unsafe { self.instance().get_physical_device_image_format_properties2(physical, &info, &mut props) };
+            self.texture_limits.insert(format, result.map(|_| props.image_format_properties.max_extent));
+        }
+    }
+
+    pub(super) fn supports_texture(&self, format: vk::Format, width: u32, height: u32) -> Result<bool, vk::Result> {
+        match self.texture_limits[&format] {
+            Ok(max) => Ok(width <= max.width && height <= max.height),
+            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     pub(super) fn host_image_copy(&self) -> Option<&ash::ext::host_image_copy::Device> {
         self.host_image_copy.as_ref()
     }
@@ -109,11 +143,14 @@ impl VulkanContext {
         let host_image_copy = render_features
             .contains(RenderFeatures::HostImageCopy)
             .then(|| ash::ext::host_image_copy::Device::new(&raw.instance, &raw.device));
-        let vulkan_device = Arc::new(DeviceContext {
+        let mut device_context = DeviceContext {
+            texture_limits: HashMap::new(),
             allocator,
             host_image_copy,
             raw,
-        });
+        };
+        device_context.query_texture_limits(vulkan_physical_device);
+        let vulkan_device = Arc::new(device_context);
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
         Self {

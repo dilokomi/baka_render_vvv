@@ -4,8 +4,26 @@ use super::{
 };
 use ash::vk;
 use half::{f16, vec::HalfFloatVecExt};
-use image::DynamicImage;
+use image::{
+    ColorType, DynamicImage, ImageReader,
+    metadata::{Cicp, CicpTransferCharacteristics as Transfer},
+};
 use std::{path::Path, sync::Arc};
+
+type TextureResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+pub(super) const FORMATS: [(ColorType, vk::Format); 10] = [
+    (ColorType::L8, vk::Format::R8_UNORM),
+    (ColorType::La8, vk::Format::R8G8_UNORM),
+    (ColorType::Rgb8, vk::Format::R8G8B8_UNORM),
+    (ColorType::Rgba8, vk::Format::R8G8B8A8_UNORM),
+    (ColorType::L16, vk::Format::R16_UNORM),
+    (ColorType::La16, vk::Format::R16G16_UNORM),
+    (ColorType::Rgb16, vk::Format::R16G16B16_UNORM),
+    (ColorType::Rgba16, vk::Format::R16G16B16A16_UNORM),
+    (ColorType::Rgb32F, vk::Format::R16G16B16_SFLOAT),
+    (ColorType::Rgba32F, vk::Format::R16G16B16A16_SFLOAT),
+];
 
 /// 单层、单 mip 的二维采样纹理.使用结束后才能释放图像和视图.
 pub(super) struct GpuImage {
@@ -19,46 +37,64 @@ pub(super) struct GpuImage {
 }
 
 impl GpuImage {
-    fn image_format(image: &DynamicImage) -> vk::Format {
-        match image {
-            DynamicImage::ImageRgb16(_)
-            | DynamicImage::ImageRgba16(_)
-            | DynamicImage::ImageRgb32F(_)
-            | DynamicImage::ImageRgba32F(_) => vk::Format::R16G16B16A16_SFLOAT,
-            _ => vk::Format::R8G8B8A8_SRGB,
+    fn prepare_image(device: &DeviceContext, mut image: DynamicImage) -> TextureResult<(DynamicImage, vk::Format)> {
+        if image.color_space().transfer == Transfer::Smpte2084 {
+            todo!("支持 PQ HDR 到 scRGB 的转换");
         }
-    }
-
-    fn rgba16f(image: DynamicImage) -> Vec<f16> {
-        Vec::<f16>::from_f32_slice(image.into_rgba32f().as_raw())
+        let (width, height) = (image.width(), image.height());
+        if width == 0 || height == 0 {
+            return Err("Empty texture".into());
+        }
+        let color = image.color();
+        let mut format = FORMATS
+            .iter()
+            .find(|(c, _)| *c == color)
+            .map(|&(_, f)| f)
+            .ok_or("Unsupported texture type")?;
+        let pad = !device.supports_texture(format, width, height)?;
+        if pad {
+            let fallback = match color {
+                ColorType::Rgb8 => vk::Format::R8G8B8A8_UNORM,
+                ColorType::Rgb16 => vk::Format::R16G16B16A16_UNORM,
+                ColorType::Rgb32F => vk::Format::R16G16B16A16_SFLOAT,
+                _ => return Err(format!("Unsupported texture: {format:?} {width}x{height}").into()),
+            };
+            if !device.supports_texture(fallback, width, height)? {
+                return Err(format!("Unsupported texture: {format:?} or {fallback:?} {width}x{height}").into());
+            }
+            format = fallback;
+        }
+        // 按 DynamicImage 的颜色空间转换，已是线性 sRGB 时直接复用原始像素。
+        image.apply_color_space(Cicp::SRGB_LINEAR, Default::default())?;
+        if pad {
+            image = match color {
+                ColorType::Rgb8 => DynamicImage::ImageRgba8(image.into_rgba8()),
+                ColorType::Rgb16 => DynamicImage::ImageRgba16(image.into_rgba16()),
+                ColorType::Rgb32F => DynamicImage::ImageRgba32F(image.into_rgba32f()),
+                _ => unreachable!(),
+            };
+        }
+        Ok((image, format))
     }
 
     /// 解码图片并写入纹理.
-    pub(super) fn from_file(device: &Arc<DeviceContext>, path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
-        let image = image::open(path)?;
+    pub(super) fn from_file(device: &Arc<DeviceContext>, path: impl AsRef<Path>) -> TextureResult<Self> {
+        let image = ImageReader::open(path)?.with_guessed_format()?.decode()?;
+        let (image, format) = Self::prepare_image(device, image)?;
         let extent = vk::Extent3D {
             width: image.width(),
             height: image.height(),
             depth: 1,
         };
-        if extent.width == 0 || extent.height == 0 {
-            return Err("Empty texture".into());
-        }
-        let format = Self::image_format(&image);
-        let upload_usage = if device.host_image_copy().is_some() {
-            vk::ImageUsageFlags::HOST_TRANSFER_EXT
-        } else {
-            vk::ImageUsageFlags::TRANSFER_DST
-        };
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
-            .extent(extent)//这里需要传入三维的extent,二维image depth为1
+            .extent(extent)
             .mip_levels(1)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(upload_usage | vk::ImageUsageFlags::SAMPLED)
+            .usage(device.texture_usage())
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let alloc = vk_mem::AllocationCreateInfo {
@@ -82,7 +118,7 @@ impl GpuImage {
             .format(format)
             .subresource_range(Self::range());
         texture.view = unsafe { device.create_image_view(&view_info, None)? };
-        texture.write(image)?;
+        texture.upload(&image)?;
         Ok(texture)
     }
 
@@ -99,16 +135,24 @@ impl GpuImage {
 
     /// 整张替换.直接上传前须等待 GPU 对图像的访问结束,
     /// 复用 staging 前须等待上一次读取它的复制完成.
-    pub(super) fn write(&mut self, image: DynamicImage) -> Result<(), Box<dyn std::error::Error>> {
+    pub(super) fn write(&mut self, image: DynamicImage) -> TextureResult<()> {
         if image.width() != self.extent.width || image.height() != self.extent.height {
             return Err("Texture dimensions changed".into());
         }
-        match self.format {
-            vk::Format::R8G8B8A8_SRGB => self.write_pixels(image.into_rgba8().as_raw())?,
-            vk::Format::R16G16B16A16_SFLOAT => self.write_pixels(&Self::rgba16f(image))?,
-            _ => return Err("Unsupported texture format".into()),
+        let (image, format) = Self::prepare_image(&self.device, image)?;
+        if format != self.format {
+            return Err(format!("Texture format changed: {:?} -> {format:?}", self.format).into());
         }
+        self.upload(&image)?;
         Ok(())
+    }
+
+    fn upload(&mut self, image: &DynamicImage) -> Result<(), vk::Result> {
+        match image {
+            DynamicImage::ImageRgb32F(rgb) => self.write_pixels(&Vec::<f16>::from_f32_slice(rgb.as_raw())),
+            DynamicImage::ImageRgba32F(rgba) => self.write_pixels(&Vec::<f16>::from_f32_slice(rgba.as_raw())),
+            _ => self.write_pixels(image.as_bytes()),
+        }
     }
 
     fn write_pixels<T: Copy>(&mut self, pixels: &[T]) -> Result<(), vk::Result> {
