@@ -1,3 +1,4 @@
+use super::image::{LINEAR_FORMATS, SRGB_FORMATS};
 use crate::{run_on_main_thread_sync, with_main_window};
 use ash::vk;
 use bitflags::bitflags;
@@ -61,7 +62,7 @@ impl DeviceContext {
 
     fn query_texture_limits(&mut self, physical: vk::PhysicalDevice) {
         let usage = self.texture_usage();
-        for (_, format) in super::image::FORMATS {
+        for (_, format) in LINEAR_FORMATS.into_iter().chain(SRGB_FORMATS) {
             let info = vk::PhysicalDeviceImageFormatInfo2::default()
                 .format(format)
                 .ty(vk::ImageType::TYPE_2D)

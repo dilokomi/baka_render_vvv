@@ -12,7 +12,14 @@ use std::{path::Path, sync::Arc};
 
 type TextureResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-pub(super) const FORMATS: [(ColorType, vk::Format); 10] = [
+// La8 的 G 通道保存 Alpha，R8G8_SRGB 会错误地对它做 sRGB 解码。
+pub(super) const SRGB_FORMATS: [(ColorType, vk::Format); 3] = [
+    (ColorType::L8, vk::Format::R8_SRGB),
+    (ColorType::Rgb8, vk::Format::R8G8B8_SRGB),
+    (ColorType::Rgba8, vk::Format::R8G8B8A8_SRGB),
+];
+
+pub(super) const LINEAR_FORMATS: [(ColorType, vk::Format); 10] = [
     (ColorType::L8, vk::Format::R8_UNORM),
     (ColorType::La8, vk::Format::R8G8_UNORM),
     (ColorType::Rgb8, vk::Format::R8G8B8_UNORM),
@@ -38,7 +45,8 @@ pub(super) struct GpuImage {
 
 impl GpuImage {
     fn prepare_image(device: &DeviceContext, mut image: DynamicImage) -> TextureResult<(DynamicImage, vk::Format)> {
-        if image.color_space().transfer == Transfer::Smpte2084 {
+        let space = image.color_space();
+        if space.transfer == Transfer::Smpte2084 {
             todo!("支持 PQ HDR 到 scRGB 的转换");
         }
         let (width, height) = (image.width(), image.height());
@@ -46,7 +54,18 @@ impl GpuImage {
             return Err("Empty texture".into());
         }
         let color = image.color();
-        let mut format = FORMATS
+        // 8 位 sRGB 保留编码值，由 GPU 在采样时解码。
+        if space == Cicp::SRGB {
+            for (layout, format) in SRGB_FORMATS {
+                if layout == color && device.supports_texture(format, width, height)? {
+                    return Ok((image, format));
+                }
+            }
+            if color == ColorType::Rgb8 && device.supports_texture(vk::Format::R8G8B8A8_SRGB, width, height)? {
+                return Ok((DynamicImage::ImageRgba8(image.into_rgba8()), vk::Format::R8G8B8A8_SRGB));
+            }
+        }
+        let mut format = LINEAR_FORMATS
             .iter()
             .find(|(c, _)| *c == color)
             .map(|&(_, f)| f)
@@ -64,7 +83,7 @@ impl GpuImage {
             }
             format = fallback;
         }
-        // 按 DynamicImage 的颜色空间转换，已是线性 sRGB 时直接复用原始像素。
+        // 16 位 sRGB 和缺少对应 sRGB 格式的纹理在 CPU 上线性化，保留位深。
         image.apply_color_space(Cicp::SRGB_LINEAR, Default::default())?;
         if pad {
             image = match color {
