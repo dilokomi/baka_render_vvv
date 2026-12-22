@@ -6,7 +6,7 @@ use ash::vk;
 use half::{f16, vec::HalfFloatVecExt};
 use image::{
     ColorType, DynamicImage, ImageReader,
-    metadata::{Cicp, CicpTransferCharacteristics as Transfer},
+    metadata::{Cicp, CicpTransferCharacteristics},
 };
 use std::{path::Path, sync::Arc};
 
@@ -44,7 +44,7 @@ pub(super) fn texture_formats() -> impl Iterator<Item = vk::Format> {
 
 fn candidates(image: &DynamicImage) -> TextureResult<&'static [vk::Format]> {
     let space = image.color_space();
-    if space.transfer == Transfer::Smpte2084 {
+    if space.transfer == CicpTransferCharacteristics::Smpte2084 {
         return Err("PQ HDR to scRGB conversion is not supported".into());
     }
     let color = image.color();
