@@ -1,4 +1,4 @@
-use super::image::{LINEAR_FORMATS, SRGB_FORMATS};
+use super::image::texture_formats;
 use crate::{run_on_main_thread_sync, with_main_window};
 use ash::vk;
 use bitflags::bitflags;
@@ -40,46 +40,84 @@ impl Drop for RawDevice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UploadMethod {
+    Host,
+    Staging,
+}
+
+impl UploadMethod {
+    pub(super) fn usage(self) -> vk::ImageUsageFlags {
+        vk::ImageUsageFlags::SAMPLED
+            | match self {
+                Self::Host => vk::ImageUsageFlags::HOST_TRANSFER_EXT,
+                Self::Staging => vk::ImageUsageFlags::TRANSFER_DST,
+            }
+    }
+}
+
+struct TextureLimits {
+    host: Option<vk::Extent3D>,
+    staging: Option<vk::Extent3D>,
+}
+
+impl TextureLimits {
+    fn upload_method(&self, width: u32, height: u32) -> Option<UploadMethod> {
+        let fits = |max: vk::Extent3D| width <= max.width && height <= max.height;
+        if self.host.is_some_and(fits) {
+            Some(UploadMethod::Host)
+        } else if self.staging.is_some_and(fits) {
+            Some(UploadMethod::Staging)
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) struct DeviceContext {
     // 字段按声明顺序析构
     // vk_mem实现了raii所以不需要放到raw里面
     allocator: vk_mem::Allocator,
     host_image_copy: Option<ash::ext::host_image_copy::Device>,
-    texture_limits: HashMap<vk::Format, Result<vk::Extent3D, vk::Result>>,
+    texture_limits: HashMap<vk::Format, TextureLimits>,
     raw: RawDevice,
 }
 
 impl DeviceContext {
-    //获取image格式信息(最大长宽)也需要这个,所以放到DeviceContext
-    pub(super) fn texture_usage(&self) -> vk::ImageUsageFlags {
-        vk::ImageUsageFlags::SAMPLED
-            | if self.host_image_copy.is_some() {
-                vk::ImageUsageFlags::HOST_TRANSFER_EXT
-            } else {
-                vk::ImageUsageFlags::TRANSFER_DST
+    fn query_texture_limits(&mut self, physical: vk::PhysicalDevice) -> Result<(), vk::Result> {
+        for format in texture_formats() {
+            if self.texture_limits.contains_key(&format) {
+                continue;
             }
+            let query = |method: UploadMethod| {
+                let info = vk::PhysicalDeviceImageFormatInfo2::default()
+                    .format(format)
+                    .ty(vk::ImageType::TYPE_2D)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(method.usage());
+                let mut props = vk::ImageFormatProperties2::default();
+                match unsafe {
+                    self.instance()
+                        .get_physical_device_image_format_properties2(physical, &info, &mut props)
+                } {
+                    Ok(()) => Ok(Some(props.image_format_properties.max_extent)),
+                    Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            };
+            let staging = query(UploadMethod::Staging)?;
+            let host = if self.host_image_copy.is_some() {
+                query(UploadMethod::Host)?
+            } else {
+                None
+            };
+            self.texture_limits.insert(format, TextureLimits { host, staging });
+        }
+        Ok(())
     }
 
-    fn query_texture_limits(&mut self, physical: vk::PhysicalDevice) {
-        let usage = self.texture_usage();
-        for (_, format) in LINEAR_FORMATS.into_iter().chain(SRGB_FORMATS) {
-            let info = vk::PhysicalDeviceImageFormatInfo2::default()
-                .format(format)
-                .ty(vk::ImageType::TYPE_2D)
-                .tiling(vk::ImageTiling::OPTIMAL)
-                .usage(usage);
-            let mut props = vk::ImageFormatProperties2::default();
-            let result = unsafe { self.instance().get_physical_device_image_format_properties2(physical, &info, &mut props) };
-            self.texture_limits.insert(format, result.map(|_| props.image_format_properties.max_extent));
-        }
-    }
-
-    pub(super) fn supports_texture(&self, format: vk::Format, width: u32, height: u32) -> Result<bool, vk::Result> {
-        match self.texture_limits[&format] {
-            Ok(max) => Ok(width <= max.width && height <= max.height),
-            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(false),
-            Err(err) => Err(err),
-        }
+    pub(super) fn texture_upload_method(&self, format: vk::Format, width: u32, height: u32) -> Option<UploadMethod> {
+        self.texture_limits.get(&format)?.upload_method(width, height)
     }
 
     pub(super) fn host_image_copy(&self) -> Option<&ash::ext::host_image_copy::Device> {
@@ -150,7 +188,12 @@ impl VulkanContext {
             host_image_copy,
             raw,
         };
-        device_context.query_texture_limits(vulkan_physical_device);
+        device_context
+            .query_texture_limits(vulkan_physical_device)
+            .unwrap_or_else(|err| {
+                unsafe { surface_loader.destroy_surface(vulkan_surface, None) };
+                panic!("Failed to query texture limits: {err:?}");
+            });
         let vulkan_device = Arc::new(device_context);
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };

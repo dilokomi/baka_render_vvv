@@ -1,6 +1,6 @@
 use super::{
     buffer::{RawBuffer, StagingResource},
-    context::DeviceContext,
+    context::{DeviceContext, UploadMethod},
 };
 use ash::vk;
 use half::{f16, vec::HalfFloatVecExt};
@@ -12,25 +12,105 @@ use std::{path::Path, sync::Arc};
 
 type TextureResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-// La8 的 G 通道保存 Alpha，R8G8_SRGB 会错误地对它做 sRGB 解码。
-pub(super) const SRGB_FORMATS: [(ColorType, vk::Format); 3] = [
-    (ColorType::L8, vk::Format::R8_SRGB),
-    (ColorType::Rgb8, vk::Format::R8G8B8_SRGB),
-    (ColorType::Rgba8, vk::Format::R8G8B8A8_SRGB),
+// 每行按格式优先级排列，同一格式再优先尝试 Host。
+#[rustfmt::skip]
+const SRGB_FORMATS: &[(ColorType, &[vk::Format])] = &[
+    (ColorType::L8, &[vk::Format::R8_SRGB, vk::Format::R8G8B8_SRGB, vk::Format::R8G8B8A8_SRGB]),
+    // La8 的 G 通道是 Alpha，不能用 R8G8_SRGB 解码。
+    (ColorType::La8, &[vk::Format::R8G8B8A8_SRGB]),
+    (ColorType::Rgb8, &[vk::Format::R8G8B8_SRGB, vk::Format::R8G8B8A8_SRGB]),
+    (ColorType::Rgba8, &[vk::Format::R8G8B8A8_SRGB]),
+];
+#[rustfmt::skip]
+const LINEAR_FORMATS: &[(ColorType, &[vk::Format])] = &[
+    (ColorType::L8, &[vk::Format::R8_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
+    (ColorType::La8, &[vk::Format::R8G8_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
+    (ColorType::Rgb8, &[vk::Format::R8G8B8_UNORM, vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
+    (ColorType::Rgba8, &[vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
+    (ColorType::L16, &[vk::Format::R16_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
+    (ColorType::La16, &[vk::Format::R16G16_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
+    (ColorType::Rgb16, &[vk::Format::R16G16B16_UNORM, vk::Format::R16G16B16A16_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
+    (ColorType::Rgba16, &[vk::Format::R16G16B16A16_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
+    (ColorType::Rgb32F, &[vk::Format::R16G16B16_SFLOAT, vk::Format::R16G16B16A16_SFLOAT]),
+    (ColorType::Rgba32F, &[vk::Format::R16G16B16A16_SFLOAT]),
 ];
 
-pub(super) const LINEAR_FORMATS: [(ColorType, vk::Format); 10] = [
-    (ColorType::L8, vk::Format::R8_UNORM),
-    (ColorType::La8, vk::Format::R8G8_UNORM),
-    (ColorType::Rgb8, vk::Format::R8G8B8_UNORM),
-    (ColorType::Rgba8, vk::Format::R8G8B8A8_UNORM),
-    (ColorType::L16, vk::Format::R16_UNORM),
-    (ColorType::La16, vk::Format::R16G16_UNORM),
-    (ColorType::Rgb16, vk::Format::R16G16B16_UNORM),
-    (ColorType::Rgba16, vk::Format::R16G16B16A16_UNORM),
-    (ColorType::Rgb32F, vk::Format::R16G16B16_SFLOAT),
-    (ColorType::Rgba32F, vk::Format::R16G16B16A16_SFLOAT),
-];
+pub(super) fn texture_formats() -> impl Iterator<Item = vk::Format> {
+    SRGB_FORMATS
+        .iter()
+        .chain(LINEAR_FORMATS)
+        .flat_map(|&(_, formats)| formats.iter().copied())
+}
+
+fn candidates(image: &DynamicImage) -> TextureResult<&'static [vk::Format]> {
+    let space = image.color_space();
+    if space.transfer == Transfer::Smpte2084 {
+        return Err("PQ HDR to scRGB conversion is not supported".into());
+    }
+    let color = image.color();
+    let lookup = |&(layout, formats): &(ColorType, &'static [vk::Format])| (layout == color).then_some(formats);
+    if space == Cicp::SRGB
+        && let Some(formats) = SRGB_FORMATS.iter().find_map(lookup)
+    {
+        return Ok(formats);
+    }
+    LINEAR_FORMATS
+        .iter()
+        .find_map(lookup)
+        .ok_or_else(|| "Unsupported texture type".into())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TexturePlan {
+    format: vk::Format,
+    upload: UploadMethod,
+}
+
+impl TexturePlan {
+    fn select(image: &DynamicImage, mut method: impl FnMut(vk::Format, u32, u32) -> Option<UploadMethod>) -> TextureResult<Self> {
+        let (width, height) = (image.width(), image.height());
+        if width == 0 || height == 0 {
+            return Err("Empty texture".into());
+        }
+        let formats = candidates(image)?;
+        for &format in formats {
+            if let Some(upload) = method(format, width, height) {
+                return Ok(Self { format, upload });
+            }
+        }
+        Err(format!("Unsupported texture: {formats:?} {width}x{height}").into())
+    }
+
+    fn components(self) -> vk::ComponentMapping {
+        use vk::ComponentSwizzle as C;
+        let gray = vk::ComponentMapping::default().g(C::R).b(C::R);
+        match self.format {
+            vk::Format::R8_SRGB | vk::Format::R8_UNORM | vk::Format::R16_UNORM => gray.a(C::ONE),
+            vk::Format::R8G8_UNORM | vk::Format::R16G16_UNORM => gray.a(C::G),
+            _ => vk::ComponentMapping::default(),
+        }
+    }
+
+    fn prepare(self, mut image: DynamicImage) -> TextureResult<DynamicImage> {
+        // 更新时只接受能写入现有格式的输入，避免丢弃 Alpha 或截断 HDR。
+        if !candidates(&image)?.contains(&self.format) {
+            return Err(format!("Incompatible texture input: {:?} -> {:?}", image.color(), self.format).into());
+        }
+        match self.format {
+            vk::Format::R8_SRGB | vk::Format::R8G8B8_SRGB => (),
+            vk::Format::R8G8B8A8_SRGB => return Ok(DynamicImage::ImageRgba8(image.into_rgba8())),
+            vk::Format::R8G8B8A8_UNORM => image.convert_color_space(Cicp::SRGB_LINEAR, Default::default(), ColorType::Rgba8)?,
+            vk::Format::R16G16B16A16_UNORM => {
+                image.convert_color_space(Cicp::SRGB_LINEAR, Default::default(), ColorType::Rgba16)?
+            }
+            vk::Format::R16G16B16A16_SFLOAT => {
+                image.convert_color_space(Cicp::SRGB_LINEAR, Default::default(), ColorType::Rgba32F)?
+            }
+            _ => image.apply_color_space(Cicp::SRGB_LINEAR, Default::default())?,
+        }
+        Ok(image)
+    }
+}
 
 /// 单层、单 mip 的二维采样纹理.使用结束后才能释放图像和视图.
 pub(super) struct GpuImage {
@@ -39,67 +119,16 @@ pub(super) struct GpuImage {
     allocation: vk_mem::Allocation,
     view: vk::ImageView,
     extent: vk::Extent3D,
-    format: vk::Format,
+    plan: TexturePlan,
     staging: Option<RawBuffer>,
 }
 
 impl GpuImage {
-    fn prepare_image(device: &DeviceContext, mut image: DynamicImage) -> TextureResult<(DynamicImage, vk::Format)> {
-        let space = image.color_space();
-        if space.transfer == Transfer::Smpte2084 {
-            todo!("支持 PQ HDR 到 scRGB 的转换");
-        }
-        let (width, height) = (image.width(), image.height());
-        if width == 0 || height == 0 {
-            return Err("Empty texture".into());
-        }
-        let color = image.color();
-        // 8 位 sRGB 保留编码值，由 GPU 在采样时解码。
-        if space == Cicp::SRGB {
-            for (layout, format) in SRGB_FORMATS {
-                if layout == color && device.supports_texture(format, width, height)? {
-                    return Ok((image, format));
-                }
-            }
-            if color == ColorType::Rgb8 && device.supports_texture(vk::Format::R8G8B8A8_SRGB, width, height)? {
-                return Ok((DynamicImage::ImageRgba8(image.into_rgba8()), vk::Format::R8G8B8A8_SRGB));
-            }
-        }
-        let mut format = LINEAR_FORMATS
-            .iter()
-            .find(|(c, _)| *c == color)
-            .map(|&(_, f)| f)
-            .ok_or("Unsupported texture type")?;
-        let pad = !device.supports_texture(format, width, height)?;
-        if pad {
-            let fallback = match color {
-                ColorType::Rgb8 => vk::Format::R8G8B8A8_UNORM,
-                ColorType::Rgb16 => vk::Format::R16G16B16A16_UNORM,
-                ColorType::Rgb32F => vk::Format::R16G16B16A16_SFLOAT,
-                _ => return Err(format!("Unsupported texture: {format:?} {width}x{height}").into()),
-            };
-            if !device.supports_texture(fallback, width, height)? {
-                return Err(format!("Unsupported texture: {format:?} or {fallback:?} {width}x{height}").into());
-            }
-            format = fallback;
-        }
-        // 16 位 sRGB 和缺少对应 sRGB 格式的纹理在 CPU 上线性化，保留位深。
-        image.apply_color_space(Cicp::SRGB_LINEAR, Default::default())?;
-        if pad {
-            image = match color {
-                ColorType::Rgb8 => DynamicImage::ImageRgba8(image.into_rgba8()),
-                ColorType::Rgb16 => DynamicImage::ImageRgba16(image.into_rgba16()),
-                ColorType::Rgb32F => DynamicImage::ImageRgba32F(image.into_rgba32f()),
-                _ => unreachable!(),
-            };
-        }
-        Ok((image, format))
-    }
-
     /// 解码图片并写入纹理.
     pub(super) fn from_file(device: &Arc<DeviceContext>, path: impl AsRef<Path>) -> TextureResult<Self> {
         let image = ImageReader::open(path)?.with_guessed_format()?.decode()?;
-        let (image, format) = Self::prepare_image(device, image)?;
+        let plan = TexturePlan::select(&image, |format, w, h| device.texture_upload_method(format, w, h))?;
+        let image = plan.prepare(image)?;
         let extent = vk::Extent3D {
             width: image.width(),
             height: image.height(),
@@ -107,13 +136,13 @@ impl GpuImage {
         };
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
+            .format(plan.format)
             .extent(extent)
             .mip_levels(1)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(device.texture_usage())
+            .usage(plan.upload.usage())
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let alloc = vk_mem::AllocationCreateInfo {
@@ -128,13 +157,14 @@ impl GpuImage {
             allocation,
             view: vk::ImageView::null(),
             extent,
-            format,
+            plan,
             staging: None,
         };
         let view_info = vk::ImageViewCreateInfo::default()
             .image(handle)
             .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format)
+            .format(plan.format)
+            .components(plan.components())
             .subresource_range(Self::range());
         texture.view = unsafe { device.create_image_view(&view_info, None)? };
         texture.upload(&image)?;
@@ -158,10 +188,7 @@ impl GpuImage {
         if image.width() != self.extent.width || image.height() != self.extent.height {
             return Err("Texture dimensions changed".into());
         }
-        let (image, format) = Self::prepare_image(&self.device, image)?;
-        if format != self.format {
-            return Err(format!("Texture format changed: {:?} -> {format:?}", self.format).into());
-        }
+        let image = self.plan.prepare(image)?;
         self.upload(&image)?;
         Ok(())
     }
@@ -175,7 +202,8 @@ impl GpuImage {
     }
 
     fn write_pixels<T: Copy>(&mut self, pixels: &[T]) -> Result<(), vk::Result> {
-        if let Some(host) = self.device.host_image_copy() {
+        if self.plan.upload == UploadMethod::Host {
+            let host = self.device.host_image_copy().expect("Host upload requires HostImageCopy");
             return self.upload_host(host, pixels);
         }
         if self.staging.is_none() {
@@ -217,7 +245,7 @@ impl GpuImage {
         &self,
         command_buffer: impl FnOnce() -> Result<vk::CommandBuffer, vk::Result>,
     ) -> Result<(), vk::Result> {
-        if self.device.host_image_copy().is_some() {
+        if self.plan.upload == UploadMethod::Host {
             return Ok(());
         }
         let staging = self.staging.as_ref().ok_or(vk::Result::ERROR_MEMORY_MAP_FAILED)?;
