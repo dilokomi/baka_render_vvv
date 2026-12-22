@@ -1,5 +1,5 @@
 use super::image::texture_formats;
-use crate::{run_on_main_thread_sync, with_main_window};
+use crate::communication::WindowProxy;
 use ash::vk;
 use bitflags::bitflags;
 use std::collections::HashMap;
@@ -142,6 +142,7 @@ impl Deref for DeviceContext {
 
 pub(super) struct VulkanContext {
     pub(super) surface_loader: ash::khr::surface::Instance,
+    pub(super) proxy: WindowProxy,
     pub(super) vulkan_surface: ash::vk::SurfaceKHR,
     pub(super) vulkan_device: Arc<DeviceContext>,
     pub(super) render_features: RenderFeatures,
@@ -156,12 +157,12 @@ impl VulkanContext {
         self.vulkan_device.instance()
     }
 
-    pub(super) fn new() -> Self {
+    pub(super) fn new(proxy: WindowProxy) -> Self {
         let mut render_features = RenderFeatures::empty();
         let vulkan_entry = unsafe { ash::Entry::load().expect("Failed to load the vulkan entry points") };
-        let vulkan_instance = Self::create_vulkan_instance(&vulkan_entry, &mut render_features);
+        let vulkan_instance = Self::create_vulkan_instance(&vulkan_entry, &mut render_features, &proxy.extensions);
         let surface_loader = ash::khr::surface::Instance::new(&vulkan_entry, &vulkan_instance);
-        let vulkan_surface = Self::create_surface(&vulkan_instance);
+        let vulkan_surface = unsafe { (proxy.create_surface)(vulkan_instance.handle()) };
 
         let (vulkan_physical_device, queue_family_index) =
             Self::pick_physical_device(&vulkan_instance, &surface_loader, vulkan_surface, &mut render_features);
@@ -198,6 +199,7 @@ impl VulkanContext {
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
         Self {
+            proxy,
             surface_loader,
             vulkan_surface,
             vulkan_device,
@@ -213,7 +215,11 @@ impl VulkanContext {
             .iter()
             .any(|ext| ext.extension_name_as_c_str().is_ok_and(|ext_name| ext_name == name))
     }
-    fn create_vulkan_instance(vulkan_entry: &ash::Entry, render_features: &mut RenderFeatures) -> ash::Instance {
+    fn create_vulkan_instance(
+        vulkan_entry: &ash::Entry,
+        render_features: &mut RenderFeatures,
+        sdl_extensions: &[String],
+    ) -> ash::Instance {
         let _span = tracing::info_span!("create an instance").entered();
         const VALIDATION_LAYER: &std::ffi::CStr = c"VK_LAYER_KHRONOS_validation";
 
@@ -225,13 +231,10 @@ impl VulkanContext {
         let available_extensions = unsafe { vulkan_entry.enumerate_instance_extension_properties(None).unwrap() };
 
         // 必须启用 SDL 要求的全部实例扩展.
-        let sdl_extensions = run_on_main_thread_sync(|| with_main_window(|window| window.vulkan_instance_extensions()))
-            .expect("Failed to dispatch the Vulkan extension query")
-            .expect("Failed to query SDL Vulkan extensions");
         let mut sdl_extension_names: Vec<CString> = Vec::with_capacity(sdl_extensions.len() + 1); //所有权在这里
         let mut extension_ptrs: Vec<*const c_char> = Vec::with_capacity(sdl_extensions.len() + 1); //这里是ptr,所有权不在这里
         for extension in sdl_extensions {
-            let c_extension = CString::new(extension.into_bytes()).unwrap();
+            let c_extension = CString::new(extension.as_bytes()).unwrap();
             if !Self::has_extension(&available_extensions, c_extension.as_c_str()) {
                 panic!(
                     "The Vulkan extension {} required by SDL was not found",
@@ -399,14 +402,6 @@ impl VulkanContext {
             }
         }
         (physical_device, queue_family_index)
-    }
-    fn create_surface(instance: &ash::Instance) -> vk::SurfaceKHR {
-        let _span = tracing::info_span!("create a surface").entered();
-        let handle = instance.handle();
-        // 同步调用期间 instance 保持有效,Window 始终留在主线程.
-        run_on_main_thread_sync(move || with_main_window(|window| unsafe { window.vulkan_create_surface(handle) }))
-            .expect("Failed to dispatch surface creation")
-            .expect("Failed to create a Vulkan surface")
     }
     fn find_queue_family_index(
         instance: &ash::Instance,

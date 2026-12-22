@@ -1,12 +1,11 @@
 use super::buffer::GpuBuffer;
 use super::context::{DeviceContext, VulkanContext};
 use super::uploader::Uploader;
-use crate::window_state::WindowState;
+use crate::communication::{WindowProxy, WindowState};
 use ash::vk;
-use glam::{Mat4, Vec2, Vec3, camera::rh};
+use glam::{Mat4, camera::rh};
 use std::mem::offset_of;
 use std::sync::Arc;
-use std::time::Instant;
 
 use tracing::info;
 
@@ -14,13 +13,12 @@ use super::frame::{FrameManager, FrameResources, MAX_FRAMES_IN_FLIGHT};
 use super::graphics_shader_backend::{ColorFormatsId, GraphicsShaderBackend, GraphicsStateKey};
 use super::pipeline_layouts_manager::{PipelineDescriptorSetId, descriptor_pool_requirements};
 use super::swapchain::{ImageIndex, Swapchain};
-use super::{INDICES, VERTICES};
+use crate::communication::{MeshData, MeshHandle, RenderScene, Vertex};
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct Vertex {
-    pub(super) pos: Vec2,
-    pub(super) color: Vec3,
+struct GpuMesh {
+    vertices: GpuBuffer,
+    indices: GpuBuffer,
+    index_count: u32,
 }
 impl Vertex {
     pub(super) const BINDINGS: [vk::VertexInputBindingDescription; 1] = [vk::VertexInputBindingDescription {
@@ -61,8 +59,8 @@ pub(crate) struct AcquiredFrame<'a> {
 }
 
 impl AcquiredFrame<'_> {
-    pub(crate) fn draw(self, view: Mat4) {
-        self.renderer.draw_frame(self.image, view);
+    pub(crate) fn draw(self, scene: &RenderScene) {
+        self.renderer.draw_frame(self.image, scene);
     }
 }
 
@@ -78,7 +76,7 @@ impl Drop for CommandPool {
 }
 
 pub(crate) struct BakaRender {
-    animation_start: Instant,
+    uniform_stride: u64,
     frames: FrameManager,
     shader_backend: GraphicsShaderBackend,
     swapchain: Swapchain,
@@ -86,17 +84,16 @@ pub(crate) struct BakaRender {
     // 按声明顺序先回收上传批次,再销毁共享命令池.
     uploader: Uploader,
     _command_pool: CommandPool,
-    vertex_buffer: GpuBuffer,
-    index_buffer: GpuBuffer,
+    meshes: Vec<GpuMesh>,
     descriptor_pool: vk::DescriptorPool,
     // 按声明顺序先销毁交换链,再由 context 释放 surface.
     context: VulkanContext,
 }
 impl BakaRender {
-    pub(crate) fn new(window: &WindowState) -> Self {
+    pub(crate) fn new(window: &WindowState, proxy: WindowProxy) -> Self {
         let _span = tracing::info_span!("render init").entered();
 
-        let context = VulkanContext::new();
+        let context = VulkanContext::new(proxy);
         let vulkan_device = &context.vulkan_device;
         let swapchain = Swapchain::new(&context, window);
         let shader_backend = GraphicsShaderBackend::new(&context);
@@ -137,19 +134,25 @@ impl BakaRender {
             )
             .expect("Failed to create frame resources")
         }));
-        let mut uploader = Uploader::new(&context, command_pool.handle);
-        let (vertex_buffer, index_buffer) = Self::upload_mesh(&context, &mut uploader).expect("Failed to upload mesh");
+        let uploader = Uploader::new(&context, command_pool.handle);
+        let limits = unsafe {
+            context
+                .instance()
+                .get_physical_device_properties(context.vulkan_physical_device)
+        }
+        .limits;
+        let uniform_stride =
+            (size_of::<UniformBufferObject>() as u64).next_multiple_of(limits.min_uniform_buffer_offset_alignment);
         info!("Vulkan initialized successfully with features: {:?}", context.render_features);
         BakaRender {
-            animation_start: Instant::now(),
+            uniform_stride,
             frames,
             shader_backend,
             swapchain,
             context,
             uploader,
             _command_pool: command_pool,
-            vertex_buffer,
-            index_buffer,
+            meshes: Vec::new(),
             descriptor_pool,
         }
     }
@@ -188,27 +191,34 @@ impl BakaRender {
             );
         }
     }
-    fn upload_mesh(context: &VulkanContext, uploader: &mut Uploader) -> Result<(GpuBuffer, GpuBuffer), vk::Result> {
-        let device = &context.vulkan_device;
+    pub(crate) fn upload_mesh(&mut self, data: MeshData<'_>) -> Result<MeshHandle, vk::Result> {
+        let index_count = data.indices.len().try_into().expect("Too many indices");
+        let device = &self.context.vulkan_device;
         let mut vertices = GpuBuffer::new(
             device,
-            std::mem::size_of_val(&VERTICES) as u64,
+            std::mem::size_of_val(data.vertices) as u64,
             vk::BufferUsageFlags::VERTEX_BUFFER,
         )?;
         let mut indices = GpuBuffer::new(
             device,
-            std::mem::size_of_val(&INDICES) as u64,
+            std::mem::size_of_val(data.indices) as u64,
             vk::BufferUsageFlags::INDEX_BUFFER,
         )?;
-        vertices.write(0, &VERTICES)?;
-        indices.write(0, &INDICES)?;
-        let mut batch = uploader.begin();
+        vertices.write(0, data.vertices)?;
+        indices.write(0, data.indices)?;
+        let mut batch = self.uploader.begin();
         batch.flush(&vertices, 0, vk::WHOLE_SIZE)?;
         batch.flush(&indices, 0, vk::WHOLE_SIZE)?;
         batch.release_staging(&mut vertices);
         batch.release_staging(&mut indices);
         batch.submit()?;
-        Ok((vertices, indices))
+        let handle = MeshHandle(self.meshes.len());
+        self.meshes.push(GpuMesh {
+            vertices,
+            indices,
+            index_count,
+        });
+        Ok(handle)
     }
 
     fn create_descriptor_pool(vulkan_device: &ash::Device) -> vk::DescriptorPool {
@@ -223,7 +233,7 @@ impl BakaRender {
                 .expect("Failed to create a descriptor pool")
         }
     }
-    fn record_command_buffer(&mut self, image_index: ImageIndex) {
+    fn record_command_buffer(&mut self, image_index: ImageIndex, scene: &RenderScene) {
         let target = self.swapchain.image(image_index);
         let image = target.image;
         let device = &self.context.vulkan_device;
@@ -302,24 +312,24 @@ impl BakaRender {
             device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE); //逆时针为正面
             // device.cmd_set_depth_bias_enable(command_buffer, false);//深度偏移,解决Z-fighting
 
-            device.cmd_bind_vertex_buffers(command_buffer, 0, &[self.vertex_buffer.handle()], &[0]);
-            device.cmd_bind_index_buffer(command_buffer, self.index_buffer.handle(), 0, vk::IndexType::UINT16);
-            device.cmd_bind_descriptor_sets(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.shader_backend.pipeline_layout(key.descriptor_set_layouts),
-                0,
-                &self.frames.current().descriptor_sets,
-                &[],
-            );
-            device.cmd_draw_indexed(
-                command_buffer, //
-                INDICES.len() as u32,
-                1,
-                0,
-                0,
-                0,
-            );
+            let layout = self.shader_backend.pipeline_layout(key.descriptor_set_layouts);
+            for (i, object) in scene.objects.iter().enumerate() {
+                let mesh = &self.meshes[object.mesh.0];
+                let offset = (self.uniform_stride * i as u64)
+                    .try_into()
+                    .expect("Dynamic offset exceeds u32");
+                device.cmd_bind_vertex_buffers(command_buffer, 0, &[mesh.vertices.handle()], &[0]);
+                device.cmd_bind_index_buffer(command_buffer, mesh.indices.handle(), 0, vk::IndexType::UINT16);
+                device.cmd_bind_descriptor_sets(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &self.frames.current().descriptor_sets,
+                    &[offset],
+                );
+                device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
+            }
             device.cmd_end_rendering(command_buffer);
         }
         //再把格式换回去用于呈现
@@ -338,24 +348,42 @@ impl BakaRender {
                 .expect("Failed to end the command buffer")
         };
     }
-    fn update_uniform_buffer(&mut self, view: Mat4) {
-        // 四边形以原点为中心,每 4 秒绕 Z 轴旋转一周.
-        let phase = (self.animation_start.elapsed().as_secs_f64() % 4.0) as f32;
-        let model = Mat4::from_rotation_z(phase * std::f32::consts::FRAC_PI_2);
+    fn update_uniform_buffer(&mut self, scene: &RenderScene) {
+        if scene.objects.is_empty() {
+            return;
+        }
+        let camera = &scene.camera;
+        let view = camera.view;
+        let extent = self.swapchain.extent;
+        //这里要用vulkan的perspective,和opengl的y轴方向相反
         let proj = rh::proj::vulkan::perspective(
-            //这里要用vulkan的perspective,和opengl的y轴方向相反
-            45f32.to_radians(),
-            self.swapchain.extent.width as f32 / self.swapchain.extent.height as f32,
-            0.1,
-            10.0,
+            camera.fov_y,
+            extent.width as f32 / extent.height as f32,
+            camera.near,
+            camera.far,
         );
-        let mvp = proj * view * model;
-        let uniform_buffer_object = UniformBufferObject { model, view, proj, mvp };
-        let camera = &mut self.frames.current_mut().camera;
-        camera
-            .write(0, std::slice::from_ref(&uniform_buffer_object))
-            .and_then(|_| camera.flush_direct(0, vk::WHOLE_SIZE))
-            .expect("Failed to update camera buffer");
+        let frame = self.frames.current_mut();
+        frame.reserve_uniforms(
+            self.uniform_stride * scene.objects.len() as u64,
+            size_of::<UniformBufferObject>() as u64,
+        );
+        for (i, object) in scene.objects.iter().enumerate() {
+            let model = object.transform;
+            let uniform = UniformBufferObject {
+                model,
+                view,
+                proj,
+                mvp: proj * view * model,
+            };
+            frame
+                .camera
+                .write(self.uniform_stride * i as u64, &[uniform])
+                .expect("Failed to update object buffer");
+        }
+        frame
+            .camera
+            .flush_direct(0, vk::WHOLE_SIZE)
+            .expect("Failed to flush object buffer");
     }
 
     /// 在获取下一张交换链图像前切换后端,返回是否实际切换.
@@ -375,7 +403,15 @@ impl BakaRender {
         self.swapchain.ensure_ready(&self.context, window)
     }
 
-    pub(crate) fn acquire_next_image(&mut self) -> Result<AcquiredFrame<'_>, vk::Result> {
+    pub(crate) fn acquire_next_image(&mut self) -> Option<AcquiredFrame<'_>> {
+        match self.try_acquire() {
+            Ok(frame) => Some(frame),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::TIMEOUT) => None,
+            Err(e) => panic!("Failed to acquire the next image: {e:?}"),
+        }
+    }
+
+    fn try_acquire(&mut self) -> Result<AcquiredFrame<'_>, vk::Result> {
         self.uploader.collect()?;
         let frame = self.frames.current();
         unsafe {
@@ -388,9 +424,9 @@ impl BakaRender {
         Ok(AcquiredFrame { renderer: self, image })
     }
 
-    fn draw_frame(&mut self, image_index: ImageIndex, view: Mat4) {
-        self.update_uniform_buffer(view);
-        self.record_command_buffer(image_index);
+    fn draw_frame(&mut self, image_index: ImageIndex, scene: &RenderScene) {
+        self.update_uniform_buffer(scene);
+        self.record_command_buffer(image_index, scene);
         let frame = self.frames.current();
         let command_buffer = frame.command_buffer;
         let render_finished_semaphore = self.swapchain.image(image_index).render_finished;

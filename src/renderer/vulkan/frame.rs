@@ -44,6 +44,28 @@ pub(super) struct FrameResources {
 }
 
 impl FrameResources {
+    fn bind_camera(device: &DeviceContext, camera: &GpuBuffer, set: vk::DescriptorSet, camera_size: u64) {
+        // Mesh 的第 0 组是 Camera,其他组不写入相机数据.
+        let info = [vk::DescriptorBufferInfo::default().buffer(camera.handle()).range(camera_size)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            .buffer_info(&info);
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
+    }
+
+    // 只在该帧槽的 fence 已完成后扩容,其他在途帧保留各自的描述符和缓冲区.
+    pub(super) fn reserve_uniforms(&mut self, bytes: u64, range: u64) {
+        if bytes <= self.camera.size() {
+            return;
+        }
+        let buffer = GpuBuffer::new_direct_mapped(&self.device, bytes.next_power_of_two(), vk::BufferUsageFlags::UNIFORM_BUFFER)
+            .expect("Failed to grow uniform buffer");
+        Self::bind_camera(&self.device, &buffer, self.descriptor_sets[0], range);
+        self.camera = buffer;
+    }
+
     pub(super) fn new(
         device: &Arc<DeviceContext>,
         command_buffer: vk::CommandBuffer,
@@ -56,15 +78,7 @@ impl FrameResources {
             .descriptor_pool(descriptor_pool)
             .set_layouts(layouts);
         let descriptor_sets = unsafe { device.allocate_descriptor_sets(&alloc)? }.into_boxed_slice();
-        // Mesh 的第 0 组是 Camera,其他组不写入相机数据.
-        let info = [vk::DescriptorBufferInfo::default().buffer(camera.handle()).range(camera_size)];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(descriptor_sets[0])
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .buffer_info(&info);
-        unsafe { device.update_descriptor_sets(&[write], &[]) };
-
+        Self::bind_camera(device, &camera, descriptor_sets[0], camera_size);
         let mut frame = Self {
             device: Arc::clone(device),
             command_buffer,

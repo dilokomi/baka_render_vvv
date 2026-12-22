@@ -4,7 +4,7 @@ mod pipeline;
 mod shader_object;
 
 use super::pipeline_layouts_manager::{PipelineDescriptorSetId, PipelineLayoutsManager};
-use crate::vulkan::context::{DeviceContext, RenderFeatures, VulkanContext};
+use crate::renderer::vulkan::context::{DeviceContext, RenderFeatures, VulkanContext};
 use ash::vk;
 use std::ffi::CStr;
 use std::sync::Arc;

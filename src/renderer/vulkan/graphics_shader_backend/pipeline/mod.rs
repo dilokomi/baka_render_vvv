@@ -3,7 +3,7 @@ mod compilation;
 mod creation;
 mod state;
 
-use crate::vulkan::context::DeviceContext;
+use crate::renderer::vulkan::context::DeviceContext;
 use ash::vk;
 use cache::PipelineCache;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,7 +13,7 @@ use super::{
     ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager, SHADER_SPV, VertexInputId,
     VertexShader,
 };
-use crate::vulkan::context::RenderFeatures;
+use crate::renderer::vulkan::context::RenderFeatures;
 use creation::PipelineLibraries;
 use redb::Database;
 

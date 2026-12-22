@@ -1,6 +1,6 @@
 use super::context::{RenderFeatures, VulkanContext};
-use crate::vulkan::context::DeviceContext;
-use crate::window_state::WindowState;
+use crate::communication::WindowState;
+use crate::renderer::vulkan::context::DeviceContext;
 use ash::vk;
 use std::{sync::Arc, time};
 use tracing::info;
@@ -90,10 +90,17 @@ impl Swapchain {
 
     /// 按需重建交换链,返回当前是否可以获取图像.
     pub(super) fn ensure_ready(&mut self, context: &VulkanContext, window: &WindowState) -> bool {
-        if self.needs_recreation || window.requires_recreation(self.window_state) {
+        if self.needs_recreation || Self::requires_recreation(*window, self.window_state) {
             self.recreate(context, window);
         }
         !self.needs_recreation
+    }
+
+    fn requires_recreation(window: WindowState, previous: WindowState) -> bool {
+        window.width != previous.width
+            || window.height != previous.height
+            || window.hdr_enabled != previous.hdr_enabled
+            || window.display_id != previous.display_id
     }
 
     fn recreate(&mut self, context: &VulkanContext, window: &WindowState) {
@@ -133,7 +140,7 @@ impl Swapchain {
             (handle, format, present_mode)
         };
         let (handle, format, present_mode) = if window.hdr_enabled {
-            crate::run_on_main_thread_sync(create).expect("Failed to create the HDR swapchain on the main thread")
+            context.proxy.run_sync(create)
         } else {
             create()
         };

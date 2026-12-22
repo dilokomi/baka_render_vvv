@@ -1,6 +1,6 @@
 use super::super::{ColorFormatsId, VertexInputId};
 use super::ShaderStore;
-use crate::vulkan::Vertex;
+use crate::renderer::vulkan::Vertex;
 use ash::vk;
 
 impl ShaderStore {

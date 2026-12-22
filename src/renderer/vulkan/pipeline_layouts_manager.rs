@@ -19,7 +19,7 @@ impl DescriptorSetLayoutId {
             //TODO 等#![feature(const_default)]进正式版用::default()
             Self::Camera => &[vk::DescriptorSetLayoutBinding {
                 binding: 0,
-                descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_type: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
                 descriptor_count: 1,
                 stage_flags: vk::ShaderStageFlags::VERTEX,
                 p_immutable_samplers: std::ptr::null(),

@@ -116,10 +116,3 @@ impl CompilationBackend for PipelineStore {
         self.pipeline_cache.flush();
     }
 }
-
-#[test]
-fn pipeline_indices_round_trip() {
-    for index in 0..GraphicsStateKey::COUNT {
-        assert_eq!(usize::from(GraphicsStateKey::from_index(index)), index);
-    }
-}

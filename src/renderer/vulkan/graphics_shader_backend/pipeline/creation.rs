@@ -1,4 +1,4 @@
-use crate::vulkan::context::DeviceContext;
+use crate::renderer::vulkan::context::DeviceContext;
 use ash::vk::{self, GraphicsPipelineLibraryFlagsEXT as Parts};
 use std::sync::{Arc, OnceLock};
 use strum::{EnumCount, IntoEnumIterator};
@@ -7,7 +7,7 @@ use super::{
     ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineStore, VertexInputId, VertexShader, state,
 };
 
-use crate::vulkan::Vertex;
+use crate::renderer::vulkan::Vertex;
 
 impl VertexInputId {
     fn state(self) -> vk::PipelineVertexInputStateCreateInfo<'static> {

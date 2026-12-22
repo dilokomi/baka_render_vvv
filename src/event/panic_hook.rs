@@ -1,4 +1,4 @@
-use crate::{EVENT_LOOP_RUNNING, main_window, run_on_main_thread_sync};
+use super::{EVENT_LOOP_RUNNING, main_window, run_on_main_thread_sync};
 use sdl3::messagebox::{self, MessageBoxFlag};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,6 +17,7 @@ pub(super) fn install_panic_hook() {
             if is_main {
                 std::process::abort();
             }
+            //因为写了panic = "abort"所以这里必须阻塞,否则会直接退出进程.
             loop {
                 std::thread::park();
             }
