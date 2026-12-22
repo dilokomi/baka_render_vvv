@@ -45,6 +45,7 @@ pub(super) fn texture_formats() -> impl Iterator<Item = vk::Format> {
 fn candidates(image: &DynamicImage) -> TextureResult<&'static [vk::Format]> {
     let space = image.color_space();
     if space.transfer == CicpTransferCharacteristics::Smpte2084 {
+        //TODO: 等待上游支持
         return Err("PQ HDR to scRGB conversion is not supported".into());
     }
     let color = image.color();

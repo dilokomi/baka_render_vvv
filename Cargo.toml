@@ -14,7 +14,7 @@ bitflags = "2"
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 spin_sleep = "1"
 glam = "0"
-image = { version = "0", default-features = false, features = ["png"] }
+image = { version = "0",  features = [] }
 half = "2"
 strum = "0"
 strum_macros = "0"
