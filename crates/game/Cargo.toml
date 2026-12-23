@@ -1,0 +1,10 @@
+[package]
+name = "game"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+communication.workspace = true
+glam.workspace = true
+rand.workspace = true

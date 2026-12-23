@@ -1,0 +1,12 @@
+[package]
+name = "event"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+communication.workspace = true
+glam.workspace = true
+sdl3.workspace = true
+tracing.workspace = true

@@ -1,14 +1,10 @@
-mod communication;
-mod event;
-mod game;
 mod game_loop;
-mod renderer;
 
-use communication::{RenderControl, window_channel};
+use communication::{RenderControl, WindowState};
 use event::EventLoop;
 use game::InputProcessor;
 use std::{fs::File, thread};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::watch};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 fn init_logging() {
@@ -19,14 +15,24 @@ fn init_logging() {
     tracing_subscriber::registry().with(stdout_layer).with(file_layer).init();
 }
 
+fn publish_window(tx: &watch::Sender<WindowState>, latest: WindowState) {
+    tx.send_if_modified(|state| {
+        if *state == latest {
+            return false;
+        }
+        *state = latest;
+        true
+    });
+}
+
 #[tokio::main]
 async fn main() {
     init_logging();
     let runtime = Handle::current();
-    let mut events = EventLoop::new();
+    let mut events = EventLoop::init();
     let input = InputProcessor::default();
     let control = RenderControl::default();
-    let (window_tx, window_rx) = window_channel(events.window_state());
+    let (window_tx, window_rx) = watch::channel(events.window_state());
     let proxy = events.window_proxy();
     thread::scope(|scope| {
         let worker = thread::Builder::new()
@@ -37,7 +43,7 @@ async fn main() {
                 game_loop::run(window_rx, proxy, &input, &control);
             })
             .expect("Failed to start game thread");
-        events.run(&window_tx, &input, &control);
+        events.run(|state| publish_window(&window_tx, state), &input, &control);
         drop(window_tx);
         // 渲染线程释放 Surface 前仍可能同步调用主线程,此时只泵送 SDL 回调.
         while !worker.is_finished() {
@@ -46,4 +52,36 @@ async fn main() {
         }
         worker.join().expect("Game thread panicked");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_channel_only_notifies_on_change_and_keeps_latest_state() {
+        let initial = WindowState::default();
+        let (tx, mut rx) = watch::channel(initial);
+        publish_window(&tx, initial);
+        assert!(!rx.has_changed().unwrap());
+
+        let latest = WindowState {
+            width: 800,
+            height: 600,
+            ..initial
+        };
+        publish_window(
+            &tx,
+            WindowState {
+                minimized: true,
+                ..initial
+            },
+        );
+        publish_window(&tx, latest);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), latest);
+        assert!(!rx.has_changed().unwrap());
+        drop(tx);
+        assert!(rx.has_changed().is_err());
+    }
 }

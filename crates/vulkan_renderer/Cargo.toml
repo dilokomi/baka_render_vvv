@@ -1,0 +1,21 @@
+[package]
+name = "vulkan_renderer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+bitflags.workspace = true
+bytemuck.workspace = true
+communication.workspace = true
+glam.workspace = true
+half.workspace = true
+image.workspace = true
+redb.workspace = true
+spin_sleep.workspace = true
+strum.workspace = true
+strum_macros.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+vk-mem.workspace = true

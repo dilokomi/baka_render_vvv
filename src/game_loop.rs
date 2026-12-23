@@ -1,19 +1,24 @@
 //! 主线程通过 `watch<WindowState>` 发布窗口状态和退出请求.
 //!
-//! 访问 SDL 窗口时需通过 [`crate::communication::WindowProxy::run_sync`] 同步调用主线程.
+//! 访问 SDL 窗口时需通过 [`communication::WindowProxy::run_sync`] 同步调用主线程.
 //! 调用前须释放窗口快照的借用
 
-use crate::communication::{RenderControl, RenderScene, WindowProxy, WindowReceiver, WindowState};
-use crate::game::{FrameInput, Game, InputProcessor};
-use crate::renderer::Renderer;
+use communication::{RenderControl, RenderScene, WindowProxy, WindowState};
+use game::{FrameInput, Game, InputProcessor};
 use std::time::Instant;
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::watch};
+use vulkan_renderer::VulkanRenderer;
 
-pub(crate) fn run(mut windows: WindowReceiver, proxy: WindowProxy, processor: &InputProcessor, control: &RenderControl) {
+pub(crate) fn run(
+    mut windows: watch::Receiver<WindowState>,
+    proxy: WindowProxy,
+    processor: &InputProcessor,
+    control: &RenderControl,
+) {
     let Some((initial, _)) = next_window_state(&mut windows) else {
         return;
     };
-    let mut renderer = Renderer::new(&initial, proxy);
+    let mut renderer = VulkanRenderer::new(&initial, proxy);
     let mut game = Game::new(&mut renderer);
     let mut scene = RenderScene::default();
     let mut input = FrameInput::default();
@@ -42,7 +47,7 @@ pub(crate) fn run(mut windows: WindowReceiver, proxy: WindowProxy, processor: &I
 }
 
 /// 等待可渲染的窗口快照.收到退出请求或通道关闭时返回 `None`.
-fn next_window_state(rx: &mut WindowReceiver) -> Option<(WindowState, bool)> {
+fn next_window_state(rx: &mut watch::Receiver<WindowState>) -> Option<(WindowState, bool)> {
     let mut resumed = false;
     loop {
         let state = *rx.borrow_and_update();

@@ -1,25 +1,48 @@
-[package]
-name = "baka_render_vvv"
+[workspace]
+resolver = "3"
+members = ["crates/communication", "crates/event", "crates/game", "crates/vulkan_renderer"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+publish = false
+
+[package]
+name = "baka_render_vvv"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [dependencies]
+communication.workspace = true
+event.workspace = true
+game.workspace = true
+vulkan_renderer.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[workspace.dependencies]
+communication = { path = "crates/communication" }
+event = { path = "crates/event" }
+game = { path = "crates/game" }
+vulkan_renderer = { path = "crates/vulkan_renderer" }
 ash = "0"
 redb = "3"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 tracing = "0"
 tracing-subscriber = "0"
-sdl3 = { version = "0", features = ["ash","build-from-source-static"] }
+sdl3 = { version = "0", features = ["ash", "build-from-source-static"] }
 bitflags = "2"
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 spin_sleep = "1"
 glam = { version = "0", features = ["bytemuck"] }
 rand = "0"
-image = { version = "0",  features = [] }
+image = { version = "0", default-features = false, features = ["png"] }
 half = "2"
 strum = "0"
 strum_macros = "0"
 vk-mem = "0"
+
 [package.metadata.multivers.x86_64]
 cpus = [
     "x86-64",
@@ -32,5 +55,5 @@ panic = "abort"
 debug = "line-tables-only"
 [profile.release]
 panic = "abort"
-lto = true
+lto = "thin"
 strip = true
