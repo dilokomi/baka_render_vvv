@@ -98,10 +98,16 @@ fn range_size(capacity: u64, offset: u64, size: u64) -> u64 {
     size
 }
 
+enum UploadMode {
+    Direct,
+    // 首次写入时分配，移交给上传批次后恢复为 None。
+    Staging(Option<RawBuffer>),
+}
+
 /// 释放或覆盖前须等待 GPU 完成对相应资源的使用.
 pub(super) struct GpuBuffer {
     buffer: RawBuffer,
-    staging: Option<RawBuffer>,
+    upload: UploadMode,
 }
 
 impl GpuBuffer {
@@ -113,8 +119,35 @@ impl GpuBuffer {
             vk_mem::MemoryUsage::AutoPreferDevice,
             vk_mem::AllocationCreateFlags::HOST_ACCESS_ALLOW_TRANSFER_INSTEAD,
         )?;
-        Ok(Self { buffer, staging: None })
+        let upload = if buffer.mapped_data().is_null() {
+            UploadMode::Staging(None)
+        } else {
+            UploadMode::Direct
+        };
+        Ok(Self { buffer, upload })
     }
+
+    pub(super) fn non_coherent_direct(&self) -> bool {
+        if !matches!(self.upload, UploadMode::Direct) {
+            return false;
+        }
+        let allocator = self.buffer.device.allocator();
+        let ty = allocator.get_allocation_info(&self.buffer.allocation).memory_type as usize;
+        let flags = unsafe { allocator.get_memory_properties() }.memory_types[ty].property_flags;
+        !flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+    }
+
+    // 等待迁移 fence 后再失效，避免后续 CPU 写入共享原子时覆盖 GPU 复制的数据。
+    pub(super) fn invalidate_after_copy(&self) -> Result<(), vk::Result> {
+        if matches!(self.upload, UploadMode::Direct) {
+            self.buffer
+                .device
+                .allocator()
+                .invalidate_allocation(&self.buffer.allocation, 0, vk::WHOLE_SIZE)?;
+        }
+        Ok(())
+    }
+
     ///创建直接映射的 Buffer,可能是cpu only
     pub(super) fn new_direct_mapped(
         device: &Arc<DeviceContext>,
@@ -128,7 +161,10 @@ impl GpuBuffer {
             vk_mem::MemoryUsage::AutoPreferDevice,
             vk_mem::AllocationCreateFlags::empty(),
         )?;
-        Ok(Self { buffer, staging: None })
+        Ok(Self {
+            buffer,
+            upload: UploadMode::Direct,
+        })
     }
 
     pub(super) fn handle(&self) -> vk::Buffer {
@@ -146,14 +182,12 @@ impl GpuBuffer {
         if len == 0 {
             return Ok(());
         }
-        if self.buffer.mapped_data().is_null() {
-            if self.staging.is_none() {
-                self.staging = Some(RawBuffer::staging(&self.buffer.device, self.size())?);
-            }
-            // 使用 staging buffer 写入数据
-            return self.staging.as_mut().unwrap().write(offset, data);
-        }
-        self.buffer.write(offset, data)
+        let dst = match &mut self.upload {
+            UploadMode::Direct => &mut self.buffer,
+            UploadMode::Staging(Some(src)) => src,
+            UploadMode::Staging(slot @ None) => slot.insert(RawBuffer::staging(&self.buffer.device, self.buffer.size)?),
+        };
+        dst.write(offset, data)
     }
 
     /// 仅供直接映射的 Buffer 使用,不需要命令缓冲区.
@@ -162,7 +196,7 @@ impl GpuBuffer {
         if size == 0 {
             return Ok(());
         }
-        if self.buffer.mapped_data().is_null() {
+        if !matches!(self.upload, UploadMode::Direct) || self.buffer.mapped_data().is_null() {
             return Err(vk::Result::ERROR_MEMORY_MAP_FAILED);
         }
         self.buffer.flush(offset, size)
@@ -177,13 +211,15 @@ impl GpuBuffer {
         offset: u64,
         size: u64,
     ) -> Result<(), vk::Result> {
-        let Some(src) = &self.staging else {
-            return self.flush_direct(offset, size);
-        };
         let size = range_size(self.size(), offset, size);
         if size == 0 {
             return Ok(());
         }
+        let src = match &self.upload {
+            UploadMode::Direct => return self.flush_direct(offset, size),
+            UploadMode::Staging(Some(src)) => src,
+            UploadMode::Staging(None) => return Err(vk::Result::ERROR_MEMORY_MAP_FAILED),
+        };
         src.flush(offset, size)?;
         let cmd = command_buffer()?;
         let regions = [vk::BufferCopy2::default().src_offset(offset).dst_offset(offset).size(size)];
@@ -212,6 +248,9 @@ impl GpuBuffer {
 
 impl StagingResource for GpuBuffer {
     fn take_staging(&mut self) -> Option<RawBuffer> {
-        self.staging.take()
+        match &mut self.upload {
+            UploadMode::Direct => None,
+            UploadMode::Staging(slot) => slot.take(),
+        }
     }
 }

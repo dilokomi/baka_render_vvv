@@ -1,7 +1,7 @@
 use super::super::compilation::{CompilationBackend, StageRunner};
 use super::{FragmentShader, PipelineDescriptorSetId, ShaderStore, VertexShader};
 use std::ffi::CStr;
-use strum::{EnumCount, IntoEnumIterator};
+use strum::IntoEnumIterator;
 
 #[derive(Clone, Copy)]
 pub(super) enum ShaderEntry {
@@ -28,9 +28,8 @@ impl ShaderEntry {
 
 fn initial_shader_entries() -> impl Iterator<Item = (ShaderEntry, PipelineDescriptorSetId)> {
     VertexShader::iter()
-        .map(ShaderEntry::Vertex)
-        .chain(FragmentShader::iter().map(ShaderEntry::Fragment))
-        .flat_map(|shader_entry| PipelineDescriptorSetId::iter().map(move |layout| (shader_entry, layout)))
+        .map(|v| (ShaderEntry::Vertex(v), PipelineDescriptorSetId::Graphics))
+        .chain(FragmentShader::iter().map(|f| (ShaderEntry::Fragment(f), PipelineDescriptorSetId::Graphics)))
 }
 
 impl CompilationBackend for ShaderStore {
@@ -38,7 +37,7 @@ impl CompilationBackend for ShaderStore {
     type FlushPolicy = ();
 
     fn stages(&self) -> impl Iterator<Item = ((), usize)> + Clone + Send + 'static {
-        let count = (VertexShader::COUNT + FragmentShader::COUNT) * PipelineDescriptorSetId::COUNT;
+        let count = initial_shader_entries().count();
         std::iter::once(((), count))
     }
 

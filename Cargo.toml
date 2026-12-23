@@ -13,7 +13,8 @@ sdl3 = { version = "0", features = ["ash","build-from-source-static"] }
 bitflags = "2"
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 spin_sleep = "1"
-glam = "0"
+glam = { version = "0", features = ["bytemuck"] }
+rand = "0"
 image = { version = "0",  features = [] }
 half = "2"
 strum = "0"

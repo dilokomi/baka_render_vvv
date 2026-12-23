@@ -1,10 +1,13 @@
-use super::buffer::GpuBuffer;
 use super::context::{DeviceContext, VulkanContext};
+use super::image::GpuImage;
+use super::mesh::MeshPool;
 use super::uploader::Uploader;
+use crate::communication::graphics::GraphicsStateId;
 use crate::communication::{WindowProxy, WindowState};
 use ash::vk;
-use glam::{Mat4, camera::rh};
-use std::mem::offset_of;
+use glam::camera::rh;
+use strum::EnumCount;
+
 use std::sync::Arc;
 
 use tracing::info;
@@ -13,43 +16,10 @@ use super::frame::{FrameManager, FrameResources, MAX_FRAMES_IN_FLIGHT};
 use super::graphics_shader_backend::{ColorFormatsId, GraphicsShaderBackend, GraphicsStateKey};
 use super::pipeline_layouts_manager::{PipelineDescriptorSetId, descriptor_pool_requirements};
 use super::swapchain::{ImageIndex, Swapchain};
-use crate::communication::{MeshData, MeshHandle, RenderScene, Vertex};
-
-struct GpuMesh {
-    vertices: GpuBuffer,
-    indices: GpuBuffer,
-    index_count: u32,
-}
-impl Vertex {
-    pub(super) const BINDINGS: [vk::VertexInputBindingDescription; 1] = [vk::VertexInputBindingDescription {
-        binding: 0,
-        stride: std::mem::size_of::<Vertex>() as u32,
-        input_rate: vk::VertexInputRate::VERTEX,
-    }];
-    pub(super) const ATTRIBUTES: [vk::VertexInputAttributeDescription; 2] = [
-        vk::VertexInputAttributeDescription {
-            location: 0,
-            binding: 0,
-            format: vk::Format::R32G32_SFLOAT,
-            offset: offset_of!(Vertex, pos) as u32,
-        },
-        vk::VertexInputAttributeDescription {
-            location: 1,
-            binding: 0,
-            format: vk::Format::R32G32B32_SFLOAT,
-            offset: offset_of!(Vertex, color) as u32,
-        },
-    ];
-}
-
-#[repr(C)] //rust结构体不保证顺序
-#[derive(Clone, Copy)]
-struct UniformBufferObject {
-    model: Mat4,
-    view: Mat4,
-    proj: Mat4,
-    mvp: Mat4,
-}
+use crate::communication::{
+    RenderScene,
+    mesh::{MeshHandle, VertexData, VertexLayout},
+};
 
 // 持有渲染器的可变借用,确保在提交前不会再次获取图像或重建交换链.
 #[must_use = "Acquired images must be submitted and presented"]
@@ -76,20 +46,27 @@ impl Drop for CommandPool {
 }
 
 pub(crate) struct BakaRender {
-    uniform_stride: u64,
+    max_draw_indirect_count: u32,
     frames: FrameManager,
     shader_backend: GraphicsShaderBackend,
     swapchain: Swapchain,
 
     // 按声明顺序先回收上传批次,再销毁共享命令池.
     uploader: Uploader,
+    photo: GpuImage,
     _command_pool: CommandPool,
-    meshes: Vec<GpuMesh>,
+    pools: [MeshPool; VertexLayout::COUNT],
     descriptor_pool: vk::DescriptorPool,
     // 按声明顺序先销毁交换链,再由 context 释放 surface.
     context: VulkanContext,
 }
+const UV_TEXTURE: &str = "textures/IMG20261210124016.png";
+
 impl BakaRender {
+    pub(crate) fn texture_aspect(&self) -> f32 {
+        self.photo.aspect()
+    }
+
     pub(crate) fn new(window: &WindowState, proxy: WindowProxy) -> Self {
         let _span = tracing::info_span!("render init").entered();
 
@@ -123,36 +100,40 @@ impl BakaRender {
         .expect("Failed to allocate Vulkan Command Buffers")
         .try_into()
         .expect("Failed to convert the Vulkan Command Buffers to a fixed-size array");
-        let layouts = shader_backend.descriptor_set_layouts(PipelineDescriptorSetId::Mesh);
+        let mut uploader = Uploader::new(&context, command_pool.handle);
+        let mut photo =
+            GpuImage::from_file(vulkan_device, UV_TEXTURE).unwrap_or_else(|err| panic!("Failed to load {UV_TEXTURE}: {err}"));
+        let mut batch = uploader.begin();
+        batch.flush_image(&photo).expect("Failed to upload UV texture");
+        batch.release_staging(&mut photo);
+        batch.submit().expect("Failed to submit UV texture");
+        let layouts = shader_backend.descriptor_set_layouts(PipelineDescriptorSetId::Graphics);
         let frames = FrameManager::new(command_buffers.map(|command_buffer| {
-            FrameResources::new(
-                vulkan_device,
-                command_buffer,
-                descriptor_pool,
-                layouts,
-                std::mem::size_of::<UniformBufferObject>() as u64,
-            )
-            .expect("Failed to create frame resources")
+            FrameResources::new(vulkan_device, command_buffer, descriptor_pool, layouts, photo.descriptor())
+                .expect("Failed to create frame resources")
         }));
-        let uploader = Uploader::new(&context, command_pool.handle);
-        let limits = unsafe {
+
+        let mut properties = vk::PhysicalDeviceProperties2::default();
+        unsafe {
             context
                 .instance()
-                .get_physical_device_properties(context.vulkan_physical_device)
+                .get_physical_device_properties2(context.vulkan_physical_device, &mut properties);
         }
-        .limits;
-        let uniform_stride =
-            (size_of::<UniformBufferObject>() as u64).next_multiple_of(limits.min_uniform_buffer_offset_alignment);
+        let pools = std::array::from_fn(|i| {
+            let layout = <VertexLayout as strum::VariantArray>::VARIANTS[i];
+            MeshPool::new(vulkan_device, layout, 16, 16).expect("Failed to allocate geometry pool")
+        });
         info!("Vulkan initialized successfully with features: {:?}", context.render_features);
         BakaRender {
-            uniform_stride,
+            max_draw_indirect_count: properties.properties.limits.max_draw_indirect_count,
             frames,
             shader_backend,
             swapchain,
             context,
             uploader,
+            photo,
             _command_pool: command_pool,
-            meshes: Vec::new(),
+            pools,
             descriptor_pool,
         }
     }
@@ -191,34 +172,12 @@ impl BakaRender {
             );
         }
     }
-    pub(crate) fn upload_mesh(&mut self, data: MeshData<'_>) -> Result<MeshHandle, vk::Result> {
-        let index_count = data.indices.len().try_into().expect("Too many indices");
-        let device = &self.context.vulkan_device;
-        let mut vertices = GpuBuffer::new(
-            device,
-            std::mem::size_of_val(data.vertices) as u64,
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-        )?;
-        let mut indices = GpuBuffer::new(
-            device,
-            std::mem::size_of_val(data.indices) as u64,
-            vk::BufferUsageFlags::INDEX_BUFFER,
-        )?;
-        vertices.write(0, data.vertices)?;
-        indices.write(0, data.indices)?;
-        let mut batch = self.uploader.begin();
-        batch.flush(&vertices, 0, vk::WHOLE_SIZE)?;
-        batch.flush(&indices, 0, vk::WHOLE_SIZE)?;
-        batch.release_staging(&mut vertices);
-        batch.release_staging(&mut indices);
-        batch.submit()?;
-        let handle = MeshHandle(self.meshes.len());
-        self.meshes.push(GpuMesh {
-            vertices,
-            indices,
-            index_count,
-        });
-        Ok(handle)
+    pub(crate) fn upload_mesh<V: VertexData>(
+        &mut self,
+        vertices: V,
+        indices: &[u16],
+    ) -> Result<MeshHandle<V::Layout>, vk::Result> {
+        self.pools[V::LAYOUT as usize].upload(&mut self.uploader, self.frames.last_draw_fence(), vertices, indices)
     }
 
     fn create_descriptor_pool(vulkan_device: &ash::Device) -> vk::DescriptorPool {
@@ -233,11 +192,12 @@ impl BakaRender {
                 .expect("Failed to create a descriptor pool")
         }
     }
-    fn record_command_buffer(&mut self, image_index: ImageIndex, scene: &RenderScene) {
+    fn record_command_buffer(&mut self, image_index: ImageIndex, output: Option<GraphicsStateKey>) {
         let target = self.swapchain.image(image_index);
         let image = target.image;
         let device = &self.context.vulkan_device;
-        let command_buffer = self.frames.current().command_buffer;
+        let frame = self.frames.current();
+        let command_buffer = frame.command_buffer;
         unsafe {
             device
                 .begin_command_buffer(
@@ -257,6 +217,22 @@ impl BakaRender {
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
         );
 
+        // scRGB 的场景附件就是交换链
+        let scene_view = if let Some(scene) = &frame.scene_color {
+            self.transition_image_layout(
+                scene.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags2::NONE,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::NONE,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            );
+            scene.view
+        } else {
+            target.view
+        };
+
         const CLEAR_VALUE: vk::ClearValue = vk::ClearValue {
             color: vk::ClearColorValue {
                 float32: [0.0, 0.0, 0.0, 1.0],
@@ -264,7 +240,7 @@ impl BakaRender {
         };
 
         let attachment_infos = [vk::RenderingAttachmentInfo::default()
-            .image_view(target.view)
+            .image_view(scene_view)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
@@ -280,9 +256,6 @@ impl BakaRender {
         unsafe {
             device.cmd_begin_rendering(command_buffer, &rendering_info);
 
-            let color_formats = ColorFormatsId::from_swapchain_format(self.swapchain.format.format);
-            let key = GraphicsStateKey::main(color_formats);
-            self.shader_backend.bind_graphics_state(command_buffer, key);
             device.cmd_set_viewport_with_count(
                 command_buffer,
                 &[vk::Viewport::default()
@@ -293,17 +266,6 @@ impl BakaRender {
                     .min_depth(0.0)
                     .max_depth(1.0)],
             );
-            // device.cmd_set_viewport(
-            //     command_buffer,
-            //     0,
-            //     &[vk::Viewport::default()
-            //         .x(0.0)
-            //         .y(0.0)
-            //         .width(self.swapchain.extent.width as f32)
-            //         .height(self.swapchain.extent.height as f32)
-            //         .min_depth(0.0)
-            //         .max_depth(1.0)],
-            // );
             device.cmd_set_scissor_with_count(command_buffer, &[render_area]);
             device.cmd_set_primitive_topology(command_buffer, vk::PrimitiveTopology::TRIANGLE_LIST); // 每3个顶点组成三角形,不复用
             device.cmd_set_primitive_restart_enable(command_buffer, false); //复用顶点的格式需要这个
@@ -312,25 +274,71 @@ impl BakaRender {
             device.cmd_set_front_face(command_buffer, vk::FrontFace::COUNTER_CLOCKWISE); //逆时针为正面
             // device.cmd_set_depth_bias_enable(command_buffer, false);//深度偏移,解决Z-fighting
 
-            let layout = self.shader_backend.pipeline_layout(key.descriptor_set_layouts);
-            for (i, object) in scene.objects.iter().enumerate() {
-                let mesh = &self.meshes[object.mesh.0];
-                let offset = (self.uniform_stride * i as u64)
-                    .try_into()
-                    .expect("Dynamic offset exceeds u32");
-                device.cmd_bind_vertex_buffers(command_buffer, 0, &[mesh.vertices.handle()], &[0]);
-                device.cmd_bind_index_buffer(command_buffer, mesh.indices.handle(), 0, vk::IndexType::UINT16);
-                device.cmd_bind_descriptor_sets(
-                    command_buffer,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    layout,
-                    0,
-                    &self.frames.current().descriptor_sets,
-                    &[offset],
-                );
-                device.cmd_draw_indexed(command_buffer, mesh.index_count, 1, 0, 0, 0);
+            let layout = self.shader_backend.pipeline_layout(PipelineDescriptorSetId::Graphics);
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                layout,
+                0,
+                &[frame.camera_set, frame.objects_set, frame.texture_set],
+                &[],
+            );
+            let stride = size_of::<vk::DrawIndexedIndirectCommand>() as u32;
+            let mut bound_layout = None;
+            for (i, (state, layout)) in GraphicsStateId::SCENES.into_iter().enumerate() {
+                let group = &frame.ranges[i];
+                if group.count == 0 {
+                    continue;
+                }
+                self.shader_backend
+                    .bind_graphics_state(command_buffer, GraphicsStateKey::scene(state));
+                if bound_layout != Some(layout) {
+                    self.pools[layout as usize].bind(device, command_buffer);
+                    bound_layout = Some(layout);
+                }
+                let mut first = 0;
+                while first < group.count {
+                    let count = (group.count - first).min(self.max_draw_indirect_count);
+                    device.cmd_draw_indexed_indirect(
+                        command_buffer,
+                        frame.indirect.handle(),
+                        group.offset + u64::from(first) * u64::from(stride),
+                        count,
+                        stride,
+                    );
+                    first += count;
+                }
             }
             device.cmd_end_rendering(command_buffer);
+        }
+        if let Some(key) = output {
+            let scene = frame.scene_color.as_ref().expect("SDR output requires a scene attachment");
+            self.transition_image_layout(
+                scene.image,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags2::SHADER_SAMPLED_READ,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags2::FRAGMENT_SHADER,
+            );
+            let attachments = [vk::RenderingAttachmentInfo::default()
+                .image_view(target.view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            let output_info = vk::RenderingInfo::default()
+                .render_area(render_area)
+                .layer_count(1)
+                .color_attachments(&attachments);
+            unsafe {
+                device.cmd_begin_rendering(command_buffer, &output_info);
+                self.shader_backend.bind_graphics_state(command_buffer, key);
+                device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::NONE);
+                // 两个阶段共用 PipelineLayout，Set 2 保持绑定。
+                device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                device.cmd_end_rendering(command_buffer);
+            }
         }
         //再把格式换回去用于呈现
         self.transition_image_layout(
@@ -348,10 +356,12 @@ impl BakaRender {
                 .expect("Failed to end the command buffer")
         };
     }
-    fn update_uniform_buffer(&mut self, scene: &RenderScene) {
-        if scene.objects.is_empty() {
-            return;
+    fn prepare_frame(&mut self, scene: &RenderScene) -> Option<GraphicsStateKey> {
+        let mut batch = self.uploader.begin();
+        for pool in &mut self.pools {
+            pool.flush(&mut batch).expect("Failed to flush geometry");
         }
+        batch.submit().expect("Failed to submit geometry");
         let camera = &scene.camera;
         let view = camera.view;
         let extent = self.swapchain.extent;
@@ -362,28 +372,12 @@ impl BakaRender {
             camera.near,
             camera.far,
         );
-        let frame = self.frames.current_mut();
-        frame.reserve_uniforms(
-            self.uniform_stride * scene.objects.len() as u64,
-            size_of::<UniformBufferObject>() as u64,
-        );
-        for (i, object) in scene.objects.iter().enumerate() {
-            let model = object.transform;
-            let uniform = UniformBufferObject {
-                model,
-                view,
-                proj,
-                mvp: proj * view * model,
-            };
-            frame
-                .camera
-                .write(self.uniform_stride * i as u64, &[uniform])
-                .expect("Failed to update object buffer");
-        }
-        frame
-            .camera
-            .flush_direct(0, vk::WHOLE_SIZE)
-            .expect("Failed to flush object buffer");
+        let output = GraphicsStateKey::output(ColorFormatsId::from_swapchain_format(self.swapchain.format.format));
+        self.frames
+            .current_mut()
+            .prepare(scene, &self.pools, proj * view, output.map(|_| extent))
+            .expect("Failed to prepare frame");
+        output
     }
 
     /// 在获取下一张交换链图像前切换后端,返回是否实际切换.
@@ -425,8 +419,8 @@ impl BakaRender {
     }
 
     fn draw_frame(&mut self, image_index: ImageIndex, scene: &RenderScene) {
-        self.update_uniform_buffer(scene);
-        self.record_command_buffer(image_index, scene);
+        let output = self.prepare_frame(scene);
+        self.record_command_buffer(image_index, output);
         let frame = self.frames.current();
         let command_buffer = frame.command_buffer;
         let render_finished_semaphore = self.swapchain.image(image_index).render_finished;

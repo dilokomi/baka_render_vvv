@@ -89,7 +89,23 @@ impl DeviceContext {
             if self.texture_limits.contains_key(&format) {
                 continue;
             }
+            // 先检查 optimal tiling 的采样和上传能力，再查询具体用法对应的尺寸限制。
+            let mut features = vk::FormatProperties3::default();
+            let mut properties = vk::FormatProperties2::default().push_next(&mut features);
+            unsafe {
+                self.instance()
+                    .get_physical_device_format_properties2(physical, format, &mut properties)
+            };
+            let supported = features.optimal_tiling_features;
             let query = |method: UploadMethod| {
+                let transfer = match method {
+                    UploadMethod::Staging => vk::FormatFeatureFlags2::TRANSFER_DST,
+                    UploadMethod::Host => vk::FormatFeatureFlags2::HOST_IMAGE_TRANSFER_EXT,
+                };
+                let sampling = vk::FormatFeatureFlags2::SAMPLED_IMAGE | vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR;
+                if !supported.contains(sampling | transfer) {
+                    return Ok(None);
+                }
                 let info = vk::PhysicalDeviceImageFormatInfo2::default()
                     .format(format)
                     .ty(vk::ImageType::TYPE_2D)
@@ -324,6 +340,11 @@ impl VulkanContext {
                     unsafe {
                         vulkan_instance.get_physical_device_features2(*device, &mut supported_features);
                     }
+                    if supported_features.features.multi_draw_indirect != vk::TRUE
+                        || supported_features.features.draw_indirect_first_instance != vk::TRUE
+                    {
+                        return None;
+                    }
                     // if supported_features_1_1.shader_draw_parameters != vk::TRUE{
                     //     panic!("Shader draw parameters are not supported by the physical device");
                     // }
@@ -474,6 +495,11 @@ impl VulkanContext {
             .synchronization2(true);
 
         let mut enabled_features = vk::PhysicalDeviceFeatures2::default()
+            .features(
+                vk::PhysicalDeviceFeatures::default()
+                    .multi_draw_indirect(true)
+                    .draw_indirect_first_instance(true),
+            )
             .push_next(&mut enabled_features_1_1)
             .push_next(&mut enabled_features_1_2)
             .push_next(&mut enabled_features_1_3);

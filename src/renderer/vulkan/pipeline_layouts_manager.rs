@@ -1,16 +1,33 @@
 use super::context::DeviceContext;
+use crate::communication::object::ObjectType;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use ash::vk;
-use strum::{EnumCount, IntoEnumIterator};
+use strum::{EnumCount, IntoEnumIterator, VariantArray};
 use strum_macros::{EnumCount, EnumIter, VariantArray};
+
+// Set 2 与 scene.slang、output.slang 中的绑定一致。
+pub(super) const PHOTO_BINDING: u32 = 0;
+pub(super) const SCENE_COLOR_BINDING: u32 = 1;
 
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, EnumIter)]
 enum DescriptorSetLayoutId {
     Camera,
+    Objects,
+    Texture,
 }
+
+static OBJECT_BINDINGS: LazyLock<[vk::DescriptorSetLayoutBinding<'static>; ObjectType::COUNT]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(ObjectType::VARIANTS[i].binding())
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX)
+    })
+});
 
 impl DescriptorSetLayoutId {
     fn bindings(self) -> &'static [vk::DescriptorSetLayoutBinding<'static>] {
@@ -19,12 +36,31 @@ impl DescriptorSetLayoutId {
             //TODO 等#![feature(const_default)]进正式版用::default()
             Self::Camera => &[vk::DescriptorSetLayoutBinding {
                 binding: 0,
-                descriptor_type: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+                descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
                 descriptor_count: 1,
                 stage_flags: vk::ShaderStageFlags::VERTEX,
                 p_immutable_samplers: std::ptr::null(),
                 _marker: std::marker::PhantomData,
             }],
+            Self::Objects => OBJECT_BINDINGS.as_slice(),
+            Self::Texture => &[
+                vk::DescriptorSetLayoutBinding {
+                    binding: PHOTO_BINDING,
+                    descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    descriptor_count: 1,
+                    stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                    p_immutable_samplers: std::ptr::null(),
+                    _marker: std::marker::PhantomData,
+                },
+                vk::DescriptorSetLayoutBinding {
+                    binding: SCENE_COLOR_BINDING,
+                    descriptor_type: vk::DescriptorType::SAMPLED_IMAGE,
+                    descriptor_count: 1,
+                    stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                    p_immutable_samplers: std::ptr::null(),
+                    _marker: std::marker::PhantomData,
+                },
+            ],
         }
     }
 }
@@ -32,7 +68,7 @@ impl DescriptorSetLayoutId {
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, EnumIter, VariantArray)]
 pub(super) enum PipelineDescriptorSetId {
-    Mesh,
+    Graphics,
 }
 
 impl PipelineDescriptorSetId {
@@ -54,16 +90,17 @@ impl PipelineDescriptorSetId {
 
     fn layout_ids(self) -> &'static [DescriptorSetLayoutId] {
         match self {
-            Self::Mesh => &[DescriptorSetLayoutId::Camera],
+            Self::Graphics => &[
+                DescriptorSetLayoutId::Camera,
+                DescriptorSetLayoutId::Objects,
+                DescriptorSetLayoutId::Texture,
+            ],
         }
     }
 }
 
 pub(super) fn descriptor_pool_requirements(frame_count: u32) -> (u32, Vec<vk::DescriptorPoolSize>) {
-    pool_requirements_for_layouts(
-        frame_count,
-        PipelineDescriptorSetId::iter().flat_map(|id| id.layout_ids().iter().copied()),
-    )
+    pool_requirements_for_layouts(frame_count, DescriptorSetLayoutId::iter())
 }
 
 fn pool_requirements_for_layouts(

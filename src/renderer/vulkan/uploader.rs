@@ -106,21 +106,62 @@ impl UploadBatch<'_> {
         }
     }
 
+    pub(super) fn copy_buffer(
+        &mut self,
+        src: &GpuBuffer,
+        dst: &GpuBuffer,
+        regions: &[vk::BufferCopy2<'_>],
+    ) -> Result<(), vk::Result> {
+        let cmd = self.command_buffer()?;
+        let copy = vk::CopyBufferInfo2::default()
+            .src_buffer(src.handle())
+            .dst_buffer(dst.handle())
+            .regions(regions);
+        unsafe { self.uploader.device.cmd_copy_buffer2(cmd, &copy) };
+        Ok(())
+    }
+
+    /// 迁移复用批次自身的 fence，普通上传仍通过 submit 异步回收。
+    pub(super) fn submit_and_wait(self) -> Result<(), vk::Result> {
+        let Some(upload) = self.upload else { return Ok(()) };
+        let cmd = upload.cmd;
+        let barriers = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_INPUT | vk::PipelineStageFlags2::COPY | vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(
+                vk::AccessFlags2::VERTEX_ATTRIBUTE_READ
+                    | vk::AccessFlags2::INDEX_READ
+                    | vk::AccessFlags2::TRANSFER_READ
+                    | vk::AccessFlags2::HOST_READ,
+            )];
+        let dependency = vk::DependencyInfo::default().memory_barriers(&barriers);
+        unsafe { self.uploader.device.cmd_pipeline_barrier2(cmd, &dependency) };
+        self.uploader.submit_recording(&upload)?;
+        unsafe { self.uploader.device.wait_for_fences(&[upload.fence], true, u64::MAX) }
+    }
+
     /// 提交成功后由 Uploader 持有整个批次.取消录制或提交失败时直接析构.
     pub(super) fn submit(self) -> Result<(), vk::Result> {
         let Some(upload) = self.upload else {
             return Ok(());
         };
-        let uploader = self.uploader;
+        self.uploader.submit_recording(&upload)?;
+        self.uploader.pending.push(upload);
+        Ok(())
+    }
+}
+
+impl Uploader {
+    fn submit_recording(&mut self, upload: &PendingUpload) -> Result<(), vk::Result> {
         // 提交成功后入队不能再触发内存分配.
-        uploader.pending.reserve(1);
+        self.pending.reserve(1);
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(upload.cmd)];
         let submits = [vk::SubmitInfo2::default().command_buffer_infos(&commands)];
         unsafe {
-            uploader.device.end_command_buffer(upload.cmd)?;
-            uploader.device.queue_submit2(uploader.queue, &submits, upload.fence)?;
+            self.device.end_command_buffer(upload.cmd)?;
+            self.device.queue_submit2(self.queue, &submits, upload.fence)?;
         }
-        uploader.pending.push(upload);
         Ok(())
     }
 }

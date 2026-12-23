@@ -7,11 +7,9 @@ pub(super) struct Camera {
 
 impl Default for Camera {
     fn default() -> Self {
-        // 从 (1, 1, 1) 看向原点.
         Self {
-            position: Vec3::ONE,
-            view_rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_4)
-                * Quat::from_rotation_x((-Vec3::ONE.normalize().y).asin()),
+            position: Vec3::Z * 5.0,
+            view_rotation: Quat::IDENTITY,
         }
     }
 }

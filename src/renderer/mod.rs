@@ -1,7 +1,10 @@
 mod frame_pacer;
 mod vulkan;
 
-use crate::communication::{MeshData, MeshHandle, RenderScene, WindowProxy, WindowState};
+use crate::communication::{
+    RenderScene, WindowProxy, WindowState,
+    mesh::{MeshHandle, VertexData},
+};
 
 use frame_pacer::FramePacer;
 
@@ -27,10 +30,12 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn create_mesh(&mut self, data: MeshData<'_>) -> MeshHandle {
-        assert!(!data.vertices.is_empty() && !data.indices.is_empty());
-        assert!(data.indices.iter().all(|&index| usize::from(index) < data.vertices.len()));
-        self.backend.upload_mesh(data).expect("Failed to upload mesh")
+    pub(crate) fn create_mesh<V: VertexData>(&mut self, vertices: V, indices: &[u16]) -> MeshHandle<V::Layout> {
+        self.backend.upload_mesh(vertices, indices).expect("Failed to upload mesh")
+    }
+
+    pub(crate) fn texture_aspect(&self) -> f32 {
+        self.backend.texture_aspect()
     }
 
     pub(crate) fn reset_timing(&mut self) {

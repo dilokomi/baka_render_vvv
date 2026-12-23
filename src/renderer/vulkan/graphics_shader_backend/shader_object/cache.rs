@@ -48,10 +48,7 @@ impl ShaderObjectCache {
     }
 
     pub(super) fn key(&self, shader_entry: ShaderEntry, layout: PipelineDescriptorSetId) -> Key {
-        let name = match shader_entry {
-            ShaderEntry::Vertex(v) => v.into(),
-            ShaderEntry::Fragment(f) => f.into(),
-        };
+        let name = shader_entry.name().to_str().expect("Shader entry must be UTF-8");
         (shader_entry.stages().0.as_raw(), name, self.layout_hashes[layout as usize])
     }
 

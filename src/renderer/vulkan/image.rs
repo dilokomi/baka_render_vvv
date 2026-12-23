@@ -120,6 +120,7 @@ pub(super) struct GpuImage {
     handle: vk::Image,
     allocation: vk_mem::Allocation,
     view: vk::ImageView,
+    sampler: vk::Sampler,
     extent: vk::Extent3D,
     plan: TexturePlan,
     staging: Option<RawBuffer>,
@@ -158,6 +159,7 @@ impl GpuImage {
             handle,
             allocation,
             view: vk::ImageView::null(),
+            sampler: vk::Sampler::null(),
             extent,
             plan,
             staging: None,
@@ -169,6 +171,13 @@ impl GpuImage {
             .components(plan.components())
             .subresource_range(Self::range());
         texture.view = unsafe { device.create_image_view(&view_info, None)? };
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .min_filter(vk::Filter::LINEAR)
+            .mag_filter(vk::Filter::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        texture.sampler = unsafe { device.create_sampler(&sampler_info, None)? };
         texture.upload(&image)?;
         Ok(texture)
     }
@@ -180,8 +189,15 @@ impl GpuImage {
             .layer_count(1)
     }
 
-    pub(super) fn view(&self) -> vk::ImageView {
-        self.view
+    pub(super) fn descriptor(&self) -> vk::DescriptorImageInfo {
+        vk::DescriptorImageInfo::default()
+            .sampler(self.sampler)
+            .image_view(self.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+    }
+
+    pub(super) fn aspect(&self) -> f32 {
+        self.extent.width as f32 / self.extent.height as f32
     }
 
     /// 整张替换.直接上传前须等待 GPU 对图像的访问结束,
@@ -301,6 +317,7 @@ impl StagingResource for GpuImage {
 impl Drop for GpuImage {
     fn drop(&mut self) {
         unsafe {
+            self.device.destroy_sampler(self.sampler, None);
             self.device.destroy_image_view(self.view, None);
             self.device.allocator().destroy_image(self.handle, &mut self.allocation);
         }

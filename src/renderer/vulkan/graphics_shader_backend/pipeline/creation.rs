@@ -7,15 +7,12 @@ use super::{
     ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineStore, VertexInputId, VertexShader, state,
 };
 
-use crate::renderer::vulkan::Vertex;
-
 impl VertexInputId {
     fn state(self) -> vk::PipelineVertexInputStateCreateInfo<'static> {
-        match self {
-            Self::Mesh => vk::PipelineVertexInputStateCreateInfo::default()
-                .vertex_binding_descriptions(&Vertex::BINDINGS)
-                .vertex_attribute_descriptions(&Vertex::ATTRIBUTES),
-        }
+        let input = self.input();
+        vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&input.bindings)
+            .vertex_attribute_descriptions(&input.attributes)
     }
 }
 
@@ -31,22 +28,16 @@ impl LibraryKey {
     pub(super) fn all() -> impl Iterator<Item = Self> {
         VertexInputId::iter()
             .map(Self::VertexInput)
-            .chain(
-                VertexShader::iter()
-                    .flat_map(|shader| PipelineDescriptorSetId::iter().map(move |layout| Self::PreRasterization(shader, layout))),
-            )
-            .chain(
-                FragmentShader::iter()
-                    .flat_map(|shader| PipelineDescriptorSetId::iter().map(move |layout| Self::FragmentShader(shader, layout))),
-            )
+            .chain(VertexShader::iter().map(|shader| Self::PreRasterization(shader, PipelineDescriptorSetId::Graphics)))
+            .chain(FragmentShader::iter().map(|shader| Self::FragmentShader(shader, PipelineDescriptorSetId::Graphics)))
             .chain(ColorFormatsId::iter().map(Self::FragmentOutput))
     }
 
     fn for_pipeline(key: GraphicsStateKey) -> [Self; 4] {
         [
-            Self::VertexInput(key.vertex_input),
-            Self::PreRasterization(key.vertex, key.descriptor_set_layouts),
-            Self::FragmentShader(key.fragment, key.descriptor_set_layouts),
+            Self::VertexInput(key.input_id()),
+            Self::PreRasterization(key.state.vertex(), PipelineDescriptorSetId::Graphics),
+            Self::FragmentShader(key.state.fragment(), PipelineDescriptorSetId::Graphics),
             Self::FragmentOutput(key.color_formats),
         ]
     }
@@ -73,7 +64,7 @@ impl PipelineLibraries {
 
     fn slot(&self, key: LibraryKey) -> &OnceLock<vk::Pipeline> {
         match key {
-            LibraryKey::VertexInput(id) => &self.vertex_input[id as usize],
+            LibraryKey::VertexInput(id) => &self.vertex_input[id.index()],
             LibraryKey::PreRasterization(shader, layout) => &self.pre_rasterization[shader as usize][layout as usize],
             LibraryKey::FragmentShader(shader, layout) => &self.fragment_shader[shader as usize][layout as usize],
             LibraryKey::FragmentOutput(id) => &self.fragment_output[id as usize],
@@ -115,7 +106,10 @@ impl PipelineStore {
         let mut link = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
         let info = vk::GraphicsPipelineCreateInfo::default()
             .flags(flags)
-            .layout(self.pipeline_layouts_manager.pipeline_layout(key.descriptor_set_layouts))
+            .layout(
+                self.pipeline_layouts_manager
+                    .pipeline_layout(PipelineDescriptorSetId::Graphics),
+            )
             .push_next(&mut link);
         self.create_pipeline(info)
     }
@@ -124,10 +118,18 @@ impl PipelineStore {
         let _span = tracing::info_span!("create_pipeline").entered();
 
         let shader_stages = [
-            state::shader_stage(self.shader_module, vk::ShaderStageFlags::VERTEX, key.vertex.entry_point()),
-            state::shader_stage(self.shader_module, vk::ShaderStageFlags::FRAGMENT, key.fragment.entry_point()),
+            state::shader_stage(
+                self.shader_module,
+                vk::ShaderStageFlags::VERTEX,
+                key.state.vertex().entry_point(),
+            ),
+            state::shader_stage(
+                self.shader_module,
+                vk::ShaderStageFlags::FRAGMENT,
+                key.state.fragment().entry_point(),
+            ),
         ];
-        let vertex_input_info = key.vertex_input.state();
+        let vertex_input_info = key.input_id().state();
         let input_assembly_info = state::input_assembly();
         let viewport_state_info = vk::PipelineViewportStateCreateInfo::default();
         let rasterizer_info = state::rasterization();
@@ -146,7 +148,10 @@ impl PipelineStore {
             .multisample_state(&multisampling_info)
             .color_blend_state(&color_blend_info)
             .dynamic_state(&dynamic_state_info)
-            .layout(self.pipeline_layouts_manager.pipeline_layout(key.descriptor_set_layouts))
+            .layout(
+                self.pipeline_layouts_manager
+                    .pipeline_layout(PipelineDescriptorSetId::Graphics),
+            )
             .push_next(&mut pipeline_rendering_create_info);
 
         self.create_pipeline(pipeline_info)

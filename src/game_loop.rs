@@ -4,7 +4,7 @@
 //! 调用前须释放窗口快照的借用
 
 use crate::communication::{RenderControl, RenderScene, WindowProxy, WindowReceiver, WindowState};
-use crate::game::{self, FrameInput, Game, InputProcessor};
+use crate::game::{FrameInput, Game, InputProcessor};
 use crate::renderer::Renderer;
 use std::time::Instant;
 use tokio::runtime::Handle;
@@ -14,7 +14,7 @@ pub(crate) fn run(mut windows: WindowReceiver, proxy: WindowProxy, processor: &I
         return;
     };
     let mut renderer = Renderer::new(&initial, proxy);
-    let mut game = Game::new(renderer.create_mesh(game::QUAD));
+    let mut game = Game::new(&mut renderer);
     let mut scene = RenderScene::default();
     let mut input = FrameInput::default();
     let start = Instant::now();

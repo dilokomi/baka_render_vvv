@@ -4,30 +4,31 @@ mod input;
 pub(crate) use input::{FrameInput, InputProcessor};
 mod scene;
 
-use crate::communication::{MeshHandle, RenderCamera, RenderObject, RenderScene};
+use crate::{
+    communication::{RenderCamera, RenderScene},
+    renderer::Renderer,
+};
 use camera::Camera;
-use glam::Mat4;
-pub(crate) use scene::QUAD;
 use std::time::Duration;
 
 pub(crate) struct Game {
     camera: Camera,
-    quad: MeshHandle,
-    rotation: Mat4,
+    //
+    quads: Vec<scene::Quad>,
+    elapsed: Duration,
 }
-
 impl Game {
-    pub(crate) fn new(quad: MeshHandle) -> Self {
+    pub(crate) fn new(renderer: &mut Renderer) -> Self {
         Self {
             camera: Camera::default(),
-            quad,
-            rotation: Mat4::IDENTITY,
+            quads: scene::grid(renderer),
+            elapsed: Duration::ZERO,
         }
     }
 
     pub(crate) fn update(&mut self, input: &FrameInput, elapsed: Duration) {
         controller::update(&mut self.camera, input);
-        self.rotation = scene::quad_rotation(elapsed);
+        self.elapsed = elapsed;
     }
 
     pub(crate) fn extract_render_scene(&self, scene: &mut RenderScene) {
@@ -35,12 +36,11 @@ impl Game {
             view: self.camera.view_matrix(),
             fov_y: 45f32.to_radians(),
             near: 0.1,
-            far: 10.0,
+            far: 100.0,
         };
-        scene.objects.clear();
-        scene.objects.push(RenderObject {
-            mesh: self.quad,
-            transform: self.rotation,
-        });
+        scene.clear();
+        for (i, quad) in self.quads.iter().enumerate() {
+            quad.draw(scene, scene::transform(i, self.elapsed));
+        }
     }
 }

@@ -6,9 +6,9 @@ mod shader_object;
 use super::pipeline_layouts_manager::{PipelineDescriptorSetId, PipelineLayoutsManager};
 use crate::renderer::vulkan::context::{DeviceContext, RenderFeatures, VulkanContext};
 use ash::vk;
-use std::ffi::CStr;
+
 use std::sync::Arc;
-use strum_macros::{EnumCount, EnumIter, IntoStaticStr, VariantArray};
+use strum_macros::{EnumCount, EnumIter, VariantArray};
 
 use compilation::CompilationDispatcher;
 use pipeline::PipelineStore;
@@ -18,41 +18,30 @@ use shader_object::ShaderStore;
 /// 内嵌的 SPIR-V shader
 const SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv"));
 
-#[repr(usize)]
-#[derive(Clone, Copy, EnumCount, EnumIter, VariantArray)]
-pub(super) enum VertexInputId {
-    Mesh,
-}
+use crate::communication::{
+    graphics::{FragmentShader, GraphicsState, GraphicsStateId, OutputSrgb, OutputUnorm, VertexShader},
+    mesh::VertexLayout,
+};
 
-// 枚举成员与 Slang 入口同名,编译期生成以 NUL 结尾的静态 C 字符串.
-macro_rules! shader_entries {
-    ($name:ident { $($entry:ident),+ $(,)? }) => {
-        #[allow(non_camel_case_types)]
-        #[repr(usize)]
-        #[derive(Clone, Copy, EnumCount, EnumIter, VariantArray, IntoStaticStr)]
-        pub(super) enum $name { $($entry),+ }
-
-        impl $name {
-            const fn entry_point(self) -> &'static CStr {
-                match self {
-                    $(Self::$entry => const {
-                        match CStr::from_bytes_with_nul(concat!(stringify!($entry), "\0").as_bytes()) {
-                            Ok(name) => name,
-                            Err(_) => panic!("Invalid shader entry point"),
-                        }
-                    }),+
-                }
-            }
+#[derive(Clone, Copy)]
+struct VertexInputId(Option<VertexLayout>);
+impl VertexInputId {
+    const COUNT: usize = <VertexLayout as strum::EnumCount>::COUNT + 1;
+    fn iter() -> impl Iterator<Item = Self> {
+        use strum::IntoEnumIterator;
+        VertexLayout::iter().map(Some).chain(std::iter::once(None)).map(Self)
+    }
+    fn index(self) -> usize {
+        self.0.map_or(Self::COUNT - 1, |layout| layout as usize)
+    }
+    fn input(self) -> &'static super::vertex_input::VertexInput {
+        static EMPTY: std::sync::LazyLock<super::vertex_input::VertexInput> = std::sync::LazyLock::new(Default::default);
+        match self.0 {
+            Some(layout) => layout.input(),
+            None => &EMPTY,
         }
-    };
+    }
 }
-
-shader_entries!(VertexShader { vertMain });
-shader_entries!(FragmentShader {
-    fragMain,
-    fragMainSRGB,
-    fragMainSRGBUnorm
-});
 
 #[repr(usize)]
 #[derive(Clone, Copy, EnumCount, EnumIter, VariantArray)]
@@ -87,26 +76,31 @@ impl ColorFormatsId {
 }
 #[derive(Clone, Copy)]
 pub(super) struct GraphicsStateKey {
-    pub(super) vertex_input: VertexInputId,
-    pub(super) vertex: VertexShader,
-    pub(super) fragment: FragmentShader,
-    pub(super) descriptor_set_layouts: PipelineDescriptorSetId,
-    pub(super) color_formats: ColorFormatsId,
+    state: GraphicsStateId,
+    color_formats: ColorFormatsId,
 }
 
 impl GraphicsStateKey {
-    pub(super) fn main(color_formats: ColorFormatsId) -> Self {
+    fn input_id(self) -> VertexInputId {
+        VertexInputId(self.state.layout())
+    }
+
+    pub(super) fn scene(state: GraphicsStateId) -> Self {
+        debug_assert!(state.layout().is_some());
         Self {
-            vertex_input: VertexInputId::Mesh,
-            vertex: VertexShader::vertMain,
-            fragment: match color_formats {
-                ColorFormatsId::Rgba16Float => FragmentShader::fragMain,
-                ColorFormatsId::Bgra8Srgb | ColorFormatsId::Rgba8Srgb => FragmentShader::fragMainSRGB,
-                ColorFormatsId::Bgra8Unorm | ColorFormatsId::Rgba8Unorm => FragmentShader::fragMainSRGBUnorm,
-            },
-            descriptor_set_layouts: PipelineDescriptorSetId::Mesh,
-            color_formats,
+            state,
+            color_formats: ColorFormatsId::Rgba16Float,
         }
+    }
+
+    pub(super) fn output(color_formats: ColorFormatsId) -> Option<Self> {
+        let state = match color_formats {
+            ColorFormatsId::Rgba16Float => return None,
+            ColorFormatsId::Bgra8Srgb | ColorFormatsId::Rgba8Srgb => OutputSrgb::ID,
+            ColorFormatsId::Bgra8Unorm | ColorFormatsId::Rgba8Unorm => OutputUnorm::ID,
+        };
+        debug_assert!(state.layout().is_none() && state.object_type().is_none());
+        Some(Self { state, color_formats })
     }
 }
 
