@@ -98,7 +98,8 @@ impl TexturePlan {
             return Err(format!("Incompatible texture input: {:?} -> {:?}", image.color(), self.format).into());
         }
         match self.format {
-            vk::Format::R8_SRGB | vk::Format::R8G8B8_SRGB => (),
+            vk::Format::R8_SRGB => (),
+            vk::Format::R8G8B8_SRGB => return Ok(DynamicImage::ImageRgb8(image.into_rgb8())),
             vk::Format::R8G8B8A8_SRGB => return Ok(DynamicImage::ImageRgba8(image.into_rgba8())),
             vk::Format::R8G8B8A8_UNORM => image.convert_color_space(Cicp::SRGB_LINEAR, Default::default(), ColorType::Rgba8)?,
             vk::Format::R16G16B16A16_UNORM => {
