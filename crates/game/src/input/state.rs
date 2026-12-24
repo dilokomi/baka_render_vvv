@@ -43,7 +43,7 @@ impl InputState {
                 self.mouse.delta += delta;
             }
             InputEventKind::SetMouseMode(mode) => {
-                self.movement.accumulate(now, self.heading_delta());
+                self.movement.finish_segment(now, self.heading_delta());
                 self.mouse = MouseData { mode, delta: Vec2::ZERO };
             }
             InputEventKind::Clear => {

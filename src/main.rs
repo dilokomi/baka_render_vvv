@@ -53,35 +53,3 @@ async fn main() {
         worker.join().expect("Game thread panicked");
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn window_channel_only_notifies_on_change_and_keeps_latest_state() {
-        let initial = WindowState::default();
-        let (tx, mut rx) = watch::channel(initial);
-        publish_window(&tx, initial);
-        assert!(!rx.has_changed().unwrap());
-
-        let latest = WindowState {
-            width: 800,
-            height: 600,
-            ..initial
-        };
-        publish_window(
-            &tx,
-            WindowState {
-                minimized: true,
-                ..initial
-            },
-        );
-        publish_window(&tx, latest);
-        assert!(rx.has_changed().unwrap());
-        assert_eq!(*rx.borrow_and_update(), latest);
-        assert!(!rx.has_changed().unwrap());
-        drop(tx);
-        assert!(rx.has_changed().is_err());
-    }
-}

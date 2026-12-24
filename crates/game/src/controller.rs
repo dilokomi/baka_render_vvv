@@ -47,7 +47,11 @@ pub(super) struct Movement {
     direction: Vec3,
     ///采样期间累计的局部位移,在 consume 时清零
     delta: Vec3,
+    segment_start: Instant,
     last_update: Instant,
+    // 同一移动方向内，按时间加权的水平转角正弦和余弦。
+    sum_sin: f32,
+    sum_cos: f32,
 }
 
 impl Movement {
@@ -55,7 +59,10 @@ impl Movement {
         Self {
             direction: Vec3::ZERO,
             delta: Vec3::ZERO,
+            segment_start: now,
             last_update: now,
+            sum_sin: 0.0,
+            sum_cos: 0.0,
         }
     }
 
@@ -63,35 +70,56 @@ impl Movement {
         if key_axis(key) == Vec3::ZERO {
             return;
         }
-        // pressed 已经是新按键组合,但从 last_update 到 now 这段时间用的是旧组合.
-        // direction 仍是按键变化前的局部方向，先结算再更新缓存。
-        self.accumulate(now, dx);
+        // 先用旧方向结算，再切换到新按键组合。
+        self.finish_segment(now, dx);
         self.direction = pressed.map(key_axis).sum::<Vec3>().normalize_or_zero();
     }
 
     pub fn accumulate(&mut self, now: Instant, dx: f32) {
         debug_assert!(now >= self.last_update);
-        let elapsed = now - self.last_update;
-        self.last_update = now;
-        if self.direction == Vec3::ZERO {
+        // 水平转向不影响垂直位移，Y 分量在整段结束时统一计算。
+        if self.direction.x == 0.0 && self.direction.z == 0.0 {
             return;
         }
-        let movement = self.direction * elapsed.as_secs_f32();
-        self.delta += if dx == 0.0 {
-            movement
-        } else {
-            mouse_heading_delta(dx) * movement
-        };
+        let dt = (now - self.last_update).as_secs_f32();
+        self.last_update = now;
+        if dx == 0.0 {
+            self.sum_cos = self.sum_cos.algebraic_add(dt);
+            return;
+        }
+        let (sin, cos) = dx.algebraic_mul(-MOUSE_SENSITIVITY).sin_cos();
+        self.sum_sin = self.sum_sin.algebraic_add(sin.algebraic_mul(dt));
+        self.sum_cos = self.sum_cos.algebraic_add(cos.algebraic_mul(dt));
+    }
+
+    pub fn finish_segment(&mut self, now: Instant, dx: f32) {
+        self.accumulate(now, dx);
+        let dir = self.direction;
+        let (s, c) = (self.sum_sin, self.sum_cos);
+        // 绕 Y 轴旋转，将固定的方向分量提到时间积分之外。
+        self.delta += Vec3::new(
+            dir.x.algebraic_mul(c).algebraic_add(dir.z.algebraic_mul(s)),
+            dir.y.algebraic_mul((now - self.segment_start).as_secs_f32()),
+            dir.z.algebraic_mul(c).algebraic_sub(dir.x.algebraic_mul(s)),
+        );
+        self.reset_segment(now);
+    }
+
+    fn reset_segment(&mut self, now: Instant) {
+        self.segment_start = now;
+        self.last_update = now;
+        self.sum_sin = 0.0;
+        self.sum_cos = 0.0;
     }
 
     pub fn consume(&mut self, now: Instant, dx: f32) -> Vec3 {
-        self.accumulate(now, dx);
+        self.finish_segment(now, dx);
         std::mem::take(&mut self.delta)
     }
 
     pub fn reset_statistics(&mut self, now: Instant) {
         self.delta = Vec3::ZERO;
-        self.last_update = now;
+        self.reset_segment(now);
     }
 }
 
