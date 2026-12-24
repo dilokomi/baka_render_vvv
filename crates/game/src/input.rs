@@ -40,7 +40,8 @@ struct InputState {
 }
 
 impl InputState {
-    fn new(now: Instant) -> Self {
+    fn new() -> Self {
+        let now = Instant::now();
         Self {
             keyboard: KeyboardData::new(now),
             mouse: MouseData::default(),
@@ -56,26 +57,56 @@ impl InputState {
         }
     }
 
-    fn set_key(&mut self, key: Keycode, pressed: bool, now: Instant) {
+    fn set_key(&mut self, key: Keycode, pressed: bool) {
+        let now = Instant::now();
         if self.keyboard.set(key, pressed, now) {
             self.movement
                 .key_changed(key, self.keyboard.pressed_keys(), now, self.heading_delta());
         }
     }
 
-    fn mouse_motion(&mut self, position: Option<Vec2>, delta: Vec2, now: Instant) {
+    fn mouse_motion(&mut self, position: Option<Vec2>, delta: Vec2) {
         if position.is_none() && delta.x != 0.0 {
-            self.movement.accumulate(now, self.heading_delta());
+            self.movement.accumulate(Instant::now(), self.heading_delta());
         }
         self.mouse.position = position;
         self.mouse.delta += delta;
     }
 
-    fn consume(&mut self, output: &mut FrameInput, now: Instant) {
+    fn consume(&mut self, output: &mut FrameInput) {
+        let now = Instant::now();
         output.movement_delta = self.movement.consume(now, self.heading_delta());
         self.keyboard.consume(&mut output.keys, now);
         output.mouse = self.mouse;
         self.mouse.delta = Vec2::ZERO;
+    }
+
+    fn reset_mouse(&mut self, position: Option<Vec2>) {
+        self.movement.accumulate(Instant::now(), self.heading_delta());
+        self.mouse = MouseData {
+            position,
+            delta: Vec2::ZERO,
+        };
+    }
+
+    fn clear(&mut self) {
+        let now = Instant::now();
+        self.keyboard.clear(now);
+        self.movement = Movement::new(now);
+        self.mouse.delta = Vec2::ZERO;
+    }
+
+    fn release_all(&mut self) {
+        let now = Instant::now();
+        self.movement.release_all(now, self.heading_delta());
+        self.keyboard.release_all(now);
+    }
+
+    fn reset_statistics(&mut self) {
+        let now = Instant::now();
+        self.keyboard.reset_statistics(now);
+        self.mouse.delta = Vec2::ZERO;
+        self.movement.reset_statistics(now);
     }
 }
 
@@ -87,42 +118,32 @@ pub struct InputProcessor {
 impl Default for InputProcessor {
     fn default() -> Self {
         Self {
-            state: Mutex::new(InputState::new(Instant::now())),
+            state: Mutex::new(InputState::new()),
         }
     }
 }
 
 impl InputHandler for InputProcessor {
     fn set_key(&self, key: Keycode, pressed: bool) {
-        self.state.lock().unwrap().set_key(key, pressed, Instant::now());
+        self.state.lock().unwrap().set_key(key, pressed);
     }
 
     fn mouse_motion(&self, position: Option<Vec2>, delta: Vec2) {
-        self.state.lock().unwrap().mouse_motion(position, delta, Instant::now());
+        self.state.lock().unwrap().mouse_motion(position, delta);
     }
 
     fn reset_mouse(&self, position: Option<Vec2>) {
-        let mut state = self.state.lock().unwrap();
-        let dx = state.heading_delta();
-        state.movement.accumulate(Instant::now(), dx);
-        state.mouse = MouseData {
-            position,
-            delta: Vec2::ZERO,
-        };
+        self.state.lock().unwrap().reset_mouse(position);
     }
 
     fn clear(&self) {
-        let mut state = self.state.lock().unwrap();
-        let now = Instant::now();
-        state.keyboard.clear(now);
-        state.movement = Movement::new(now);
-        state.mouse.delta = Vec2::ZERO;
+        self.state.lock().unwrap().clear();
     }
 }
 
 impl InputProcessor {
     pub fn consume(&self, output: &mut FrameInput) {
-        self.state.lock().unwrap().consume(output, Instant::now());
+        self.state.lock().unwrap().consume(output);
     }
 
     pub fn is_pressed(&self, key: Keycode) -> bool {
@@ -134,18 +155,10 @@ impl InputProcessor {
     }
 
     pub fn release_all(&self) {
-        let mut state = self.state.lock().unwrap();
-        let now = Instant::now();
-        let dx = state.heading_delta();
-        state.movement.release_all(now, dx);
-        state.keyboard.release_all(now);
+        self.state.lock().unwrap().release_all();
     }
 
     pub fn reset_statistics(&self) {
-        let mut state = self.state.lock().unwrap();
-        let now = Instant::now();
-        state.keyboard.reset_statistics(now);
-        state.mouse.delta = Vec2::ZERO;
-        state.movement.reset_statistics(now);
+        self.state.lock().unwrap().reset_statistics();
     }
 }
