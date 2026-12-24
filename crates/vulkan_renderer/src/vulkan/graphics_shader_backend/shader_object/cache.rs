@@ -52,8 +52,8 @@ impl ShaderObjectCache {
         (shader_entry.stages().0.as_raw(), name, self.layout_hashes[layout as usize])
     }
 
-    pub(super) fn load(&self, key: Key) -> Result<Option<redb::AccessGuard<'static, &'static [u8]>>, redb::Error> {
-        Ok(self.db.begin_read()?.open_table(self.table())?.get(key)?)
+    pub(super) fn load(&self, key: Key) -> Result<Option<redb::OwnedAccessGuard<&'static [u8]>>, redb::Error> {
+        Ok(self.db.begin_read()?.open_table(self.table())?.get_owned(key)?)
     }
 
     pub(super) fn queue(&self, key: Key, binary: ShaderBinary) {

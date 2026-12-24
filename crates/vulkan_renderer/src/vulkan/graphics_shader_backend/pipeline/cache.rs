@@ -82,7 +82,7 @@ impl Drop for PipelineCache {
     }
 }
 
-type CachedBinary = (u64, redb::AccessGuard<'static, &'static [u8]>);
+type CachedBinary = (u64, redb::OwnedAccessGuard<&'static [u8]>);
 
 fn load_pipeline(db: &Database) -> Result<Option<CachedBinary>, redb::Error> {
     let txn = db.begin_read()?;
@@ -99,7 +99,7 @@ fn load_pipeline(db: &Database) -> Result<Option<CachedBinary>, redb::Error> {
         Err(error) => return Err(error.into()),
     };
     // 固定读取 Hash 最小的一条
-    let Some((key, binary)) = table.range::<u64>(..)?.next().transpose()? else {
+    let Some((key, binary)) = table.range_owned(..)?.next().transpose()? else {
         return Ok(None);
     };
     let hash = key.value();

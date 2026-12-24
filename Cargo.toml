@@ -27,7 +27,7 @@ event = { path = "crates/event" }
 game = { path = "crates/game" }
 vulkan_renderer = { path = "crates/vulkan_renderer" }
 ash = "0"
-redb = "3"
+redb = "5"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 tracing = "0"
 tracing-subscriber = "0"
