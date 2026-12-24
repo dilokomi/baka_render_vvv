@@ -1,7 +1,7 @@
 mod camera;
 mod controller;
 mod input;
-pub use input::{FrameInput, InputProcessor};
+pub use input::{FrameInput, InputProcessor, InputSender, input_channel};
 mod scene;
 
 use camera::Camera;

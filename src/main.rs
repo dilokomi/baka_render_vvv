@@ -2,7 +2,7 @@ mod game_loop;
 
 use communication::{RenderControl, WindowState};
 use event::EventLoop;
-use game::InputProcessor;
+use game::input_channel;
 use std::{fs::File, thread};
 use tokio::{runtime::Handle, sync::watch};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -30,7 +30,7 @@ async fn main() {
     init_logging();
     let runtime = Handle::current();
     let mut events = EventLoop::init();
-    let input = InputProcessor::default();
+    let (mut sender, processor) = input_channel();
     let control = RenderControl::default();
     let (window_tx, window_rx) = watch::channel(events.window_state());
     let proxy = events.window_proxy();
@@ -40,10 +40,10 @@ async fn main() {
             .spawn_scoped(scope, || {
                 // 进入主程序的 Runtime,管线预热仍使用同一组 Tokio 工作线程.
                 let _guard = runtime.enter();
-                game_loop::run(window_rx, proxy, &input, &control);
+                game_loop::run(window_rx, proxy, processor, &control);
             })
             .expect("Failed to start game thread");
-        events.run(|state| publish_window(&window_tx, state), &input, &control);
+        events.run(|state| publish_window(&window_tx, state), &mut sender, &control);
         drop(window_tx);
         // 渲染线程释放 Surface 前仍可能同步调用主线程,此时只泵送 SDL 回调.
         while !worker.is_finished() {

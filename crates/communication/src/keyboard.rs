@@ -22,8 +22,9 @@ impl KeyboardData {
         }
     }
 
-    // 先结算旧状态。所有按键共用同一时间基准，时间在获得锁后采集。
+    // 先结算旧状态。所有按键共用同一时间基准，由输入消费端保证时间单调。
     fn accumulate(&mut self, now: Instant) {
+        debug_assert!(now >= self.last_update);
         let elapsed = now - self.last_update;
         for state in &mut self.keys {
             if state.pressed {

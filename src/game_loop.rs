@@ -12,7 +12,7 @@ use vulkan_renderer::VulkanRenderer;
 pub(crate) fn run(
     mut windows: watch::Receiver<WindowState>,
     proxy: WindowProxy,
-    processor: &InputProcessor,
+    mut processor: InputProcessor,
     control: &RenderControl,
 ) {
     let Some((initial, _)) = next_window_state(&mut windows) else {

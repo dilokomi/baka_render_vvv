@@ -85,9 +85,9 @@ impl EventLoop {
         self.pump.pump_events();
     }
 
-    pub fn run(&mut self, mut publish_window: impl FnMut(WindowState), input: &impl InputHandler, control: &RenderControl) {
+    pub fn run(&mut self, mut publish_window: impl FnMut(WindowState), input: &mut impl InputHandler, control: &RenderControl) {
         info!("Starting the main loop");
-        self.reset_mouse(input);
+        self.sync_mouse_mode(input);
         loop {
             // 等待首个事件,再处理队列中已有的事件.
             let mut first = Some(self.pump.wait_event());

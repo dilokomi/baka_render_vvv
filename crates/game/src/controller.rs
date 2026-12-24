@@ -70,6 +70,7 @@ impl Movement {
     }
 
     pub fn accumulate(&mut self, now: Instant, dx: f32) {
+        debug_assert!(now >= self.last_update);
         let elapsed = now - self.last_update;
         self.last_update = now;
         if self.direction == Vec3::ZERO {
@@ -88,11 +89,6 @@ impl Movement {
         std::mem::take(&mut self.delta)
     }
 
-    pub fn release_all(&mut self, now: Instant, dx: f32) {
-        self.accumulate(now, dx);
-        self.direction = Vec3::ZERO;
-    }
-
     pub fn reset_statistics(&mut self, now: Instant) {
         self.delta = Vec3::ZERO;
         self.last_update = now;
@@ -104,7 +100,7 @@ pub(super) fn update(camera: &mut Camera, input: &FrameInput) {
     // 位移已包含采样期间的转向,只应用采样开始时的水平朝向.
     camera.position += heading * input.movement_delta * MOVE_SPEED;
     let delta = input.mouse.delta;
-    if input.mouse.position.is_none() && delta != glam::Vec2::ZERO {
+    if input.mouse.is_relative() && delta != glam::Vec2::ZERO {
         rotate_view(camera, heading, delta.x, delta.y);
     }
 }

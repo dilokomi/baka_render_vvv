@@ -17,7 +17,7 @@ mod sealed {
 
 pub use input::InputHandler;
 pub use keyboard::{KeyState, KeyboardData, Keycode};
-pub use mouse::MouseData;
+pub use mouse::{MouseData, MouseMode};
 pub use render_control::RenderControl;
 pub use renderer::Renderer;
 pub use scene::{DrawItem, ObjectHandle, RenderCamera, RenderScene};
