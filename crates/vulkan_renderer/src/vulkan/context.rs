@@ -84,18 +84,20 @@ pub(super) struct DeviceContext {
 }
 
 impl DeviceContext {
-    fn query_texture_limits(&mut self, physical: vk::PhysicalDevice) -> Result<(), vk::Result> {
+    fn query_texture_limits(
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        host_image_copy: bool,
+    ) -> Result<Option<HashMap<vk::Format, TextureLimits>>, vk::Result> {
+        let mut limits = HashMap::new();
         for (format, required) in texture_formats() {
-            if self.texture_limits.contains_key(&format) {
+            if limits.contains_key(&format) {
                 continue;
             }
             // 先检查 optimal tiling 的采样和上传能力，再查询具体用法对应的尺寸限制。
             let mut features = vk::FormatProperties3::default();
             let mut properties = vk::FormatProperties2::default().push_next(&mut features);
-            unsafe {
-                self.instance()
-                    .get_physical_device_format_properties2(physical, format, &mut properties)
-            };
+            unsafe { instance.get_physical_device_format_properties2(physical, format, &mut properties) };
             let supported = features.optimal_tiling_features;
             let query = |method: UploadMethod| {
                 let transfer = match method {
@@ -112,28 +114,21 @@ impl DeviceContext {
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(method.usage());
                 let mut props = vk::ImageFormatProperties2::default();
-                match unsafe {
-                    self.instance()
-                        .get_physical_device_image_format_properties2(physical, &info, &mut props)
-                } {
+                match unsafe { instance.get_physical_device_image_format_properties2(physical, &info, &mut props) } {
                     Ok(()) => Ok(Some(props.image_format_properties.max_extent)),
                     Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(None),
                     Err(err) => Err(err),
                 }
             };
             let staging = query(UploadMethod::Staging)?;
-            assert!(
-                !required || staging.is_some(),
-                "GPU does not meet the minimum texture requirements for {format:?} (linear sampling and transfer destination)"
-            );
-            let host = if self.host_image_copy.is_some() {
-                query(UploadMethod::Host)?
-            } else {
-                None
-            };
-            self.texture_limits.insert(format, TextureLimits { host, staging });
+            if required && staging.is_none() {
+                info!("Skipping GPU {physical:?}: required texture format {format:?} lacks linear sampling or transfer support");
+                return Ok(None);
+            }
+            let host = if host_image_copy { query(UploadMethod::Host)? } else { None };
+            limits.insert(format, TextureLimits { host, staging });
         }
-        Ok(())
+        Ok(Some(limits))
     }
 
     pub(super) fn texture_upload_method(&self, format: vk::Format, width: u32, height: u32) -> Option<UploadMethod> {
@@ -161,6 +156,8 @@ impl Deref for DeviceContext {
 }
 
 struct PhysicalDeviceSelection {
+    features: RenderFeatures,
+    texture_limits: HashMap<vk::Format, TextureLimits>,
     physical_device: vk::PhysicalDevice,
     queue_family_index: u32,
 }
@@ -190,9 +187,12 @@ impl VulkanContext {
         let vulkan_surface = unsafe { (proxy.create_surface)(vulkan_instance.handle()) };
 
         let PhysicalDeviceSelection {
+            features,
+            texture_limits,
             physical_device: vulkan_physical_device,
             queue_family_index,
-        } = Self::pick_physical_device(&vulkan_instance, &surface_loader, vulkan_surface, &mut render_features);
+        } = Self::pick_physical_device(&vulkan_instance, &surface_loader, vulkan_surface);
+        render_features.insert(features);
 
         let device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index, render_features);
         let raw = RawDevice {
@@ -210,18 +210,12 @@ impl VulkanContext {
         let host_image_copy = render_features
             .contains(RenderFeatures::HostImageCopy)
             .then(|| ash::ext::host_image_copy::Device::new(&raw.instance, &raw.device));
-        let mut device_context = DeviceContext {
-            texture_limits: HashMap::new(),
+        let device_context = DeviceContext {
+            texture_limits,
             allocator,
             host_image_copy,
             raw,
         };
-        device_context
-            .query_texture_limits(vulkan_physical_device)
-            .unwrap_or_else(|err| {
-                unsafe { surface_loader.destroy_surface(vulkan_surface, None) };
-                panic!("Failed to query texture limits: {err:?}");
-            });
         let vulkan_device = Arc::new(device_context);
         let queue = unsafe { vulkan_device.get_device_queue(queue_family_index, 0) };
         // let present_queue = unsafe { vulkan_device.get_device_queue(queue_family_index.present_family, 0) };
@@ -292,7 +286,6 @@ impl VulkanContext {
         vulkan_instance: &ash::Instance,
         surface_loader: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
-        render_features: &mut RenderFeatures,
     ) -> PhysicalDeviceSelection {
         let _span = tracing::info_span!("pick a physical device").entered();
         let mut physical_devices = unsafe {
@@ -306,7 +299,7 @@ impl VulkanContext {
             unsafe { vulkan_instance.get_physical_device_properties2(*e, &mut properties) };
             std::cmp::Reverse(properties.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
         }); // 优先选择独立显卡.
-        let (physical_device, queue_family_index, available_extensions) = physical_devices
+        physical_devices
             .iter()
             .find_map(|device| {
                 let mut properties = vk::PhysicalDeviceProperties2::default();
@@ -367,78 +360,96 @@ impl VulkanContext {
                         return None;
                     }
                 }
-                Some((*device, queue_family_index, available_extensions))
+                let features = Self::device_features(vulkan_instance, *device, &available_extensions);
+                let texture_limits = DeviceContext::query_texture_limits(
+                    vulkan_instance,
+                    *device,
+                    features.contains(RenderFeatures::HostImageCopy),
+                )
+                .unwrap_or_else(|err| {
+                    unsafe { surface_loader.destroy_surface(surface, None) };
+                    panic!("Failed to query texture limits: {err:?}");
+                })?;
+                info!(
+                    "Selected physical device API version: {}.{}.{}",
+                    vk::api_version_major(api_version),
+                    vk::api_version_minor(api_version),
+                    vk::api_version_patch(api_version)
+                );
+
+                let physical_device_name = properties.properties.device_name_as_c_str().unwrap().to_string_lossy();
+                info!("Selected Physical Device: {:?}", physical_device_name);
+                Some(PhysicalDeviceSelection {
+                    features,
+                    physical_device: *device,
+                    queue_family_index,
+                    texture_limits,
+                })
             })
-            .expect("Failed to find a suitable GPU: no GPU meets the minimum requirements");
-        {
-            // scRGB 不强制要求 HDR 元数据,但部分合成器依赖它确定峰值亮度.
-            if Self::has_extension(&available_extensions, vk::EXT_HDR_METADATA_NAME) {
-                render_features.insert(RenderFeatures::HDRMetadata);
-            }
-            let mut supported_host_image_copy = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
-            let mut supported_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
-            let mut supported_graphics_pipeline_library = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
-            let mut supported_features = vk::PhysicalDeviceFeatures2::default()
-                .push_next(&mut supported_host_image_copy)
-                .push_next(&mut supported_shader_object)
-                .push_next(&mut supported_graphics_pipeline_library);
-            unsafe {
-                vulkan_instance.get_physical_device_features2(physical_device, &mut supported_features);
-            }
-            // 仅当设备同时支持扩展和对应特性时才启用.
-            let supports_host_image_copy = Self::has_extension(&available_extensions, vk::EXT_HOST_IMAGE_COPY_NAME)
-                && supported_host_image_copy.host_image_copy == vk::TRUE;
-            if Self::has_extension(&available_extensions, vk::EXT_SHADER_OBJECT_NAME)
-                && supported_shader_object.shader_object == vk::TRUE
-            {
-                render_features.insert(RenderFeatures::ShaderObject);
-            }
-            if Self::has_extension(&available_extensions, vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME)
-                && Self::has_extension(&available_extensions, vk::KHR_PIPELINE_LIBRARY_NAME)//GRAPHICS_PIPELINE_LIBRARY必须要启用PIPELINE_LIBRARY
-                && supported_graphics_pipeline_library.graphics_pipeline_library == vk::TRUE
-            {
-                render_features.insert(RenderFeatures::GraphicsPipelineLibrary);
-            }
-
-            let mut host_copy_properties = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default();
-            let mut gpl_properties = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
-            let mut properties = vk::PhysicalDeviceProperties2::default();
-            if supports_host_image_copy {
-                properties = properties.push_next(&mut host_copy_properties);
-            }
-            if render_features.contains(RenderFeatures::GraphicsPipelineLibrary) {
-                properties = properties.push_next(&mut gpl_properties);
-            }
-            unsafe { vulkan_instance.get_physical_device_properties2(physical_device, &mut properties) };
-            let api_version = properties.properties.api_version;
-            info!(
-                "Selected physical device API version: {}.{}.{}",
-                vk::api_version_major(api_version),
-                vk::api_version_minor(api_version),
-                vk::api_version_patch(api_version)
-            );
-
-            let physical_device_name = properties.properties.device_name_as_c_str().unwrap().to_string_lossy();
-            info!("Selected Physical Device: {:?}", physical_device_name);
-            if supports_host_image_copy {
-                let mut layouts = vec![vk::ImageLayout::UNDEFINED; host_copy_properties.copy_dst_layout_count as usize];
-                let mut copy = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default().copy_dst_layouts(&mut layouts);
-                let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut copy);
-                //第一次查询的时候还不知道列表长度,这一次才知道长度
-                unsafe { vulkan_instance.get_physical_device_properties2(physical_device, &mut properties) };
-                if layouts.contains(&vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) {
-                    render_features.insert(RenderFeatures::HostImageCopy);
-                }
-            }
-            if gpl_properties.graphics_pipeline_library_fast_linking == vk::TRUE {
-                render_features.insert(RenderFeatures::GraphicsPipelineLibraryFastLinking);
-            }
-        }
-        PhysicalDeviceSelection {
-            physical_device,
-            queue_family_index,
-        }
+            .expect("Failed to find a suitable GPU: no GPU meets the minimum requirements")
     }
+
+    fn device_features(
+        vulkan_instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        available_extensions: &[vk::ExtensionProperties],
+    ) -> RenderFeatures {
+        let mut features = RenderFeatures::empty();
+        // scRGB 不强制要求 HDR 元数据,但部分合成器依赖它确定峰值亮度.
+        if Self::has_extension(available_extensions, vk::EXT_HDR_METADATA_NAME) {
+            features.insert(RenderFeatures::HDRMetadata);
+        }
+        let mut supported_host_image_copy = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
+        let mut supported_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
+        let mut supported_graphics_pipeline_library = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+        let mut supported_features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut supported_host_image_copy)
+            .push_next(&mut supported_shader_object)
+            .push_next(&mut supported_graphics_pipeline_library);
+        unsafe {
+            vulkan_instance.get_physical_device_features2(physical_device, &mut supported_features);
+        }
+        // 仅当设备同时支持扩展和对应特性时才启用.
+        let supports_host_image_copy = Self::has_extension(available_extensions, vk::EXT_HOST_IMAGE_COPY_NAME)
+            && supported_host_image_copy.host_image_copy == vk::TRUE;
+        if Self::has_extension(available_extensions, vk::EXT_SHADER_OBJECT_NAME)
+            && supported_shader_object.shader_object == vk::TRUE
+        {
+            features.insert(RenderFeatures::ShaderObject);
+        }
+        if Self::has_extension(available_extensions, vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME)
+                && Self::has_extension(available_extensions, vk::KHR_PIPELINE_LIBRARY_NAME)//GRAPHICS_PIPELINE_LIBRARY必须要启用PIPELINE_LIBRARY
+                && supported_graphics_pipeline_library.graphics_pipeline_library == vk::TRUE
+        {
+            features.insert(RenderFeatures::GraphicsPipelineLibrary);
+        }
+
+        let mut host_copy_properties = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default();
+        let mut gpl_properties = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default();
+        if supports_host_image_copy {
+            properties = properties.push_next(&mut host_copy_properties);
+        }
+        if features.contains(RenderFeatures::GraphicsPipelineLibrary) {
+            properties = properties.push_next(&mut gpl_properties);
+        }
+        unsafe { vulkan_instance.get_physical_device_properties2(physical_device, &mut properties) };
+        if supports_host_image_copy {
+            let mut layouts = vec![vk::ImageLayout::UNDEFINED; host_copy_properties.copy_dst_layout_count as usize];
+            let mut copy = vk::PhysicalDeviceHostImageCopyPropertiesEXT::default().copy_dst_layouts(&mut layouts);
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut copy);
+            //第一次查询的时候还不知道列表长度,这一次才知道长度
+            unsafe { vulkan_instance.get_physical_device_properties2(physical_device, &mut properties) };
+            if layouts.contains(&vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) {
+                features.insert(RenderFeatures::HostImageCopy);
+            }
+        }
+        if gpl_properties.graphics_pipeline_library_fast_linking == vk::TRUE {
+            features.insert(RenderFeatures::GraphicsPipelineLibraryFastLinking);
+        }
+        features
+    }
+
     fn find_queue_family_index(
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
