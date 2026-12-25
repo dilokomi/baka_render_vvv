@@ -234,6 +234,21 @@ impl MeshAllocator {
         }
     }
 
+    fn has_retired(&self) -> bool {
+        self.vertices
+            .retired
+            .iter()
+            .chain(&self.indices.retired)
+            .any(|ranges| !ranges.is_empty())
+    }
+
+    // 所有绘制共用同一队列，最后一次绘制完成后可回收全部帧槽。
+    fn collect_all(&mut self) {
+        for slot in 0..MAX_FRAMES_IN_FLIGHT {
+            self.collect(slot);
+        }
+    }
+
     fn register(shared: &Rc<RefCell<Self>>, allocation: MeshAllocation) -> Rc<GpuMesh> {
         let mut pool = shared.borrow_mut();
         pool.pending_vertices
@@ -385,9 +400,6 @@ impl MeshPool {
                 batch.copy_buffer(src, dst, &regions)?;
             }
             batch.submit_and_wait()?;
-            for dst in &replacements {
-                dst.invalidate_after_copy()?;
-            }
         }
         buffers.swap_with_slice(&mut replacements);
         pending.0.clear();
@@ -444,15 +456,9 @@ impl MeshPool {
         };
         let mut pool = self.allocator.borrow_mut();
         let mut result = block(&mut pool);
-        // 空池分配失败时，等同一队列最后一次绘制完成，复用所有帧槽的区间。
-        if matches!(result, Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
-            && pool.meshes.is_empty()
-            && pool.last_submission.is_some()
-        {
+        if matches!(result, Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)) && pool.has_retired() {
             unsafe { self.device.wait_for_fences(&[last_draw], true, u64::MAX)? };
-            for slot in 0..MAX_FRAMES_IN_FLIGHT {
-                pool.collect(slot);
-            }
+            pool.collect_all();
             result = block(&mut pool);
         }
         drop(pool);
@@ -475,16 +481,6 @@ impl MeshPool {
         assert_eq!(self.layout, V::LAYOUT);
         let count = vertices.count();
         assert!(count > 0 && !indices.is_empty() && indices.iter().all(|&i| usize::from(i) < count));
-        // 延迟复用保护元素区间，非一致性直写仍需避免与 GPU 读取共享内存原子。
-        {
-            let pool = self.allocator.borrow();
-            if pool.last_submission.is_some()
-                && pool.pending_vertices.0.is_empty()
-                && self.buffers.iter().chain([&self.index]).any(GpuBuffer::non_coherent_direct)
-            {
-                unsafe { self.device.wait_for_fences(&[last_draw], true, u64::MAX)? };
-            }
-        }
         let (mut v, vertex_offset) = self.reserve(uploader, last_draw, Geometry::Vertex, count as u64)?;
         let (mut i, first_index) = match self.reserve(uploader, last_draw, Geometry::Index, indices.len() as u64) {
             Ok(range) => range,

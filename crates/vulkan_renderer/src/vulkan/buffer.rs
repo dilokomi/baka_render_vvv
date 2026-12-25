@@ -107,6 +107,17 @@ enum UploadMode {
     Staging(Option<RawBuffer>),
 }
 
+impl UploadMode {
+    fn for_mesh(mapped: bool, flags: vk::MemoryPropertyFlags) -> Self {
+        // 相邻网格可能共享非一致性内存原子，避免直接刷新 GPU 正在读取的区间。
+        if mapped && flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
+            Self::Direct
+        } else {
+            Self::Staging(None)
+        }
+    }
+}
+
 /// 释放或覆盖前须等待 GPU 完成对相应资源的使用.
 pub(super) struct GpuBuffer {
     buffer: RawBuffer,
@@ -122,33 +133,11 @@ impl GpuBuffer {
             vk_mem::MemoryUsage::AutoPreferDevice,
             vk_mem::AllocationCreateFlags::HOST_ACCESS_ALLOW_TRANSFER_INSTEAD,
         )?;
-        let upload = if buffer.mapped_data().is_null() {
-            UploadMode::Staging(None)
-        } else {
-            UploadMode::Direct
-        };
+        let allocator = device.allocator();
+        let info = allocator.get_allocation_info(&buffer.allocation);
+        let flags = unsafe { allocator.get_memory_properties() }.memory_types[info.memory_type as usize].property_flags;
+        let upload = UploadMode::for_mesh(!info.mapped_data.is_null(), flags);
         Ok(Self { buffer, upload })
-    }
-
-    pub(super) fn non_coherent_direct(&self) -> bool {
-        if !matches!(self.upload, UploadMode::Direct) {
-            return false;
-        }
-        let allocator = self.buffer.device.allocator();
-        let ty = allocator.get_allocation_info(&self.buffer.allocation).memory_type as usize;
-        let flags = unsafe { allocator.get_memory_properties() }.memory_types[ty].property_flags;
-        !flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
-    }
-
-    // 等待迁移 fence 后再失效，避免后续 CPU 写入共享原子时覆盖 GPU 复制的数据。
-    pub(super) fn invalidate_after_copy(&self) -> Result<(), vk::Result> {
-        if matches!(self.upload, UploadMode::Direct) {
-            self.buffer
-                .device
-                .allocator()
-                .invalidate_allocation(&self.buffer.allocation, 0, vk::WHOLE_SIZE)?;
-        }
-        Ok(())
     }
 
     ///创建直接映射的 Buffer,可能是cpu only
