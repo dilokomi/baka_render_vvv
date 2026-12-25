@@ -19,7 +19,7 @@ vertex_layouts! {
     ColorUv => [Color, Uv],
 }
 
-// Set 1 的 binding 与 scene.slang 一致。
+// Set 1 的布局由 vulkan_renderer 在编译期与 Slang 反射结果核对。
 object_types! {
     ColorObject => 0,
     UvObject => 1,

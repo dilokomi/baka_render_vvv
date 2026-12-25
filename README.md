@@ -6,12 +6,6 @@
 > This project is licensed under the [GNU GPLv3](LICENSE). If you distribute a derivative work, you must license the entire derivative work under GPLv3.
 > If you distribute binaries of this project or a derivative work, you must also provide the complete corresponding source code as specified in Section 6 of the license.
 
-## Workspace
-
-Run `cargo run` from the repository root so the executable can find `textures/`. Building `vulkan_renderer` requires `slangc` on PATH.
-The application connects `event`, `game` and `vulkan_renderer`. Their only local dependency is `communication`.
-Run `python3 scripts/check_workspace.py` to check this rule and `cargo test -p game` to test scene generation without SDL or Vulkan initialization.
-
 ## Vulkan
 
 The renderer requires [Vulkan 1.3](https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements). Provide a fallback for each additional extension you use.

@@ -4,12 +4,6 @@
 > 本项目采用 [GNU GPLv3](../LICENSE) 许可证.分发基于本项目的衍生作品时,必须将整个衍生作品按 GPLv3 授权.
 > 分发本项目或其衍生作品的二进制版本时,还必须按许可证第 6 条的规定提供完整的对应源代码.
 
-## 工作区
-
-在仓库根目录执行 `cargo run`，以便程序读取 `textures/`。构建 `vulkan_renderer` 需要能在 PATH 中找到 `slangc`。
-主程序负责组装 `event`、`game` 和 `vulkan_renderer`，这三个 crate 的本地依赖仅限 `communication`。
-运行 `python3 scripts/check_workspace.py` 检查依赖边界。运行 `cargo test -p game` 可在不初始化 SDL 和 Vulkan 的情况下测试场景生成。
-
 ## vulkan
 
 [vulkan1.3](https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements)

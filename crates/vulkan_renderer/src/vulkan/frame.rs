@@ -148,8 +148,7 @@ impl FrameResources {
                 .map(|size| RenderTarget::new(&self.device, size, self.texture_set))
                 .transpose()?;
         }
-        self.camera.write(0, &[view_proj])?;
-        self.camera.flush_direct(0, vk::WHOLE_SIZE)?;
+        self.camera.write_and_flush(0, &[view_proj])?;
         self.commands.clear();
         for ty in ObjectType::iter() {
             let src = &scene.objects[ty as usize];
@@ -169,8 +168,7 @@ impl FrameResources {
                     vk::DescriptorType::STORAGE_BUFFER,
                 );
             }
-            buffer.write(0, src)?;
-            buffer.flush_direct(0, bytes)?;
+            buffer.write_and_flush(0, src)?;
         }
         for (i, (_, layout)) in GraphicsStateId::SCENES.into_iter().enumerate() {
             let draws = &scene.draws[i];
@@ -191,8 +189,7 @@ impl FrameResources {
             self.indirect =
                 GpuBuffer::new_direct_mapped(&self.device, bytes.next_power_of_two(), vk::BufferUsageFlags::INDIRECT_BUFFER)?;
         }
-        self.indirect.write(0, &self.commands)?;
-        self.indirect.flush_direct(0, bytes)
+        self.indirect.write_and_flush(0, &self.commands)
     }
 }
 impl Drop for FrameResources {

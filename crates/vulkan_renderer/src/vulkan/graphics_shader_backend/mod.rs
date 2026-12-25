@@ -15,8 +15,7 @@ use pipeline::PipelineStore;
 use redb::Database;
 use shader_object::ShaderStore;
 
-/// 内嵌的 SPIR-V shader
-const SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader.spv"));
+mod spirv;
 
 use communication::{
     graphics::{FragmentShader, GraphicsState, GraphicsStateId, OutputSrgb, OutputUnorm, VertexShader},

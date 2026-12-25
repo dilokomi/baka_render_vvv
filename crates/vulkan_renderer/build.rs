@@ -1,3 +1,4 @@
+mod reflection;
 use std::{env, error::Error, path::PathBuf, process::Command};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -7,9 +8,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
     let shader_source = manifest_dir.join("shaders").join("shader.slang");
     let spirv_path = out_dir.join("shader.spv");
+    let reflection_path = out_dir.join("reflection.json");
 
     let compiler_output = Command::new("slangc")
         .arg(&shader_source)
+        .arg("-reflection-json")
+        .arg(&reflection_path)
         .args(["-O3", "-target", "spirv", "-profile", "spirv_1_6", "-fvk-use-entrypoint-name"])
         .arg("-o")
         .arg(&spirv_path)
@@ -25,5 +29,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    reflection::generate(&reflection_path, &out_dir.join("shader_layout.rs"))?;
     Ok(())
 }

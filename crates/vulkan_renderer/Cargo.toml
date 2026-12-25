@@ -19,3 +19,6 @@ strum_macros.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 vk-mem.workspace = true
+
+[build-dependencies]
+serde_json = "1"

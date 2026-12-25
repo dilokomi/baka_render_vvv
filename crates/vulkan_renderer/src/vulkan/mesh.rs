@@ -151,19 +151,16 @@ pub(super) struct MeshPool {
     meshes: Vec<GpuMesh>,
 }
 impl MeshPool {
-    pub fn new(
-        device: &Arc<DeviceContext>,
-        layout: VertexLayout,
-        vertex_count: u64,
-        index_count: u64,
-    ) -> Result<Self, vk::Result> {
+    pub fn new(device: &Arc<DeviceContext>, layout: VertexLayout) -> Result<Self, vk::Result> {
+        const INITIAL_CAPACITY: u64 = 128;
+
         let buffers = VertexInput::for_layout(layout)
             .bindings
             .iter()
             .map(|b| {
                 GpuBuffer::new(
                     device,
-                    vertex_count * u64::from(b.stride),
+                    INITIAL_CAPACITY * u64::from(b.stride),
                     vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                 )
             })
@@ -173,13 +170,13 @@ impl MeshPool {
             layout,
             pending_vertices: PendingRanges::default(),
             pending_indices: PendingRanges::default(),
-            vertices: Block::new(vertex_count)?,
-            indices: Block::new(index_count)?,
+            vertices: Block::new(INITIAL_CAPACITY)?,
+            indices: Block::new(INITIAL_CAPACITY)?,
             handles: buffers.iter().map(GpuBuffer::handle).collect(),
             buffers,
             index: GpuBuffer::new(
                 device,
-                index_count * 2,
+                INITIAL_CAPACITY * 2,
                 vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             )?,
             meshes: Vec::new(),

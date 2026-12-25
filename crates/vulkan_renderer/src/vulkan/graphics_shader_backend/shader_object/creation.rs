@@ -1,3 +1,4 @@
+use super::super::spirv;
 use super::{PipelineDescriptorSetId, ShaderStore, binary::ShaderBinary, compilation::ShaderEntry};
 use ash::vk;
 
@@ -30,9 +31,7 @@ impl ShaderStore {
                 Ok(None) => {}
                 Err(error) => tracing::warn!(%error, "Failed to read shader object cache"),
             }
-            let spirv = info
-                .code_type(vk::ShaderCodeTypeEXT::SPIRV)
-                .code(bytemuck::cast_slice(&self.spirv));
+            let spirv = info.code_type(vk::ShaderCodeTypeEXT::SPIRV).code(spirv::bytes());
             let shader = unsafe { self.loader.create_shaders(&[spirv], None) }
                 .unwrap_or_else(|(_, err)| panic!("Failed to create {:?}: {err:?}", shader_entry.name()))[0];
             match unsafe { ShaderBinary::export(&self.loader, shader) } {

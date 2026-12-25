@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager, SHADER_SPV, VertexInputId,
+    ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager, VertexInputId,
     VertexShader,
 };
 use crate::vulkan::context::RenderFeatures;
@@ -47,10 +47,8 @@ impl PipelineStore {
     ) -> Self {
         let pipeline_cache = PipelineCache::new(Arc::clone(&vulkan_device), db);
         let shader_module = unsafe {
-            let mut cursor = std::io::Cursor::new(SHADER_SPV);
-            let shader_code = ash::util::read_spv(&mut cursor).expect("embedded SPIR-V is invalid");
             vulkan_device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&shader_code), None)
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(super::spirv::words()), None)
                 .expect("Failed to create a shader module")
         };
 

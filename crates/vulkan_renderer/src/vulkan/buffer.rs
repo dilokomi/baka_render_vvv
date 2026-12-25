@@ -59,8 +59,11 @@ impl RawBuffer {
     }
 
     pub(super) fn write<T: Copy>(&mut self, offset: u64, data: &[T]) -> Result<(), vk::Result> {
-        let len = std::mem::size_of_val(data);
+        let len = size_of_val(data);
         range_size(self.size, offset, len as u64);
+        if len == 0 {
+            return Ok(());
+        }
         let dst = self.mapped_data();
         if dst.is_null() {
             return Err(vk::Result::ERROR_MEMORY_MAP_FAILED);
@@ -177,27 +180,29 @@ impl GpuBuffer {
 
     /// 数据布局由调用方与 shader 约定,offset 以字节为单位.
     pub(super) fn write<T: Copy>(&mut self, offset: u64, data: &[T]) -> Result<(), vk::Result> {
-        let len = std::mem::size_of_val(data);
-        range_size(self.size(), offset, len as u64);
-        if len == 0 {
-            return Ok(());
-        }
         let dst = match &mut self.upload {
             UploadMode::Direct => &mut self.buffer,
             UploadMode::Staging(Some(src)) => src,
-            UploadMode::Staging(slot @ None) => slot.insert(RawBuffer::staging(&self.buffer.device, self.buffer.size)?),
+            UploadMode::Staging(slot @ None) => {
+                // 首次写入先检查范围，空写入不创建 staging。
+                if range_size(self.buffer.size, offset, size_of_val(data) as u64) == 0 {
+                    return Ok(());
+                }
+                slot.insert(RawBuffer::staging(&self.buffer.device, self.buffer.size)?)
+            }
         };
         dst.write(offset, data)
     }
 
-    /// 仅供直接映射的 Buffer 使用,不需要命令缓冲区.
-    pub(super) fn flush_direct(&self, offset: u64, size: u64) -> Result<(), vk::Result> {
-        let size = range_size(self.size(), offset, size);
+    /// 帧数据直接写入映射内存，网格仍由上传批次统一刷新。
+    pub(super) fn write_and_flush<T: Copy>(&mut self, offset: u64, data: &[T]) -> Result<(), vk::Result> {
+        if !matches!(self.upload, UploadMode::Direct) {
+            return Err(vk::Result::ERROR_MEMORY_MAP_FAILED);
+        }
+        self.buffer.write(offset, data)?;
+        let size = size_of_val(data) as u64;
         if size == 0 {
             return Ok(());
-        }
-        if !matches!(self.upload, UploadMode::Direct) || self.buffer.mapped_data().is_null() {
-            return Err(vk::Result::ERROR_MEMORY_MAP_FAILED);
         }
         self.buffer.flush(offset, size)
     }
@@ -216,7 +221,7 @@ impl GpuBuffer {
             return Ok(());
         }
         let src = match &self.upload {
-            UploadMode::Direct => return self.flush_direct(offset, size),
+            UploadMode::Direct => return self.buffer.flush(offset, size),
             UploadMode::Staging(Some(src)) => src,
             UploadMode::Staging(None) => return Err(vk::Result::ERROR_MEMORY_MAP_FAILED),
         };

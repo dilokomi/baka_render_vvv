@@ -1,7 +1,10 @@
+// 仅在编译期校验 Set 1，对象布局按目标平台计算。
+include!(concat!(env!("OUT_DIR"), "/shader_layout.rs"));
+
 use super::context::DeviceContext;
 use communication::object::ObjectType;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use ash::vk;
 use strum::{EnumCount, IntoEnumIterator, VariantArray};
@@ -19,48 +22,41 @@ enum DescriptorSetLayoutId {
     Texture,
 }
 
-static OBJECT_BINDINGS: LazyLock<[vk::DescriptorSetLayoutBinding<'static>; ObjectType::COUNT]> = LazyLock::new(|| {
-    std::array::from_fn(|i| {
-        vk::DescriptorSetLayoutBinding::default()
-            .binding(ObjectType::VARIANTS[i].binding())
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX)
-    })
-});
+type Binding = vk::DescriptorSetLayoutBinding<'static>;
+
+const fn binding(index: u32, ty: vk::DescriptorType, stages: vk::ShaderStageFlags) -> Binding {
+    Binding {
+        binding: index,
+        descriptor_type: ty,
+        descriptor_count: 1,
+        stage_flags: stages,
+        p_immutable_samplers: std::ptr::null(),
+        _marker: std::marker::PhantomData,
+    }
+}
+
+static OBJECT_BINDINGS: [Binding; ObjectType::COUNT] = {
+    let mut bindings = [binding(0, vk::DescriptorType::STORAGE_BUFFER, vk::ShaderStageFlags::VERTEX); ObjectType::COUNT];
+    let mut i = 0;
+    while i < bindings.len() {
+        bindings[i].binding = ObjectType::VARIANTS[i].binding();
+        i += 1;
+    }
+    bindings
+};
 
 impl DescriptorSetLayoutId {
-    fn bindings(self) -> &'static [vk::DescriptorSetLayoutBinding<'static>] {
+    const fn bindings(self) -> &'static [Binding] {
+        use vk::{DescriptorType as Type, ShaderStageFlags as Stage};
+        const CAMERA: &[Binding] = &[binding(0, Type::UNIFORM_BUFFER, Stage::VERTEX)];
+        const TEXTURE: &[Binding] = &[
+            binding(PHOTO_BINDING, Type::COMBINED_IMAGE_SAMPLER, Stage::FRAGMENT),
+            binding(SCENE_COLOR_BINDING, Type::SAMPLED_IMAGE, Stage::FRAGMENT),
+        ];
         match self {
-            //这里不能用::default(),因为trait 方法不能作为编译期常量
-            //TODO 等#![feature(const_default)]进正式版用::default()
-            Self::Camera => &[vk::DescriptorSetLayoutBinding {
-                binding: 0,
-                descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: 1,
-                stage_flags: vk::ShaderStageFlags::VERTEX,
-                p_immutable_samplers: std::ptr::null(),
-                _marker: std::marker::PhantomData,
-            }],
-            Self::Objects => OBJECT_BINDINGS.as_slice(),
-            Self::Texture => &[
-                vk::DescriptorSetLayoutBinding {
-                    binding: PHOTO_BINDING,
-                    descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                    descriptor_count: 1,
-                    stage_flags: vk::ShaderStageFlags::FRAGMENT,
-                    p_immutable_samplers: std::ptr::null(),
-                    _marker: std::marker::PhantomData,
-                },
-                vk::DescriptorSetLayoutBinding {
-                    binding: SCENE_COLOR_BINDING,
-                    descriptor_type: vk::DescriptorType::SAMPLED_IMAGE,
-                    descriptor_count: 1,
-                    stage_flags: vk::ShaderStageFlags::FRAGMENT,
-                    p_immutable_samplers: std::ptr::null(),
-                    _marker: std::marker::PhantomData,
-                },
-            ],
+            Self::Camera => CAMERA,
+            Self::Objects => &OBJECT_BINDINGS,
+            Self::Texture => TEXTURE,
         }
     }
 }

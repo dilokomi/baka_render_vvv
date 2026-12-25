@@ -1,5 +1,5 @@
 use super::binary::ShaderBinary;
-use super::{PipelineDescriptorSetId, SHADER_SPV, ShaderEntry};
+use super::{PipelineDescriptorSetId, ShaderEntry};
 use redb::{Database, ReadableDatabase, TableDefinition, TableHandle};
 use std::{
     collections::BTreeMap,
@@ -20,11 +20,11 @@ pub(super) struct ShaderObjectCache {
 
 impl ShaderObjectCache {
     pub(super) fn new(db: Arc<Database>) -> Result<Self, redb::Error> {
-        let mut hasher = DefaultHasher::new();
-        SHADER_SPV.hash(&mut hasher);
+        let mut hash = DefaultHasher::new();
+        super::super::spirv::bytes().hash(&mut hash);
         let cache = Self {
             db,
-            table_name: format!("{:016x}", hasher.finish()),
+            table_name: format!("{:016x}", hash.finish()),
             layout_hashes: std::array::from_fn(|i| PipelineDescriptorSetId::VARIANTS[i].layout_hash()),
             pending: Mutex::default(),
         };

@@ -121,7 +121,7 @@ impl BakaRender {
         }
         let pools = std::array::from_fn(|i| {
             let layout = <VertexLayout as strum::VariantArray>::VARIANTS[i];
-            MeshPool::new(vulkan_device, layout, 16, 16).expect("Failed to allocate geometry pool")
+            MeshPool::new(vulkan_device, layout).expect("Failed to allocate geometry pool")
         });
         info!("Vulkan initialized successfully with features: {:?}", context.render_features);
         BakaRender {
