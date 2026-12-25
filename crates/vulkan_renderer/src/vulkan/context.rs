@@ -79,6 +79,7 @@ pub(super) struct DeviceContext {
     // vk_mem实现了raii所以不需要放到raw里面
     allocator: vk_mem::Allocator,
     host_image_copy: Option<ash::ext::host_image_copy::Device>,
+    max_sampler_anisotropy: f32,
     texture_limits: HashMap<vk::Format, TextureLimits>,
     raw: RawDevice,
 }
@@ -132,6 +133,10 @@ impl DeviceContext {
         Ok(())
     }
 
+    pub(super) fn max_sampler_anisotropy(&self) -> f32 {
+        self.max_sampler_anisotropy
+    }
+
     pub(super) fn texture_upload_method(&self, format: vk::Format, width: u32, height: u32) -> Option<UploadMethod> {
         self.texture_limits.get(&format)?.upload_method(width, height)
     }
@@ -154,6 +159,12 @@ impl Deref for DeviceContext {
     fn deref(&self) -> &Self::Target {
         &self.raw.device
     }
+}
+
+struct PhysicalDeviceSelection {
+    physical_device: vk::PhysicalDevice,
+    queue_family_index: u32,
+    max_sampler_anisotropy: f32,
 }
 
 pub(super) struct VulkanContext {
@@ -180,8 +191,11 @@ impl VulkanContext {
         let surface_loader = ash::khr::surface::Instance::new(&vulkan_entry, &vulkan_instance);
         let vulkan_surface = unsafe { (proxy.create_surface)(vulkan_instance.handle()) };
 
-        let (vulkan_physical_device, queue_family_index) =
-            Self::pick_physical_device(&vulkan_instance, &surface_loader, vulkan_surface, &mut render_features);
+        let PhysicalDeviceSelection {
+            physical_device: vulkan_physical_device,
+            queue_family_index,
+            max_sampler_anisotropy,
+        } = Self::pick_physical_device(&vulkan_instance, &surface_loader, vulkan_surface, &mut render_features);
 
         let device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index, render_features);
         let raw = RawDevice {
@@ -200,6 +214,7 @@ impl VulkanContext {
             .contains(RenderFeatures::HostImageCopy)
             .then(|| ash::ext::host_image_copy::Device::new(&raw.instance, &raw.device));
         let mut device_context = DeviceContext {
+            max_sampler_anisotropy,
             texture_limits: HashMap::new(),
             allocator,
             host_image_copy,
@@ -251,12 +266,11 @@ impl VulkanContext {
         let mut extension_ptrs: Vec<*const c_char> = Vec::with_capacity(sdl_extensions.len() + 1); //这里是ptr,所有权不在这里
         for extension in sdl_extensions {
             let c_extension = CString::new(extension.as_bytes()).unwrap();
-            if !Self::has_extension(&available_extensions, c_extension.as_c_str()) {
-                panic!(
-                    "The Vulkan extension {} required by SDL was not found",
-                    c_extension.to_str().unwrap()
-                );
-            }
+            assert!(
+                Self::has_extension(&available_extensions, c_extension.as_c_str()),
+                "The Vulkan extension {} required by SDL was not found",
+                c_extension.to_str().unwrap()
+            );
             extension_ptrs.push(c_extension.as_ptr());
             sdl_extension_names.push(c_extension);
         }
@@ -283,16 +297,14 @@ impl VulkanContext {
         surface_loader: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
         render_features: &mut RenderFeatures,
-    ) -> (vk::PhysicalDevice, u32) {
+    ) -> PhysicalDeviceSelection {
         let _span = tracing::info_span!("pick a physical device").entered();
         let mut physical_devices = unsafe {
             vulkan_instance
                 .enumerate_physical_devices()
                 .expect("failed to enumerate physical devices")
         };
-        if physical_devices.is_empty() {
-            panic!("failed to find GPUs with Vulkan support!");
-        }
+        assert!(!physical_devices.is_empty(), "failed to find GPUs with Vulkan support!");
         let mut properties = vk::PhysicalDeviceProperties2::default();
         physical_devices.sort_by_cached_key(|e| {
             unsafe { vulkan_instance.get_physical_device_properties2(*e, &mut properties) };
@@ -358,6 +370,7 @@ impl VulkanContext {
                 Some((*device, queue_family_index, available_extensions))
             })
             .expect("failed to find a suitable GPU!");
+        let max_sampler_anisotropy;
         {
             // scRGB 不强制要求 HDR 元数据,但部分合成器依赖它确定峰值亮度.
             if Self::has_extension(&available_extensions, vk::EXT_HDR_METADATA_NAME) {
@@ -373,6 +386,10 @@ impl VulkanContext {
             unsafe {
                 vulkan_instance.get_physical_device_features2(physical_device, &mut supported_features);
             }
+            assert!(
+                supported_features.features.sampler_anisotropy == vk::TRUE,
+                "Selected GPU does not support samplerAnisotropy"
+            );
             // 仅当设备同时支持扩展和对应特性时才启用.
             let supports_host_image_copy = Self::has_extension(&available_extensions, vk::EXT_HOST_IMAGE_COPY_NAME)
                 && supported_host_image_copy.host_image_copy == vk::TRUE;
@@ -407,6 +424,7 @@ impl VulkanContext {
             );
 
             let physical_device_name = properties.properties.device_name_as_c_str().unwrap().to_string_lossy();
+            max_sampler_anisotropy = properties.properties.limits.max_sampler_anisotropy;
             info!("Selected Physical Device: {:?}", physical_device_name);
             if supports_host_image_copy {
                 let mut layouts = vec![vk::ImageLayout::UNDEFINED; host_copy_properties.copy_dst_layout_count as usize];
@@ -422,7 +440,11 @@ impl VulkanContext {
                 render_features.insert(RenderFeatures::GraphicsPipelineLibraryFastLinking);
             }
         }
-        (physical_device, queue_family_index)
+        PhysicalDeviceSelection {
+            physical_device,
+            queue_family_index,
+            max_sampler_anisotropy,
+        }
     }
     fn find_queue_family_index(
         instance: &ash::Instance,
@@ -497,6 +519,7 @@ impl VulkanContext {
         let mut enabled_features = vk::PhysicalDeviceFeatures2::default()
             .features(
                 vk::PhysicalDeviceFeatures::default()
+                    .sampler_anisotropy(true)
                     .multi_draw_indirect(true)
                     .draw_indirect_first_instance(true),
             )
