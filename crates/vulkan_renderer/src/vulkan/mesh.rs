@@ -68,8 +68,8 @@ impl Geometry {
 
 fn next_capacity(current: u64, used: u64, requested: u64) -> Result<u64, vk::Result> {
     let required = used.checked_add(requested).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
-    // 仅在 VirtualBlock 分配失败后调用。碎片导致失败时，使用率达到 80% 就预留增长空间。
-    if required <= current && u128::from(used) * 5 < u128::from(current) * 4 {
+    // 仅在 VirtualBlock 分配失败后调用。计入本次申请后，实际使用率低于 80% 时仅整理碎片。
+    if u128::from(required) * 5 < u128::from(current) * 4 {
         return Ok(current);
     }
     let mut capacity = current;
