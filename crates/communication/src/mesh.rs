@@ -1,6 +1,6 @@
 pub use super::graphics::layouts::*;
 use glam::{Vec2, Vec4};
-use std::marker::PhantomData;
+use std::{marker::PhantomData, rc::Rc};
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,16 +71,32 @@ pub trait VertexData: crate::sealed::Registered {
     fn streams(&self) -> impl ExactSizeIterator<Item = &[u8]>;
 }
 
+/// 场景提取时读取当前区间，搬迁和分配信息由渲染后端维护。
+pub trait Mesh {
+    fn draw_range(&self) -> MeshRange;
+}
+
 #[derive(Clone, Copy)]
+pub struct MeshRange {
+    pub vertex_offset: i32,
+    pub first_index: u32,
+    pub index_count: u32,
+}
+
 pub struct MeshHandle<T> {
-    pub(crate) index: usize,
+    pub(crate) inner: Rc<dyn Mesh>,
     marker: PhantomData<fn() -> T>,
 }
 impl<T> MeshHandle<T> {
-    pub fn new(index: usize) -> Self {
+    pub fn new(inner: Rc<dyn Mesh>) -> Self {
         Self {
-            index,
+            inner,
             marker: PhantomData,
         }
+    }
+}
+impl<T> Clone for MeshHandle<T> {
+    fn clone(&self) -> Self {
+        Self::new(Rc::clone(&self.inner))
     }
 }

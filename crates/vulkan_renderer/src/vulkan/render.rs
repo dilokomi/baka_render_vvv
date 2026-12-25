@@ -375,7 +375,7 @@ impl BakaRender {
         let output = GraphicsStateKey::output(ColorFormatsId::from_swapchain_format(self.swapchain.format.format));
         self.frames
             .current_mut()
-            .prepare(scene, &self.pools, proj * view, output.map(|_| extent))
+            .prepare(scene, proj * view, output.map(|_| extent))
             .expect("Failed to prepare frame");
         output
     }
@@ -414,6 +414,9 @@ impl BakaRender {
                 .wait_for_fences(&[frame.in_flight], true, u64::MAX)
                 .expect("Failed to wait for the frame fence");
         }
+        for pool in &mut self.pools {
+            pool.frame_completed(self.frames.current_slot());
+        }
         let image = self.swapchain.acquire_next_image(frame.image_available)?;
         Ok(AcquiredFrame { renderer: self, image })
     }
@@ -448,6 +451,9 @@ impl BakaRender {
                 .expect("Failed to submit the draw command buffer");
         }
 
+        for pool in &self.pools {
+            pool.frame_submitted(self.frames.current_slot());
+        }
         self.swapchain.present(self.context.queue, image_index);
         self.frames.advance();
     }

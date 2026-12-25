@@ -1,12 +1,18 @@
 use super::{
     buffer::GpuBuffer,
     context::DeviceContext,
+    frame::MAX_FRAMES_IN_FLIGHT,
     uploader::{UploadBatch, Uploader},
     vertex_input::VertexInput,
 };
 use ash::vk;
-use communication::mesh::{MeshHandle, VertexData, VertexLayout};
-use std::{ops::Range, sync::Arc};
+use communication::mesh::{Mesh, MeshHandle, MeshRange, VertexData, VertexLayout};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 use vk_mem::{VirtualAllocation, VirtualAllocationCreateInfo, VirtualBlock, VirtualBlockCreateInfo};
 
 // 每个块以元素为单位。所有 SoA 属性共享同一个顶点区间。
@@ -24,6 +30,8 @@ fn allocate(block: &mut VirtualBlock, count: u64) -> Result<(VirtualAllocation, 
 // 整块释放也覆盖扩容准备中途失败、临时分配尚未提交的情况。
 struct Block {
     inner: VirtualBlock,
+    // 分配句柄只对所属的 VirtualBlock 有效。重建时随旧块整体丢弃。
+    retired: [Vec<VirtualAllocation>; MAX_FRAMES_IN_FLIGHT],
     capacity: u64,
 }
 impl Block {
@@ -32,7 +40,25 @@ impl Block {
             size: capacity,
             ..Default::default()
         })?;
-        Ok(Self { inner, capacity })
+        Ok(Self {
+            inner,
+            capacity,
+            retired: Default::default(),
+        })
+    }
+
+    fn retire(&mut self, mut allocation: VirtualAllocation, slot: Option<usize>) {
+        if let Some(slot) = slot {
+            self.retired[slot].push(allocation);
+        } else {
+            unsafe { self.inner.free(&mut allocation) };
+        }
+    }
+
+    fn collect(&mut self, slot: usize) {
+        for mut allocation in self.retired[slot].drain(..) {
+            unsafe { self.inner.free(&mut allocation) };
+        }
     }
 }
 impl Drop for Block {
@@ -52,7 +78,7 @@ struct ElementRange {
     len: u64,
 }
 impl Geometry {
-    fn range(self, mesh: &GpuMesh) -> ElementRange {
+    fn range(self, mesh: &MeshAllocation) -> ElementRange {
         match self {
             Self::Vertex => ElementRange {
                 start: mesh.vertex_offset as u64,
@@ -109,9 +135,9 @@ fn merge_copy(copies: &mut Vec<CopyRange>, src: u64, dst: u64, len: u64) {
     }
 }
 
-struct GpuMesh {
-    vertices: VirtualAllocation,
-    indices: VirtualAllocation,
+struct MeshAllocation {
+    vertices: Option<VirtualAllocation>,
+    indices: Option<VirtualAllocation>,
     vertex_offset: i32,
     vertex_count: u64,
     first_index: u32,
@@ -132,6 +158,22 @@ impl PendingRanges {
         }
     }
 
+    // 每个未提交的网格只属于一个区间，删除时可能需要拆开已合并的相邻写入。
+    fn remove(&mut self, start: u64, len: u64) {
+        let end = start + len;
+        let Some(i) = self.0.iter().position(|r| r.contains(&start)) else {
+            return;
+        };
+        let range = self.0.swap_remove(i);
+        debug_assert!(end <= range.end);
+        if range.start < start {
+            self.0.push(range.start..start);
+        }
+        if end < range.end {
+            self.0.push(end..range.end);
+        }
+    }
+
     fn record(&self, batch: &mut UploadBatch<'_>, buf: &GpuBuffer, stride: u64) -> Result<(), vk::Result> {
         for range in &self.0 {
             batch.flush(buf, range.start * stride, (range.end - range.start) * stride)?;
@@ -146,17 +188,94 @@ impl PendingRanges {
     }
 }
 
-pub(super) struct MeshPool {
-    device: Arc<DeviceContext>,
-    layout: VertexLayout,
+struct GpuMesh {
+    registry_index: Cell<usize>,
+    allocator: Rc<RefCell<MeshAllocator>>,
+    allocation: RefCell<MeshAllocation>,
+}
+
+impl Mesh for GpuMesh {
+    fn draw_range(&self) -> MeshRange {
+        let a = self.allocation.borrow();
+        MeshRange {
+            vertex_offset: a.vertex_offset,
+            first_index: a.first_index,
+            index_count: a.index_count,
+        }
+    }
+}
+
+struct MeshAllocator {
+    meshes: Vec<Weak<GpuMesh>>,
     pending_vertices: PendingRanges,
     pending_indices: PendingRanges,
     vertices: Block,
     indices: Block,
+    last_submission: Option<usize>,
+}
+
+impl MeshAllocator {
+    fn new(capacity: u64) -> Result<Self, vk::Result> {
+        Ok(Self {
+            meshes: Vec::new(),
+            pending_vertices: PendingRanges::default(),
+            pending_indices: PendingRanges::default(),
+            vertices: Block::new(capacity)?,
+            indices: Block::new(capacity)?,
+            last_submission: None,
+        })
+    }
+
+    fn collect(&mut self, slot: usize) {
+        self.vertices.collect(slot);
+        self.indices.collect(slot);
+        if self.last_submission == Some(slot) {
+            self.last_submission = None;
+        }
+    }
+
+    fn register(shared: &Rc<RefCell<Self>>, allocation: MeshAllocation) -> Rc<GpuMesh> {
+        let mut pool = shared.borrow_mut();
+        pool.pending_vertices
+            .add(allocation.vertex_offset as u64, allocation.vertex_count);
+        pool.pending_indices
+            .add(allocation.first_index.into(), allocation.index_count.into());
+        let mesh = Rc::new(GpuMesh {
+            registry_index: Cell::new(pool.meshes.len()),
+            allocator: Rc::clone(shared),
+            allocation: RefCell::new(allocation),
+        });
+        pool.meshes.push(Rc::downgrade(&mesh));
+        mesh
+    }
+}
+
+impl Drop for GpuMesh {
+    fn drop(&mut self) {
+        let mut pool = self.allocator.borrow_mut();
+        let a = self.allocation.get_mut();
+        pool.pending_vertices.remove(a.vertex_offset as u64, a.vertex_count);
+        pool.pending_indices.remove(a.first_index.into(), a.index_count.into());
+        let slot = pool.last_submission;
+        pool.vertices.retire(a.vertices.take().unwrap(), slot);
+        pool.indices.retire(a.indices.take().unwrap(), slot);
+        let index = self.registry_index.get();
+        pool.meshes.swap_remove(index);
+        if let Some(moved) = pool.meshes.get(index) {
+            let moved = moved.upgrade().expect("registered mesh must be live");
+            drop(pool);
+            moved.registry_index.set(index);
+        }
+    }
+}
+
+pub(super) struct MeshPool {
+    device: Arc<DeviceContext>,
+    layout: VertexLayout,
+    allocator: Rc<RefCell<MeshAllocator>>,
     buffers: Vec<GpuBuffer>,
     handles: Vec<vk::Buffer>,
     index: GpuBuffer,
-    meshes: Vec<GpuMesh>,
 }
 impl MeshPool {
     pub fn new(device: &Arc<DeviceContext>, layout: VertexLayout) -> Result<Self, vk::Result> {
@@ -176,10 +295,7 @@ impl MeshPool {
         Ok(Self {
             device: Arc::clone(device),
             layout,
-            pending_vertices: PendingRanges::default(),
-            pending_indices: PendingRanges::default(),
-            vertices: Block::new(INITIAL_CAPACITY)?,
-            indices: Block::new(INITIAL_CAPACITY)?,
+            allocator: Rc::new(RefCell::new(MeshAllocator::new(INITIAL_CAPACITY)?)),
             handles: buffers.iter().map(GpuBuffer::handle).collect(),
             buffers,
             index: GpuBuffer::new(
@@ -187,17 +303,40 @@ impl MeshPool {
                 INITIAL_CAPACITY * 2,
                 vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             )?,
-            meshes: Vec::new(),
         })
+    }
+
+    pub(super) fn frame_submitted(&self, slot: usize) {
+        self.allocator.borrow_mut().last_submission = Some(slot);
+    }
+
+    pub(super) fn frame_completed(&mut self, slot: usize) {
+        self.allocator.borrow_mut().collect(slot);
     }
 
     fn grow(&mut self, uploader: &mut Uploader, kind: Geometry, requested: u64) -> Result<(), vk::Result> {
         let started = std::time::Instant::now();
+        // 先持有所有强引用，确保错误返回时也先结束分配器借用。
+        let meshes: Vec<_> = self
+            .allocator
+            .borrow()
+            .meshes
+            .iter()
+            .map(|m| m.upgrade().expect("registered mesh must be live"))
+            .collect();
+        let mut pool = self.allocator.borrow_mut();
+        let MeshAllocator {
+            vertices,
+            indices,
+            pending_vertices,
+            pending_indices,
+            ..
+        } = &mut *pool;
         let (old, buffers, pending, strides, usage) = match kind {
             Geometry::Vertex => (
-                &mut self.vertices,
+                vertices,
                 self.buffers.as_mut_slice(),
-                &mut self.pending_vertices,
+                pending_vertices,
                 VertexInput::for_layout(self.layout)
                     .bindings
                     .iter()
@@ -206,20 +345,20 @@ impl MeshPool {
                 vk::BufferUsageFlags::VERTEX_BUFFER,
             ),
             Geometry::Index => (
-                &mut self.indices,
+                indices,
                 std::slice::from_mut(&mut self.index),
-                &mut self.pending_indices,
+                pending_indices,
                 vec![2],
                 vk::BufferUsageFlags::INDEX_BUFFER,
             ),
         };
-        let (used, fragmented) = pool_usage(self.meshes.iter().map(|mesh| kind.range(mesh)));
+        let (used, fragmented) = pool_usage(meshes.iter().map(|mesh| kind.range(&mesh.allocation.borrow())));
         let capacity = next_capacity(old.capacity, used, requested)?;
         let mut next = Block::new(capacity)?;
-        let mut allocations = Vec::with_capacity(self.meshes.len());
+        let mut allocations = Vec::with_capacity(meshes.len());
         let mut copies = Vec::new();
-        for mesh in &self.meshes {
-            let range = kind.range(mesh);
+        for mesh in &meshes {
+            let range = kind.range(&mesh.allocation.borrow());
             let (allocation, dst) = allocate(&mut next.inner, range.len)?;
             merge_copy(&mut copies, range.start, dst, range.len);
             allocations.push((allocation, dst));
@@ -252,14 +391,15 @@ impl MeshPool {
         }
         buffers.swap_with_slice(&mut replacements);
         pending.0.clear();
-        for (mesh, (allocation, offset)) in self.meshes.iter_mut().zip(allocations) {
+        for (mesh, (allocation, offset)) in meshes.iter().zip(allocations) {
+            let mut mesh = mesh.allocation.borrow_mut();
             match kind {
                 Geometry::Vertex => {
-                    mesh.vertices = allocation;
+                    mesh.vertices = Some(allocation);
                     mesh.vertex_offset = offset as i32;
                 }
                 Geometry::Index => {
-                    mesh.indices = allocation;
+                    mesh.indices = Some(allocation);
                     mesh.first_index = offset as u32;
                 }
             }
@@ -271,7 +411,8 @@ impl MeshPool {
         }
         let old_capacity = old.capacity;
         *old = next;
-        drop(replacements); // 交换后持有旧 Buffer，释放耗时也计入本次搬迁。
+        drop(pool);
+        drop(replacements);
         let elapsed_us = started.elapsed().as_micros();
         let fragmentation = 100.0 * fragmented as f64 / (used + fragmented).max(1) as f64;
         tracing::info!(
@@ -290,15 +431,35 @@ impl MeshPool {
         Ok(())
     }
 
-    fn reserve(&mut self, uploader: &mut Uploader, kind: Geometry, count: u64) -> Result<(VirtualAllocation, u64), vk::Result> {
-        let block = |pool: &mut Self| match kind {
+    fn reserve(
+        &mut self,
+        uploader: &mut Uploader,
+        last_draw: vk::Fence,
+        kind: Geometry,
+        count: u64,
+    ) -> Result<(VirtualAllocation, u64), vk::Result> {
+        let block = |pool: &mut MeshAllocator| match kind {
             Geometry::Vertex => allocate(&mut pool.vertices.inner, count),
             Geometry::Index => allocate(&mut pool.indices.inner, count),
         };
-        match block(self) {
+        let mut pool = self.allocator.borrow_mut();
+        let mut result = block(&mut pool);
+        // 空池分配失败时，等同一队列最后一次绘制完成，复用所有帧槽的区间。
+        if matches!(result, Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
+            && pool.meshes.is_empty()
+            && pool.last_submission.is_some()
+        {
+            unsafe { self.device.wait_for_fences(&[last_draw], true, u64::MAX)? };
+            for slot in 0..MAX_FRAMES_IN_FLIGHT {
+                pool.collect(slot);
+            }
+            result = block(&mut pool);
+        }
+        drop(pool);
+        match result {
             Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {
                 self.grow(uploader, kind, count)?;
-                block(self)
+                block(&mut self.allocator.borrow_mut())
             }
             result => result,
         }
@@ -314,19 +475,22 @@ impl MeshPool {
         assert_eq!(self.layout, V::LAYOUT);
         let count = vertices.count();
         assert!(count > 0 && !indices.is_empty() && indices.iter().all(|&i| usize::from(i) < count));
-        // 首次追加可能与上一帧读取共享非一致性内存原子。所有绘制共用同一队列。
-        if !self.meshes.is_empty()
-            && self.pending_vertices.0.is_empty()
-            && self.buffers.iter().chain([&self.index]).any(GpuBuffer::non_coherent_direct)
+        // 延迟复用保护元素区间，非一致性直写仍需避免与 GPU 读取共享内存原子。
         {
-            unsafe { self.device.wait_for_fences(&[last_draw], true, u64::MAX)? };
+            let pool = self.allocator.borrow();
+            if pool.last_submission.is_some()
+                && pool.pending_vertices.0.is_empty()
+                && self.buffers.iter().chain([&self.index]).any(GpuBuffer::non_coherent_direct)
+            {
+                unsafe { self.device.wait_for_fences(&[last_draw], true, u64::MAX)? };
+            }
         }
-        let (mut v, vertex_offset) = self.reserve(uploader, Geometry::Vertex, count as u64)?;
-        let (mut i, first_index) = match self.reserve(uploader, Geometry::Index, indices.len() as u64) {
+        let (mut v, vertex_offset) = self.reserve(uploader, last_draw, Geometry::Vertex, count as u64)?;
+        let (mut i, first_index) = match self.reserve(uploader, last_draw, Geometry::Index, indices.len() as u64) {
             Ok(range) => range,
             Err(err) => {
                 unsafe {
-                    self.vertices.inner.free(&mut v);
+                    self.allocator.borrow_mut().vertices.inner.free(&mut v);
                 }
                 return Err(err);
             }
@@ -344,44 +508,34 @@ impl MeshPool {
         })();
         if let Err(err) = result {
             unsafe {
-                self.vertices.inner.free(&mut v);
-                self.indices.inner.free(&mut i);
+                self.allocator.borrow_mut().vertices.inner.free(&mut v);
+                self.allocator.borrow_mut().indices.inner.free(&mut i);
             }
             return Err(err);
         }
-        self.pending_vertices.add(vertex_offset, count as u64);
-        self.pending_indices.add(first_index, indices.len() as u64);
-        let handle = MeshHandle::new(self.meshes.len());
-        self.meshes.push(GpuMesh {
-            vertices: v,
-            indices: i,
-            vertex_count: count as u64,
-            vertex_offset: vertex_offset.try_into().unwrap(),
-            first_index: first_index.try_into().unwrap(),
-            index_count: indices.len().try_into().unwrap(),
-        });
-        Ok(handle)
+        let mesh = MeshAllocator::register(
+            &self.allocator,
+            MeshAllocation {
+                vertices: Some(v),
+                indices: Some(i),
+                vertex_count: count as u64,
+                vertex_offset: vertex_offset.try_into().unwrap(),
+                first_index: first_index.try_into().unwrap(),
+                index_count: indices.len().try_into().unwrap(),
+            },
+        );
+        Ok(MeshHandle::new(mesh))
     }
 
     pub fn flush(&mut self, batch: &mut UploadBatch<'_>) -> Result<(), vk::Result> {
+        let mut pool = self.allocator.borrow_mut();
         for (buf, binding) in self.buffers.iter_mut().zip(&VertexInput::for_layout(self.layout).bindings) {
-            self.pending_vertices.flush(batch, buf, u64::from(binding.stride))?;
+            pool.pending_vertices.flush(batch, buf, u64::from(binding.stride))?;
         }
-        self.pending_indices.flush(batch, &mut self.index, 2)?;
-        self.pending_vertices.0.clear();
-        self.pending_indices.0.clear();
+        pool.pending_indices.flush(batch, &mut self.index, 2)?;
+        pool.pending_vertices.0.clear();
+        pool.pending_indices.0.clear();
         Ok(())
-    }
-
-    pub fn command(&self, index: usize, first_instance: u32) -> vk::DrawIndexedIndirectCommand {
-        let mesh = &self.meshes[index];
-        vk::DrawIndexedIndirectCommand {
-            index_count: mesh.index_count,
-            first_index: mesh.first_index,
-            vertex_offset: mesh.vertex_offset,
-            instance_count: 1,
-            first_instance,
-        }
     }
 
     pub fn bind(&self, device: &ash::Device, cmd: vk::CommandBuffer) {

@@ -1,4 +1,3 @@
-use super::mesh::MeshPool;
 use super::pipeline_layouts_manager::PHOTO_BINDING;
 use super::render_target::RenderTarget;
 use communication::{RenderScene, graphics::GraphicsStateId, object::ObjectType};
@@ -25,6 +24,10 @@ impl FrameManager {
             slots,
             current: FrameIndex::default(),
         }
+    }
+
+    pub(super) fn current_slot(&self) -> usize {
+        self.current.0
     }
 
     pub(super) fn current(&self) -> &FrameResources {
@@ -139,7 +142,6 @@ impl FrameResources {
     pub fn prepare(
         &mut self,
         scene: &RenderScene,
-        pools: &[MeshPool],
         view_proj: Mat4,
         scene_extent: Option<vk::Extent2D>,
     ) -> Result<(), vk::Result> {
@@ -170,16 +172,19 @@ impl FrameResources {
             }
             buffer.write_and_flush(0, src)?;
         }
-        for (i, (_, layout)) in GraphicsStateId::SCENES.into_iter().enumerate() {
-            let draws = &scene.draws[i];
+        for (i, draws) in scene.draws.iter().enumerate() {
             self.ranges[i] = DrawRange {
                 offset: size_of_val(self.commands.as_slice()) as u64,
                 count: draws.len().try_into().unwrap(),
             };
-            let pool = &pools[layout as usize];
             // firstInstance 是对象在对应 SSBO 内的索引，与材质分组和绘制顺序无关。
-            self.commands
-                .extend(draws.iter().map(|item| pool.command(item.mesh, item.object_index)));
+            self.commands.extend(draws.iter().map(|item| vk::DrawIndexedIndirectCommand {
+                index_count: item.mesh.index_count,
+                first_index: item.mesh.first_index,
+                vertex_offset: item.mesh.vertex_offset,
+                instance_count: 1,
+                first_instance: item.object_index,
+            }));
         }
         if self.commands.is_empty() {
             return Ok(());

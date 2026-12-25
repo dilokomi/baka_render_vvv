@@ -35,7 +35,7 @@ pub(super) fn grid<R: Renderer>(renderer: &mut R) -> Vec<Quad> {
     (0..SIDE * SIDE)
         .map(|i| {
             if i % 3 == 1 {
-                return Quad::Uv(uv_mesh);
+                return Quad::Uv(uv_mesh.clone());
             }
             let colored = quad(if i % 3 == 0 { Vec2::ONE } else { photo_size })
                 .with_colors((0..4).map(|_| random_color(&mut rng)).collect());
@@ -58,7 +58,7 @@ pub(super) fn transform(i: usize, elapsed: Duration) -> Mat4 {
 
 impl Quad {
     pub fn draw(&self, scene: &mut RenderScene, model: Mat4) {
-        match *self {
+        match self {
             Self::Color(mesh) => {
                 let object = scene.create_object(ColorObject { model });
                 scene.draw(mesh, graphics::Color, object);
@@ -68,7 +68,7 @@ impl Quad {
                 scene.draw(mesh, graphics::Uv, object);
             }
             Self::ColorUv(mesh, tint) => {
-                let object = scene.create_object(ColorUvObject { model, tint });
+                let object = scene.create_object(ColorUvObject { model, tint: *tint });
                 scene.draw(mesh, graphics::ColorUv, object);
             }
         }

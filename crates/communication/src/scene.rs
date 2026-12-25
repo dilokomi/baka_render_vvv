@@ -1,6 +1,6 @@
 use super::{
     graphics::{GraphicsState, GraphicsStateId},
-    mesh::MeshHandle,
+    mesh::{MeshHandle, MeshRange},
     object::{ObjectData, ObjectType},
 };
 use glam::Mat4;
@@ -22,7 +22,7 @@ pub struct ObjectHandle<T> {
 }
 
 pub struct DrawItem {
-    pub mesh: usize,
+    pub mesh: MeshRange,
     pub object_index: u32,
 }
 
@@ -48,7 +48,8 @@ impl RenderScene {
         }
     }
 
-    pub fn draw<M: GraphicsState>(&mut self, mesh: MeshHandle<M::Layout>, _: M, object: ObjectHandle<M::Object>)
+    /// 记录当前帧的区间快照，提交前不得删除或搬迁场景中的网格。
+    pub fn draw<M: GraphicsState>(&mut self, mesh: &MeshHandle<M::Layout>, _: M, object: ObjectHandle<M::Object>)
     where
         M::Object: ObjectData,
     {
@@ -56,7 +57,7 @@ impl RenderScene {
         debug_assert_eq!(M::ID.object_type(), Some(ty));
         debug_assert!((object.index as usize) < self.objects[ty as usize].len() / ty.stride());
         self.draws[M::ID.scene_index()].push(DrawItem {
-            mesh: mesh.index,
+            mesh: mesh.inner.draw_range(),
             object_index: object.index,
         });
     }

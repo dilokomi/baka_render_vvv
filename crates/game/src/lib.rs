@@ -8,18 +8,36 @@ use camera::Camera;
 use communication::{RenderCamera, RenderScene, Renderer};
 use std::time::Duration;
 
+struct Object {
+    grid_index: usize,
+    quad: scene::Quad,
+}
+
 pub struct Game {
     camera: Camera,
-    quads: Vec<scene::Quad>,
+    objects: Vec<Object>,
     elapsed: Duration,
 }
 impl Game {
     pub fn new<R: Renderer>(renderer: &mut R) -> Self {
         Self {
             camera: Camera::default(),
-            quads: scene::grid(renderer),
+            objects: scene::grid(renderer)
+                .into_iter()
+                .enumerate()
+                .map(|(grid_index, quad)| Object { grid_index, quad })
+                .collect(),
             elapsed: Duration::ZERO,
         }
+    }
+
+    /// 按当前下标删除对象，末尾对象会移到空出的位置。
+    pub fn remove_object(&mut self, index: usize) -> bool {
+        if index >= self.objects.len() {
+            return false;
+        }
+        self.objects.swap_remove(index);
+        true
     }
 
     pub fn update(&mut self, input: &FrameInput, elapsed: Duration) {
@@ -35,8 +53,8 @@ impl Game {
             far: 100.0,
         };
         scene.clear();
-        for (i, quad) in self.quads.iter().enumerate() {
-            quad.draw(scene, scene::transform(i, self.elapsed));
+        for object in &self.objects {
+            object.quad.draw(scene, scene::transform(object.grid_index, self.elapsed));
         }
     }
 }
