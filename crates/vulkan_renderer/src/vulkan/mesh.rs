@@ -66,6 +66,14 @@ impl Geometry {
     }
 }
 
+// 只统计最后一个已分配区间结束之前的空洞，排除池尾的连续空闲空间。
+fn pool_usage(ranges: impl Iterator<Item = ElementRange>) -> (u64, u64) {
+    let (used, end) = ranges.fold((0, 0), |(used, end), range| {
+        (used + range.len, end.max(range.start + range.len))
+    });
+    (used, end - used)
+}
+
 fn next_capacity(current: u64, used: u64, requested: u64) -> Result<u64, vk::Result> {
     let required = used.checked_add(requested).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
     // 仅在 VirtualBlock 分配失败后调用。计入本次申请后，实际使用率低于 80% 时仅整理碎片。
@@ -184,6 +192,7 @@ impl MeshPool {
     }
 
     fn grow(&mut self, uploader: &mut Uploader, kind: Geometry, requested: u64) -> Result<(), vk::Result> {
+        let started = std::time::Instant::now();
         let (old, buffers, pending, strides, usage) = match kind {
             Geometry::Vertex => (
                 &mut self.vertices,
@@ -204,7 +213,7 @@ impl MeshPool {
                 vk::BufferUsageFlags::INDEX_BUFFER,
             ),
         };
-        let used = self.meshes.iter().map(|mesh| kind.range(mesh).len).sum();
+        let (used, fragmented) = pool_usage(self.meshes.iter().map(|mesh| kind.range(mesh)));
         let capacity = next_capacity(old.capacity, used, requested)?;
         let mut next = Block::new(capacity)?;
         let mut allocations = Vec::with_capacity(self.meshes.len());
@@ -222,7 +231,7 @@ impl MeshPool {
             .collect::<Result<Vec<_>, _>>()?;
         if !copies.is_empty() {
             let mut batch = uploader.begin();
-            for ((src, dst), stride) in buffers.iter().zip(&replacements).zip(strides) {
+            for ((src, dst), stride) in buffers.iter().zip(&replacements).zip(strides.iter().copied()) {
                 // 不提前取走 staging，提交失败后旧数据仍可重试。
                 pending.record(&mut batch, src, stride)?;
                 let regions = copies
@@ -260,7 +269,24 @@ impl MeshPool {
                 *handle = buffer.handle();
             }
         }
+        let old_capacity = old.capacity;
         *old = next;
+        drop(replacements); // 交换后持有旧 Buffer，释放耗时也计入本次搬迁。
+        let elapsed_us = started.elapsed().as_micros();
+        let fragmentation = 100.0 * fragmented as f64 / (used + fragmented).max(1) as f64;
+        tracing::info!(
+            layout = ?self.layout,
+            ?kind,
+            elapsed_us,
+            requested,
+            old_capacity,
+            new_capacity = capacity,
+            new_bytes = capacity * strides.iter().sum::<u64>(),
+            copied = used,
+            fragmented,
+            fragmentation = %format_args!("{fragmentation:.2}%"),
+            "Mesh pool rebuilt"
+        );
         Ok(())
     }
 
