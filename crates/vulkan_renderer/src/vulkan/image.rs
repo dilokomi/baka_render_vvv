@@ -23,23 +23,24 @@ const SRGB_FORMATS: &[(ColorType, &[vk::Format])] = &[
 ];
 #[rustfmt::skip]
 const LINEAR_FORMATS: &[(ColorType, &[vk::Format])] = &[
-    (ColorType::L8, &[vk::Format::R8_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
-    (ColorType::La8, &[vk::Format::R8G8_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
-    (ColorType::Rgb8, &[vk::Format::R8G8B8_UNORM, vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
-    (ColorType::Rgba8, &[vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
-    (ColorType::L16, &[vk::Format::R16_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
-    (ColorType::La16, &[vk::Format::R16G16_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
-    (ColorType::Rgb16, &[vk::Format::R16G16B16_UNORM, vk::Format::R16G16B16A16_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
-    (ColorType::Rgba16, &[vk::Format::R16G16B16A16_UNORM, vk::Format::R16G16B16A16_SFLOAT]),
+    (ColorType::L8, &[vk::Format::R8_UNORM]),
+    (ColorType::La8, &[vk::Format::R8G8_UNORM]),
+    (ColorType::Rgb8, &[vk::Format::R8G8B8_UNORM, vk::Format::R8G8B8A8_UNORM]),
+    (ColorType::Rgba8, &[vk::Format::R8G8B8A8_UNORM]),
+    (ColorType::L16, &[vk::Format::R16_UNORM]),
+    (ColorType::La16, &[vk::Format::R16G16_UNORM]),
+    (ColorType::Rgb16, &[vk::Format::R16G16B16_UNORM, vk::Format::R16G16B16A16_UNORM]),
+    (ColorType::Rgba16, &[vk::Format::R16G16B16A16_UNORM]),
     (ColorType::Rgb32F, &[vk::Format::R16G16B16_SFLOAT, vk::Format::R16G16B16A16_SFLOAT]),
     (ColorType::Rgba32F, &[vk::Format::R16G16B16A16_SFLOAT]),
 ];
 
-pub(super) fn texture_formats() -> impl Iterator<Item = vk::Format> {
+// 每行最后一个格式由 Desktop Baseline 2026 保证，之前的格式是可选优化。
+pub(super) fn texture_formats() -> impl Iterator<Item = (vk::Format, bool)> {
     SRGB_FORMATS
         .iter()
         .chain(LINEAR_FORMATS)
-        .flat_map(|&(_, formats)| formats.iter().copied())
+        .flat_map(|&(_, formats)| formats.iter().rev().enumerate().map(|(i, &format)| (format, i == 0)))
 }
 
 fn candidates(image: &DynamicImage) -> TextureResult<&'static [vk::Format]> {
@@ -94,7 +95,11 @@ impl TexturePlan {
 
     fn prepare(self, mut image: DynamicImage) -> TextureResult<DynamicImage> {
         // 更新时只接受能写入现有格式的输入，避免丢弃 Alpha 或截断 HDR。
-        if !candidates(&image)?.contains(&self.format) {
+        let formats = candidates(&image)?;
+        // 已有浮点纹理仍可接收线性整数输入，无需在创建时回退到浮点格式。
+        let linear_to_float =
+            self.format == vk::Format::R16G16B16A16_SFLOAT && LINEAR_FORMATS.iter().any(|&(_, linear)| linear == formats);
+        if !linear_to_float && !formats.contains(&self.format) {
             return Err(format!("Incompatible texture input: {:?} -> {:?}", image.color(), self.format).into());
         }
         match self.format {
@@ -175,7 +180,7 @@ impl GpuImage {
             .min_filter(vk::Filter::LINEAR)
             .mag_filter(vk::Filter::LINEAR)
             .anisotropy_enable(true)
-            .max_anisotropy(device.max_sampler_anisotropy().min(16.0))
+            .max_anisotropy(16.0)
             .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
@@ -323,5 +328,23 @@ impl Drop for GpuImage {
             self.device.destroy_image_view(self.view, None);
             self.device.allocator().destroy_image(self.handle, &mut self.allocation);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_rgb_stops_at_rgba_unorm() {
+        let mut image = DynamicImage::new_rgb8(1, 1);
+        image.set_color_space(Cicp::SRGB_LINEAR).unwrap();
+        let mut tried = Vec::new();
+        let result = TexturePlan::select(&image, |format, _, _| {
+            tried.push(format);
+            None
+        });
+        assert!(result.is_err());
+        assert_eq!(tried, [vk::Format::R8G8B8_UNORM, vk::Format::R8G8B8A8_UNORM]);
     }
 }

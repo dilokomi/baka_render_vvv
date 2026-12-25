@@ -79,14 +79,13 @@ pub(super) struct DeviceContext {
     // vk_mem实现了raii所以不需要放到raw里面
     allocator: vk_mem::Allocator,
     host_image_copy: Option<ash::ext::host_image_copy::Device>,
-    max_sampler_anisotropy: f32,
     texture_limits: HashMap<vk::Format, TextureLimits>,
     raw: RawDevice,
 }
 
 impl DeviceContext {
     fn query_texture_limits(&mut self, physical: vk::PhysicalDevice) -> Result<(), vk::Result> {
-        for format in texture_formats() {
+        for (format, required) in texture_formats() {
             if self.texture_limits.contains_key(&format) {
                 continue;
             }
@@ -123,6 +122,10 @@ impl DeviceContext {
                 }
             };
             let staging = query(UploadMethod::Staging)?;
+            assert!(
+                !required || staging.is_some(),
+                "GPU does not meet the minimum texture requirements for {format:?} (linear sampling and transfer destination)"
+            );
             let host = if self.host_image_copy.is_some() {
                 query(UploadMethod::Host)?
             } else {
@@ -131,10 +134,6 @@ impl DeviceContext {
             self.texture_limits.insert(format, TextureLimits { host, staging });
         }
         Ok(())
-    }
-
-    pub(super) fn max_sampler_anisotropy(&self) -> f32 {
-        self.max_sampler_anisotropy
     }
 
     pub(super) fn texture_upload_method(&self, format: vk::Format, width: u32, height: u32) -> Option<UploadMethod> {
@@ -164,7 +163,6 @@ impl Deref for DeviceContext {
 struct PhysicalDeviceSelection {
     physical_device: vk::PhysicalDevice,
     queue_family_index: u32,
-    max_sampler_anisotropy: f32,
 }
 
 pub(super) struct VulkanContext {
@@ -194,7 +192,6 @@ impl VulkanContext {
         let PhysicalDeviceSelection {
             physical_device: vulkan_physical_device,
             queue_family_index,
-            max_sampler_anisotropy,
         } = Self::pick_physical_device(&vulkan_instance, &surface_loader, vulkan_surface, &mut render_features);
 
         let device = Self::create_logical_device(&vulkan_instance, vulkan_physical_device, queue_family_index, render_features);
@@ -214,7 +211,6 @@ impl VulkanContext {
             .contains(RenderFeatures::HostImageCopy)
             .then(|| ash::ext::host_image_copy::Device::new(&raw.instance, &raw.device));
         let mut device_context = DeviceContext {
-            max_sampler_anisotropy,
             texture_limits: HashMap::new(),
             allocator,
             host_image_copy,
@@ -326,6 +322,9 @@ impl VulkanContext {
                     );
                     return None;
                 }
+                if properties.properties.limits.max_sampler_anisotropy < 16.0 {
+                    return None;
+                }
                 let available_extensions = unsafe {
                     vulkan_instance
                         .enumerate_device_extension_properties(*device)
@@ -352,7 +351,8 @@ impl VulkanContext {
                     unsafe {
                         vulkan_instance.get_physical_device_features2(*device, &mut supported_features);
                     }
-                    if supported_features.features.multi_draw_indirect != vk::TRUE
+                    if supported_features.features.sampler_anisotropy != vk::TRUE
+                        || supported_features.features.multi_draw_indirect != vk::TRUE
                         || supported_features.features.draw_indirect_first_instance != vk::TRUE
                     {
                         return None;
@@ -369,8 +369,7 @@ impl VulkanContext {
                 }
                 Some((*device, queue_family_index, available_extensions))
             })
-            .expect("failed to find a suitable GPU!");
-        let max_sampler_anisotropy;
+            .expect("Failed to find a suitable GPU: no GPU meets the minimum requirements");
         {
             // scRGB 不强制要求 HDR 元数据,但部分合成器依赖它确定峰值亮度.
             if Self::has_extension(&available_extensions, vk::EXT_HDR_METADATA_NAME) {
@@ -386,10 +385,6 @@ impl VulkanContext {
             unsafe {
                 vulkan_instance.get_physical_device_features2(physical_device, &mut supported_features);
             }
-            assert!(
-                supported_features.features.sampler_anisotropy == vk::TRUE,
-                "Selected GPU does not support samplerAnisotropy"
-            );
             // 仅当设备同时支持扩展和对应特性时才启用.
             let supports_host_image_copy = Self::has_extension(&available_extensions, vk::EXT_HOST_IMAGE_COPY_NAME)
                 && supported_host_image_copy.host_image_copy == vk::TRUE;
@@ -424,7 +419,6 @@ impl VulkanContext {
             );
 
             let physical_device_name = properties.properties.device_name_as_c_str().unwrap().to_string_lossy();
-            max_sampler_anisotropy = properties.properties.limits.max_sampler_anisotropy;
             info!("Selected Physical Device: {:?}", physical_device_name);
             if supports_host_image_copy {
                 let mut layouts = vec![vk::ImageLayout::UNDEFINED; host_copy_properties.copy_dst_layout_count as usize];
@@ -443,7 +437,6 @@ impl VulkanContext {
         PhysicalDeviceSelection {
             physical_device,
             queue_family_index,
-            max_sampler_anisotropy,
         }
     }
     fn find_queue_family_index(
