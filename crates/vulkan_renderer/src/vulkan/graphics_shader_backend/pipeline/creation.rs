@@ -4,7 +4,8 @@ use std::sync::{Arc, OnceLock};
 use strum::{EnumCount, IntoEnumIterator};
 
 use super::{
-    ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineStore, VertexInputId, VertexShader, state,
+    FragmentOutputId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineStore, VertexInputId, VertexShader,
+    state,
 };
 
 impl VertexInputId {
@@ -21,7 +22,7 @@ pub(super) enum LibraryKey {
     VertexInput(VertexInputId),
     PreRasterization(VertexShader, PipelineDescriptorSetId),
     FragmentShader(FragmentShader, PipelineDescriptorSetId),
-    FragmentOutput(ColorFormatsId),
+    FragmentOutput(FragmentOutputId),
 }
 
 impl LibraryKey {
@@ -30,15 +31,15 @@ impl LibraryKey {
             .map(Self::VertexInput)
             .chain(VertexShader::iter().map(|shader| Self::PreRasterization(shader, PipelineDescriptorSetId::Graphics)))
             .chain(FragmentShader::iter().map(|shader| Self::FragmentShader(shader, PipelineDescriptorSetId::Graphics)))
-            .chain(ColorFormatsId::iter().map(Self::FragmentOutput))
+            .chain(FragmentOutputId::all().map(Self::FragmentOutput))
     }
 
     fn for_pipeline(key: GraphicsStateKey) -> [Self; 4] {
         [
             Self::VertexInput(key.input_id()),
-            Self::PreRasterization(key.state.vertex(), PipelineDescriptorSetId::Graphics),
-            Self::FragmentShader(key.state.fragment(), PipelineDescriptorSetId::Graphics),
-            Self::FragmentOutput(key.color_formats),
+            Self::PreRasterization(key.vertex(), PipelineDescriptorSetId::Graphics),
+            Self::FragmentShader(key.fragment(), PipelineDescriptorSetId::Graphics),
+            Self::FragmentOutput(key.fragment_output_id()),
         ]
     }
 }
@@ -48,7 +49,7 @@ pub(super) struct PipelineLibraries {
     vertex_input: [OnceLock<vk::Pipeline>; VertexInputId::COUNT],
     pre_rasterization: [[OnceLock<vk::Pipeline>; PipelineDescriptorSetId::COUNT]; VertexShader::COUNT],
     fragment_shader: [[OnceLock<vk::Pipeline>; PipelineDescriptorSetId::COUNT]; FragmentShader::COUNT],
-    fragment_output: [OnceLock<vk::Pipeline>; ColorFormatsId::COUNT],
+    fragment_output: [OnceLock<vk::Pipeline>; FragmentOutputId::COUNT],
 }
 
 impl PipelineLibraries {
@@ -67,7 +68,7 @@ impl PipelineLibraries {
             LibraryKey::VertexInput(id) => &self.vertex_input[id.index()],
             LibraryKey::PreRasterization(shader, layout) => &self.pre_rasterization[shader as usize][layout as usize],
             LibraryKey::FragmentShader(shader, layout) => &self.fragment_shader[shader as usize][layout as usize],
-            LibraryKey::FragmentOutput(id) => &self.fragment_output[id as usize],
+            LibraryKey::FragmentOutput(id) => &self.fragment_output[id.index()],
         }
     }
 
@@ -118,15 +119,11 @@ impl PipelineStore {
         let _span = tracing::info_span!("create_pipeline").entered();
 
         let shader_stages = [
-            state::shader_stage(
-                self.shader_module,
-                vk::ShaderStageFlags::VERTEX,
-                key.state.vertex().entry_point(),
-            ),
+            state::shader_stage(self.shader_module, vk::ShaderStageFlags::VERTEX, key.vertex().entry_point()),
             state::shader_stage(
                 self.shader_module,
                 vk::ShaderStageFlags::FRAGMENT,
-                key.state.fragment().entry_point(),
+                key.fragment().entry_point(),
             ),
         ];
         let vertex_input_info = key.input_id().state();
@@ -134,9 +131,12 @@ impl PipelineStore {
         let viewport_state_info = vk::PipelineViewportStateCreateInfo::default();
         let rasterizer_info = state::rasterization();
         let multisampling_info = state::multisample();
-        let color_blend_attachments = [state::color_attachment()];
-        let color_blend_info = state::color_blend(&color_blend_attachments);
-        let mut pipeline_rendering_create_info = state::rendering(key.color_formats);
+        let fragment_output_id = key.fragment_output_id();
+        let color_blend_info = state::color_blend(fragment_output_id);
+        let mut locations = fragment_output_id.location_info();
+        let attachment_formats = fragment_output_id.formats();
+        let mut rendering = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&attachment_formats[..fragment_output_id.count()]);
         let dynamic_state_info = state::dynamic_states();
 
         let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
@@ -152,7 +152,8 @@ impl PipelineStore {
                 self.pipeline_layouts_manager
                     .pipeline_layout(PipelineDescriptorSetId::Graphics),
             )
-            .push_next(&mut pipeline_rendering_create_info);
+            .push_next(&mut rendering)
+            .push_next(&mut locations);
 
         self.create_pipeline(pipeline_info)
             .expect("Failed to create a graphics pipeline")
@@ -226,14 +227,17 @@ impl PipelineStore {
         self.create_library(Parts::FRAGMENT_SHADER, info)
     }
 
-    fn create_fragment_output(&self, formats: ColorFormatsId) -> vk::Pipeline {
+    fn create_fragment_output(&self, fragment_output_id: FragmentOutputId) -> vk::Pipeline {
         let multisample = state::multisample();
-        let attachments = [state::color_attachment()];
-        let blend = state::color_blend(&attachments);
-        let mut rendering = state::rendering(formats);
+        let blend = state::color_blend(fragment_output_id);
+        let mut locations = fragment_output_id.location_info();
+        let attachment_formats = fragment_output_id.formats();
+        let mut rendering = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&attachment_formats[..fragment_output_id.count()]);
         let info = vk::GraphicsPipelineCreateInfo::default()
             .multisample_state(&multisample)
             .color_blend_state(&blend)
+            .push_next(&mut locations)
             .push_next(&mut rendering);
         self.create_library(Parts::FRAGMENT_OUTPUT_INTERFACE, info)
     }

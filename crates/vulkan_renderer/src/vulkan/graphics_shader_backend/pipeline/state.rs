@@ -1,7 +1,7 @@
 use ash::vk;
 use std::ffi::CStr;
 
-use super::ColorFormatsId;
+use super::FragmentOutputId;
 
 const VERTEX_INPUT_STATES: [vk::DynamicState; 2] = [
     vk::DynamicState::PRIMITIVE_TOPOLOGY,
@@ -67,18 +67,16 @@ pub(super) fn multisample() -> vk::PipelineMultisampleStateCreateInfo<'static> {
         .rasterization_samples(vk::SampleCountFlags::TYPE_1)
 }
 
-pub(super) fn color_attachment() -> vk::PipelineColorBlendAttachmentState {
-    vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA)
-        .blend_enable(false)
-}
-
-pub(super) fn color_blend(attachments: &[vk::PipelineColorBlendAttachmentState]) -> vk::PipelineColorBlendStateCreateInfo<'_> {
-    vk::PipelineColorBlendStateCreateInfo::default()
-        .logic_op_enable(false)
-        .attachments(attachments)
-}
-
-pub(super) fn rendering(formats: ColorFormatsId) -> vk::PipelineRenderingCreateInfo<'static> {
-    vk::PipelineRenderingCreateInfo::default().color_attachment_formats(formats.formats())
+pub(super) fn color_blend(fragment_output_id: FragmentOutputId) -> vk::PipelineColorBlendStateCreateInfo<'static> {
+    const STATES: [vk::PipelineColorBlendAttachmentState; 2] = [vk::PipelineColorBlendAttachmentState {
+        blend_enable: vk::FALSE,
+        src_color_blend_factor: vk::BlendFactor::ONE,
+        dst_color_blend_factor: vk::BlendFactor::ZERO,
+        color_blend_op: vk::BlendOp::ADD,
+        src_alpha_blend_factor: vk::BlendFactor::ONE,
+        dst_alpha_blend_factor: vk::BlendFactor::ZERO,
+        alpha_blend_op: vk::BlendOp::ADD,
+        color_write_mask: vk::ColorComponentFlags::RGBA,
+    }; 2];
+    vk::PipelineColorBlendStateCreateInfo::default().attachments(&STATES[..fragment_output_id.count()])
 }

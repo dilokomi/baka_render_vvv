@@ -106,69 +106,47 @@ macro_rules! fragment_shaders {
     };
 }
 
-macro_rules! graphics_states {
-    (@type None) => { () };
-    (@type $object:ident) => { $object };
-    (@layout None) => { () };
-    (@layout $layout:ident) => { layouts::$layout };
-    (@layout_id None) => { None };
-    (@layout_id $layout:ident) => { Some(VertexLayout::$layout) };
-    (@object None) => { None };
-    (@object $object:ident) => { Some(<$object as ObjectData>::TYPE) };
-    ($($name:ident => ($layout:ident, $object:ident, $vs:ident, $fs:ident)),+ $(,)?) => {
+macro_rules! state_id {
+    ($id:ident { $($name:ident => ($vs:ident, $fs:ident)),+ $(,)? }) => {
         #[repr(usize)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, EnumCount, EnumIter, VariantArray)]
-        pub enum GraphicsStateId { $($name),+ }
-        impl GraphicsStateId {
-            pub const fn layout(self) -> Option<VertexLayout> {
-                match self { $(Self::$name => graphics_states!(@layout_id $layout),)+ }
-            }
-            pub const fn object_type(self) -> Option<ObjectType> {
-                match self { $(Self::$name => graphics_states!(@object $object),)+ }
-            }
+        pub enum $id { $($name),+ }
+        impl $id {
             pub const fn vertex(self) -> VertexShader {
                 match self { $(Self::$name => VertexShader::$vs,)+ }
             }
             pub const fn fragment(self) -> FragmentShader {
                 match self { $(Self::$name => FragmentShader::$fs,)+ }
             }
-            // 按注册顺序生成紧凑的场景索引，全屏状态不占用间接绘制槽位。
-            pub const SCENE_COUNT: usize = 0 $(+ Self::$name.layout().is_some() as usize)+;
-            pub const SCENES: [(Self, VertexLayout); Self::SCENE_COUNT] = {
-                use strum::VariantArray;
-                let mut scenes = [(Self::VARIANTS[0], VertexLayout::VARIANTS[0]); Self::SCENE_COUNT];
-                let mut i = 0;
-                $(if let Some(layout) = Self::$name.layout() {
-                    scenes[i] = (Self::$name, layout);
-                    i += 1;
-                })+
-                assert!(i == Self::SCENE_COUNT);
-                scenes
-            };
-            pub const fn scene_index(self) -> usize {
-                use strum::EnumCount;
-                const SLOTS: [usize; GraphicsStateId::COUNT] = {
-                    let mut slots = [usize::MAX; GraphicsStateId::COUNT];
-                    let mut i = 0;
-                    while i < GraphicsStateId::SCENE_COUNT {
-                        slots[GraphicsStateId::SCENES[i].0 as usize] = i;
-                        i += 1;
-                    }
-                    slots
-                };
-                let slot = SLOTS[self as usize];
-                assert!(slot != usize::MAX, "fullscreen state has no draw range");
-                slot
+        }
+    };
+}
+
+macro_rules! scene_states {
+    ($($name:ident => ($layout:ident, $object:ident, $vs:ident, $fs:ident)),+ $(,)?) => {
+        state_id!(SceneStateId { $($name => ($vs, $fs)),+ });
+        impl SceneStateId {
+            pub const fn layout(self) -> VertexLayout {
+                match self { $(Self::$name => VertexLayout::$layout,)+ }
+            }
+            pub const fn object_type(self) -> ObjectType {
+                match self { $(Self::$name => <$object as ObjectData>::TYPE,)+ }
             }
         }
         $(
             pub struct $name;
             impl crate::sealed::Registered for $name {}
-            impl GraphicsState for $name {
-                type Layout = graphics_states!(@layout $layout);
-                type Object = graphics_states!(@type $object);
-                const ID: GraphicsStateId = GraphicsStateId::$name;
+            impl SceneState for $name {
+                type Layout = layouts::$layout;
+                type Object = $object;
+                const ID: SceneStateId = SceneStateId::$name;
             }
         )+
+    };
+}
+
+macro_rules! post_process_states {
+    ($($name:ident => ($vs:ident, $fs:ident)),+ $(,)?) => {
+        state_id!(PostProcessStateId { $($name => ($vs, $fs)),+ });
     };
 }

@@ -7,10 +7,10 @@ use layouts::VertexLayout;
 use std::ffi::CStr;
 use strum_macros::{EnumCount, EnumIter, IntoStaticStr, VariantArray};
 
-pub trait GraphicsState: crate::sealed::Registered {
+pub trait SceneState: crate::sealed::Registered {
     type Layout;
     type Object;
-    const ID: GraphicsStateId;
+    const ID: SceneStateId;
 }
 
 vertex_layouts! {
@@ -41,11 +41,13 @@ fragment_shaders! {
     fragOutputUnorm,
 }
 
-graphics_states! {
-    //              顶点布局  对象类型       VS              FS
-    Color       => (Color,   ColorObject,   vertColor,      fragColor),
-    Uv          => (Uv,      UvObject,      vertUv,         fragUv),
-    ColorUv     => (ColorUv, ColorUvObject, vertColorUv,    fragColorUv),
-    OutputSrgb  => (None,    None,          vertFullscreen, fragOutputSrgb),
-    OutputUnorm => (None,    None,          vertFullscreen, fragOutputUnorm),
+scene_states! {
+    Color   => (Color,   ColorObject,   vertColor,   fragColor),
+    Uv      => (Uv,      UvObject,      vertUv,      fragUv),
+    ColorUv => (ColorUv, ColorUvObject, vertColorUv, fragColorUv),
+}
+
+post_process_states! {
+    OutputSrgb  => (vertFullscreen, fragOutputSrgb),
+    OutputUnorm => (vertFullscreen, fragOutputUnorm),
 }

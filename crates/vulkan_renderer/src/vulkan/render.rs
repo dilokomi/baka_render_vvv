@@ -3,10 +3,10 @@ use super::image::GpuImage;
 use super::mesh::MeshPool;
 use super::uploader::Uploader;
 use ash::vk;
-use communication::graphics::GraphicsStateId;
+use communication::graphics::SceneStateId;
 use communication::{WindowProxy, WindowState};
 use glam::camera::rh;
-use strum::EnumCount;
+use strum::{EnumCount, IntoEnumIterator};
 
 use std::sync::Arc;
 
@@ -189,7 +189,7 @@ impl BakaRender {
                 .expect("Failed to create a descriptor pool")
         }
     }
-    fn record_command_buffer(&mut self, image_index: ImageIndex, output: Option<GraphicsStateKey>) {
+    fn record_command_buffer(&mut self, image_index: ImageIndex, sdr_post_process: Option<GraphicsStateKey>) {
         let target = self.swapchain.image(image_index);
         let image = target.image;
         let device = &self.context.vulkan_device;
@@ -214,12 +214,20 @@ impl BakaRender {
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
         );
 
+        let local_read = device.local_read();
+        let format = ColorFormatsId::from_swapchain_format(self.swapchain.format.format);
+        let is_sdr = sdr_post_process.is_some();
+        let scene_layout = if is_sdr {
+            vk::ImageLayout::RENDERING_LOCAL_READ_KHR
+        } else {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        };
         // scRGB 的场景附件就是交换链
         let scene_view = if let Some(scene) = &frame.scene_color {
             self.transition_image_layout(
                 scene.image,
                 vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                scene_layout,
                 vk::AccessFlags2::NONE,
                 vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                 vk::PipelineStageFlags2::NONE,
@@ -236,12 +244,22 @@ impl BakaRender {
             },
         };
 
-        let attachment_infos = [vk::RenderingAttachmentInfo::default()
+        let scene_attachment = vk::RenderingAttachmentInfo::default()
             .image_view(scene_view)
-            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .image_layout(scene_layout)
             .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .clear_value(CLEAR_VALUE)];
+            .store_op(if is_sdr {
+                vk::AttachmentStoreOp::DONT_CARE
+            } else {
+                vk::AttachmentStoreOp::STORE
+            })
+            .clear_value(CLEAR_VALUE);
+        let sdr_post_process_attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(target.view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let attachment_infos = [scene_attachment, sdr_post_process_attachment];
         let render_area = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: self.swapchain.extent,
@@ -249,9 +267,12 @@ impl BakaRender {
         let rendering_info = vk::RenderingInfo::default()
             .render_area(render_area)
             .layer_count(1)
-            .color_attachments(&attachment_infos);
+            .color_attachments(&attachment_infos[..if is_sdr { 2 } else { 1 }]);
         unsafe {
             device.cmd_begin_rendering(command_buffer, &rendering_info);
+            if is_sdr {
+                local_read.cmd_set_rendering_attachment_locations(command_buffer, &GraphicsStateKey::scene_location_info(format));
+            }
 
             device.cmd_set_viewport_with_count(
                 command_buffer,
@@ -282,13 +303,14 @@ impl BakaRender {
             );
             let stride = size_of::<vk::DrawIndexedIndirectCommand>() as u32;
             let mut bound_layout = None;
-            for (i, (state, layout)) in GraphicsStateId::SCENES.into_iter().enumerate() {
-                let group = &frame.ranges[i];
+            for scene_state in SceneStateId::iter() {
+                let group = &frame.scene_ranges[scene_state as usize];
                 if group.count == 0 {
                     continue;
                 }
                 self.shader_backend
-                    .bind_graphics_state(command_buffer, GraphicsStateKey::scene(state));
+                    .bind_graphics_state(command_buffer, GraphicsStateKey::Scene(scene_state, format));
+                let layout = scene_state.layout();
                 if bound_layout != Some(layout) {
                     self.pools[layout as usize].bind(device, command_buffer);
                     bound_layout = Some(layout);
@@ -306,37 +328,27 @@ impl BakaRender {
                     first += count;
                 }
             }
-            device.cmd_end_rendering(command_buffer);
         }
-        if let Some(key) = output {
-            let scene = frame.scene_color.as_ref().expect("SDR output requires a scene attachment");
-            self.transition_image_layout(
-                scene.image,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            );
-            let attachments = [vk::RenderingAttachmentInfo::default()
-                .image_view(target.view)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .store_op(vk::AttachmentStoreOp::STORE)];
-            let output_info = vk::RenderingInfo::default()
-                .render_area(render_area)
-                .layer_count(1)
-                .color_attachments(&attachments);
+        if let Some(post_process_key) = sdr_post_process {
+            // 同一像素的颜色写入对下一次 draw 的输入附件读取可见，保持附件布局不变。
+            let barriers = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::INPUT_ATTACHMENT_READ)];
+            let dependency = vk::DependencyInfo::default()
+                .dependency_flags(vk::DependencyFlags::BY_REGION)
+                .memory_barriers(&barriers);
             unsafe {
-                device.cmd_begin_rendering(command_buffer, &output_info);
-                self.shader_backend.bind_graphics_state(command_buffer, key);
+                device.cmd_pipeline_barrier2(command_buffer, &dependency);
+                local_read.cmd_set_rendering_attachment_locations(command_buffer, &post_process_key.location_info());
+                self.shader_backend.bind_graphics_state(command_buffer, post_process_key);
                 device.cmd_set_cull_mode(command_buffer, vk::CullModeFlags::NONE);
                 // 两个阶段共用 PipelineLayout，Set 2 保持绑定。
                 device.cmd_draw(command_buffer, 3, 1, 0, 0);
-                device.cmd_end_rendering(command_buffer);
             }
         }
+        unsafe { device.cmd_end_rendering(command_buffer) };
         //再把格式换回去用于呈现
         self.transition_image_layout(
             image,
@@ -365,12 +377,13 @@ impl BakaRender {
             camera.near,
             camera.far,
         );
-        let output = GraphicsStateKey::output(ColorFormatsId::from_swapchain_format(self.swapchain.format.format));
+        let format = ColorFormatsId::from_swapchain_format(self.swapchain.format.format);
+        let sdr_post_process = GraphicsStateKey::sdr_post_process(format);
         self.frames
             .current_mut()
-            .prepare(scene, proj * view, output.map(|_| extent))
+            .prepare(scene, proj * view, sdr_post_process.map(|_| extent))
             .expect("Failed to prepare frame");
-        output
+        sdr_post_process
     }
 
     /// 在获取下一张交换链图像前切换后端,返回是否实际切换.
@@ -415,8 +428,8 @@ impl BakaRender {
     }
 
     fn draw_frame(&mut self, image_index: ImageIndex, scene: &RenderScene) {
-        let output = self.prepare_frame(scene);
-        self.record_command_buffer(image_index, output);
+        let sdr_post_process = self.prepare_frame(scene);
+        self.record_command_buffer(image_index, sdr_post_process);
         let frame = self.frames.current();
         let command_buffer = frame.command_buffer;
         let render_finished_semaphore = self.swapchain.image(image_index).render_finished;

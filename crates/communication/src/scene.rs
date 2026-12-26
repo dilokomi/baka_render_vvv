@@ -1,5 +1,5 @@
 use super::{
-    graphics::{GraphicsState, GraphicsStateId},
+    graphics::{SceneState, SceneStateId},
     mesh::{MeshHandle, MeshRange},
     object::{ObjectData, ObjectType},
 };
@@ -30,7 +30,7 @@ pub struct DrawItem {
 pub struct RenderScene {
     pub camera: RenderCamera,
     pub objects: [Vec<u8>; ObjectType::COUNT],
-    pub draws: [Vec<DrawItem>; GraphicsStateId::SCENE_COUNT],
+    pub draws: [Vec<DrawItem>; SceneStateId::COUNT],
 }
 impl RenderScene {
     pub fn clear(&mut self) {
@@ -49,14 +49,14 @@ impl RenderScene {
     }
 
     /// 记录当前帧的区间快照，提交前不得删除或搬迁场景中的网格。
-    pub fn draw<M: GraphicsState>(&mut self, mesh: &MeshHandle<M::Layout>, _: M, object: ObjectHandle<M::Object>)
+    pub fn draw<M: SceneState>(&mut self, mesh: &MeshHandle<M::Layout>, _: M, object: ObjectHandle<M::Object>)
     where
         M::Object: ObjectData,
     {
         let ty = M::Object::TYPE;
-        debug_assert_eq!(M::ID.object_type(), Some(ty));
+        debug_assert_eq!(M::ID.object_type(), ty);
         debug_assert!((object.index as usize) < self.objects[ty as usize].len() / ty.stride());
-        self.draws[M::ID.scene_index()].push(DrawItem {
+        self.draws[M::ID as usize].push(DrawItem {
             mesh: mesh.inner.draw_range(),
             object_index: object.index,
         });

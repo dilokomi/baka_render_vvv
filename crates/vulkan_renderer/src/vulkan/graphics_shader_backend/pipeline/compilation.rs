@@ -1,27 +1,81 @@
 use super::super::compilation::{CompilationBackend, StageRunner};
 use super::creation::LibraryKey;
-use super::{ColorFormatsId, GraphicsStateKey, PipelineStore};
-use communication::graphics::GraphicsStateId;
+use super::{ColorFormatsId, FragmentOutputId, GraphicsStateKey, PipelineStore};
+use communication::graphics::{PostProcessStateId, SceneStateId};
 use std::sync::atomic::Ordering;
-use strum::{EnumCount, VariantArray};
+use strum::{EnumCount, IntoEnumIterator, VariantArray};
+
+// scRGB 直接绘制，每种 SDR 格式各有场景和输出两组输出映射。
+impl FragmentOutputId {
+    pub(super) const COUNT: usize = 1 + 2 * (ColorFormatsId::COUNT - 1);
+
+    pub(super) fn all() -> impl Iterator<Item = Self> {
+        std::iter::once(Self::HdrScene).chain(
+            ColorFormatsId::iter()
+                .skip(1)
+                .flat_map(|f| [Self::SdrScene(f), Self::SdrPostProcess(f)]),
+        )
+    }
+
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::HdrScene => 0,
+            Self::SdrPostProcess(f) => f as usize,
+            Self::SdrScene(f) => ColorFormatsId::COUNT - 1 + f as usize,
+        }
+    }
+}
+
+struct PostProcessSlots {
+    indices: [[usize; PostProcessStateId::COUNT]; ColorFormatsId::COUNT],
+    count: usize,
+}
 
 impl GraphicsStateKey {
-    // 每种材质只编译 FP16 管线，其后是四种 SDR 附件格式的输出管线。
-    pub(super) const COUNT: usize = GraphicsStateId::SCENE_COUNT + ColorFormatsId::COUNT - 1;
+    const SCENE_PIPELINE_COUNT: usize = SceneStateId::COUNT * ColorFormatsId::COUNT;
 
-    fn from_index(index: usize) -> Self {
-        if let Some(&(state, _)) = GraphicsStateId::SCENES.get(index) {
-            return Self::scene(state);
+    // 场景管线按格式和材质直接索引，后处理仅为支持的格式组合分配槽位。
+    const POST_PROCESS_SLOTS: PostProcessSlots = {
+        let mut indices = [[usize::MAX; PostProcessStateId::COUNT]; ColorFormatsId::COUNT];
+        let mut count = 0;
+        let mut format = 0;
+        while format < ColorFormatsId::COUNT {
+            let mut post_process = 0;
+            while post_process < PostProcessStateId::COUNT {
+                let key = Self::PostProcess(PostProcessStateId::VARIANTS[post_process], ColorFormatsId::VARIANTS[format]);
+                if key.fragment_output().is_some() {
+                    indices[format][post_process] = Self::SCENE_PIPELINE_COUNT + count;
+                    count += 1;
+                }
+                post_process += 1;
+            }
+            format += 1;
         }
-        Self::output(ColorFormatsId::VARIANTS[index - GraphicsStateId::SCENE_COUNT + 1]).unwrap()
+        PostProcessSlots { indices, count }
+    };
+
+    pub(super) const COUNT: usize = Self::SCENE_PIPELINE_COUNT + Self::POST_PROCESS_SLOTS.count;
+
+    fn all() -> impl Iterator<Item = Self> {
+        ColorFormatsId::iter().flat_map(|format| {
+            let scenes = SceneStateId::iter().map(move |scene| Self::Scene(scene, format));
+            let post_processes = PostProcessStateId::iter()
+                .map(move |post_process| Self::PostProcess(post_process, format))
+                .filter(|key| key.fragment_output().is_some());
+            scenes.chain(post_processes)
+        })
     }
 }
 
 impl From<GraphicsStateKey> for usize {
     fn from(key: GraphicsStateKey) -> usize {
-        match key.state.layout() {
-            Some(_) => key.state.scene_index(),
-            None => GraphicsStateId::SCENE_COUNT + key.color_formats as usize - 1,
+        match key {
+            GraphicsStateKey::Scene(scene, format) => format as usize * SceneStateId::COUNT + scene as usize,
+            GraphicsStateKey::PostProcess(post_process, format) => {
+                let index = GraphicsStateKey::POST_PROCESS_SLOTS.indices[format as usize][post_process as usize];
+                assert_ne!(index, usize::MAX, "Unsupported post-process and color format combination");
+                index
+            }
         }
     }
 }
@@ -71,7 +125,7 @@ impl CompilationBackend for PipelineStore {
             }
             PipelineStage::Pipelines => {
                 // 每个槽位对应一种完整的状态组合,包括当前渲染路径未使用的组合.
-                let keys = (0..GraphicsStateKey::COUNT).map(GraphicsStateKey::from_index);
+                let keys = GraphicsStateKey::all();
                 runner
                     .run(keys, |store, key| {
                         store.get_or_create_pipeline(key);

@@ -49,8 +49,8 @@ impl ShaderStore {
 
     pub(super) fn bind(&self, cmd: vk::CommandBuffer, key: GraphicsStateKey) {
         let layout = PipelineDescriptorSetId::Graphics;
-        let vertex = self.get_or_create_shader(ShaderEntry::Vertex(key.state.vertex()), layout);
-        let fragment = self.get_or_create_shader(ShaderEntry::Fragment(key.state.fragment()), layout);
+        let vertex = self.get_or_create_shader(ShaderEntry::Vertex(key.vertex()), layout);
+        let fragment = self.get_or_create_shader(ShaderEntry::Fragment(key.fragment()), layout);
         unsafe {
             self.loader.cmd_bind_shaders(
                 cmd,
@@ -58,6 +58,6 @@ impl ShaderStore {
                 &[vertex, fragment],
             );
         }
-        self.set_dynamic_state(cmd, key.input_id(), key.color_formats);
+        self.set_dynamic_state(cmd, key.input_id(), key.fragment_output_id());
     }
 }

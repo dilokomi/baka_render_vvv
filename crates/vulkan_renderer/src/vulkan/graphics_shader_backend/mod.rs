@@ -18,7 +18,7 @@ use shader_object::ShaderStore;
 mod spirv;
 
 use communication::{
-    graphics::{FragmentShader, GraphicsState, GraphicsStateId, OutputSrgb, OutputUnorm, VertexShader},
+    graphics::{FragmentShader, PostProcessStateId, SceneStateId, VertexShader},
     mesh::VertexLayout,
 };
 
@@ -63,43 +63,120 @@ impl ColorFormatsId {
         }
     }
 
-    fn formats(self) -> &'static [vk::Format] {
+    fn format(self) -> vk::Format {
         match self {
-            Self::Rgba16Float => &[vk::Format::R16G16B16A16_SFLOAT],
-            Self::Bgra8Srgb => &[vk::Format::B8G8R8A8_SRGB],
-            Self::Rgba8Srgb => &[vk::Format::R8G8B8A8_SRGB],
-            Self::Bgra8Unorm => &[vk::Format::B8G8R8A8_UNORM],
-            Self::Rgba8Unorm => &[vk::Format::R8G8B8A8_UNORM],
+            Self::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+            Self::Bgra8Srgb => vk::Format::B8G8R8A8_SRGB,
+            Self::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
+            Self::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+            Self::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
         }
     }
 }
+
+// 数组下标是附件索引，值是片元输出位置。输入附件索引始终保持默认映射。
 #[derive(Clone, Copy)]
-pub(super) struct GraphicsStateKey {
-    state: GraphicsStateId,
-    color_formats: ColorFormatsId,
+enum FragmentOutputId {
+    HdrScene,
+    SdrScene(ColorFormatsId),
+    SdrPostProcess(ColorFormatsId),
+}
+
+impl FragmentOutputId {
+    const fn scene(format: ColorFormatsId) -> Self {
+        match format {
+            ColorFormatsId::Rgba16Float => Self::HdrScene,
+            _ => Self::SdrScene(format),
+        }
+    }
+
+    fn count(self) -> usize {
+        self.locations().len()
+    }
+
+    // 管线预编译时使用键中的交换链格式。scRGB 只使用第一个槽位。
+    fn formats(self) -> [vk::Format; 2] {
+        let sdr_format = match self {
+            Self::HdrScene => vk::Format::UNDEFINED,
+            Self::SdrScene(f) | Self::SdrPostProcess(f) => f.format(),
+        };
+        [ColorFormatsId::Rgba16Float.format(), sdr_format]
+    }
+
+    fn locations(self) -> &'static [u32] {
+        match self {
+            Self::HdrScene => &[0],
+            Self::SdrScene(_) => &[0, vk::ATTACHMENT_UNUSED],
+            Self::SdrPostProcess(_) => &[vk::ATTACHMENT_UNUSED, 0],
+        }
+    }
+
+    fn location_info(self) -> vk::RenderingAttachmentLocationInfoKHR<'static> {
+        vk::RenderingAttachmentLocationInfoKHR::default().color_attachment_locations(self.locations())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum GraphicsStateKey {
+    Scene(SceneStateId, ColorFormatsId),
+    PostProcess(PostProcessStateId, ColorFormatsId),
 }
 
 impl GraphicsStateKey {
     fn input_id(self) -> VertexInputId {
-        VertexInputId(self.state.layout())
-    }
-
-    pub(super) fn scene(state: GraphicsStateId) -> Self {
-        debug_assert!(state.layout().is_some());
-        Self {
-            state,
-            color_formats: ColorFormatsId::Rgba16Float,
+        match self {
+            Self::Scene(scene, _) => VertexInputId(Some(scene.layout())),
+            Self::PostProcess(..) => VertexInputId(None),
         }
     }
 
-    pub(super) fn output(color_formats: ColorFormatsId) -> Option<Self> {
-        let state = match color_formats {
+    fn vertex(self) -> VertexShader {
+        match self {
+            Self::Scene(scene, _) => scene.vertex(),
+            Self::PostProcess(post_process, _) => post_process.vertex(),
+        }
+    }
+
+    fn fragment(self) -> FragmentShader {
+        match self {
+            Self::Scene(scene, _) => scene.fragment(),
+            Self::PostProcess(post_process, _) => post_process.fragment(),
+        }
+    }
+
+    const fn fragment_output(self) -> Option<FragmentOutputId> {
+        use PostProcessStateId::{OutputSrgb, OutputUnorm};
+        match self {
+            Self::Scene(_, format) => Some(FragmentOutputId::scene(format)),
+            Self::PostProcess(state @ (OutputSrgb | OutputUnorm), format) => match Self::sdr_post_process(format) {
+                Some(Self::PostProcess(expected, _)) if expected as usize == state as usize => {
+                    Some(FragmentOutputId::SdrPostProcess(format))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    fn fragment_output_id(self) -> FragmentOutputId {
+        self.fragment_output()
+            .expect("Unsupported graphics state and color format combination")
+    }
+
+    pub(super) fn location_info(self) -> vk::RenderingAttachmentLocationInfoKHR<'static> {
+        self.fragment_output_id().location_info()
+    }
+
+    pub(super) fn scene_location_info(format: ColorFormatsId) -> vk::RenderingAttachmentLocationInfoKHR<'static> {
+        FragmentOutputId::scene(format).location_info()
+    }
+
+    pub(super) const fn sdr_post_process(format: ColorFormatsId) -> Option<Self> {
+        let post_process = match format {
             ColorFormatsId::Rgba16Float => return None,
-            ColorFormatsId::Bgra8Srgb | ColorFormatsId::Rgba8Srgb => OutputSrgb::ID,
-            ColorFormatsId::Bgra8Unorm | ColorFormatsId::Rgba8Unorm => OutputUnorm::ID,
+            ColorFormatsId::Bgra8Srgb | ColorFormatsId::Rgba8Srgb => PostProcessStateId::OutputSrgb,
+            ColorFormatsId::Bgra8Unorm | ColorFormatsId::Rgba8Unorm => PostProcessStateId::OutputUnorm,
         };
-        debug_assert!(state.layout().is_none() && state.object_type().is_none());
-        Some(Self { state, color_formats })
+        Some(Self::PostProcess(post_process, format))
     }
 }
 

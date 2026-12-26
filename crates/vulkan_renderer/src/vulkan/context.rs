@@ -78,6 +78,7 @@ pub(super) struct DeviceContext {
     // 字段按声明顺序析构
     // vk_mem实现了raii所以不需要放到raw里面
     allocator: vk_mem::Allocator,
+    local_read: ash::khr::dynamic_rendering_local_read::Device,
     host_image_copy: Option<ash::ext::host_image_copy::Device>,
     texture_limits: HashMap<vk::Format, TextureLimits>,
     raw: RawDevice,
@@ -133,6 +134,10 @@ impl DeviceContext {
 
     pub(super) fn texture_upload_method(&self, format: vk::Format, width: u32, height: u32) -> Option<UploadMethod> {
         self.texture_limits.get(&format)?.upload_method(width, height)
+    }
+
+    pub(super) fn local_read(&self) -> &ash::khr::dynamic_rendering_local_read::Device {
+        &self.local_read
     }
 
     pub(super) fn host_image_copy(&self) -> Option<&ash::ext::host_image_copy::Device> {
@@ -207,13 +212,15 @@ impl VulkanContext {
             unsafe { surface_loader.destroy_surface(vulkan_surface, None) };
             panic!("Failed to create VMA allocator: {err:?}");
         });
+        let local_read = ash::khr::dynamic_rendering_local_read::Device::new(&raw.instance, &raw.device);
         let host_image_copy = render_features
             .contains(RenderFeatures::HostImageCopy)
             .then(|| ash::ext::host_image_copy::Device::new(&raw.instance, &raw.device));
         let device_context = DeviceContext {
-            texture_limits,
             allocator,
+            local_read,
             host_image_copy,
+            texture_limits,
             raw,
         };
         let vulkan_device = Arc::new(device_context);
@@ -324,7 +331,9 @@ impl VulkanContext {
                         .expect("failed to enumerate device extension properties")
                 };
 
-                if !Self::has_extension(&available_extensions, vk::KHR_SWAPCHAIN_NAME) {
+                if !Self::has_extension(&available_extensions, vk::KHR_SWAPCHAIN_NAME)
+                    || !Self::has_extension(&available_extensions, vk::KHR_DYNAMIC_RENDERING_LOCAL_READ_NAME)
+                {
                     return None;
                 }
 
@@ -336,8 +345,9 @@ impl VulkanContext {
                     ;
                     let mut supported_features_1_2 = vk::PhysicalDeviceVulkan12Features::default();
                     let mut supported_features_1_3 = vk::PhysicalDeviceVulkan13Features::default();
-
+                    let mut local_read = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default();
                     let mut supported_features = vk::PhysicalDeviceFeatures2::default()
+                        .push_next(&mut local_read)
                         .push_next(&mut supported_features_1_1)
                         .push_next(&mut supported_features_1_2)
                         .push_next(&mut supported_features_1_3);
@@ -353,7 +363,8 @@ impl VulkanContext {
                     // if supported_features_1_1.shader_draw_parameters != vk::TRUE{
                     //     panic!("Shader draw parameters are not supported by the physical device");
                     // }
-                    if supported_features_1_3.dynamic_rendering != vk::TRUE {
+                    if local_read.dynamic_rendering_local_read != vk::TRUE || supported_features_1_3.dynamic_rendering != vk::TRUE
+                    {
                         return None;
                     }
                     if supported_features_1_3.synchronization2 != vk::TRUE {
@@ -492,7 +503,8 @@ impl VulkanContext {
 
         let use_gpl = render_features.contains(RenderFeatures::GraphicsPipelineLibrary);
         let use_host_copy = render_features.contains(RenderFeatures::HostImageCopy);
-        let mut extension_ptrs = Vec::with_capacity(6);
+        let mut extension_ptrs = Vec::with_capacity(7);
+        extension_ptrs.push(vk::KHR_DYNAMIC_RENDERING_LOCAL_READ_NAME.as_ptr());
         extension_ptrs.push(vk::KHR_SWAPCHAIN_NAME.as_ptr());
         if use_host_copy {
             extension_ptrs.push(vk::EXT_HOST_IMAGE_COPY_NAME.as_ptr());
@@ -530,6 +542,8 @@ impl VulkanContext {
             .push_next(&mut enabled_features_1_1)
             .push_next(&mut enabled_features_1_2)
             .push_next(&mut enabled_features_1_3);
+        let mut local_read = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default().dynamic_rendering_local_read(true);
+        enabled_features = enabled_features.push_next(&mut local_read);
         //上面是必须的features,下面是可选的
         let mut enabled_host_copy = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default().host_image_copy(true);
         if use_host_copy {

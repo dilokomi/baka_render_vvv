@@ -1,6 +1,6 @@
 use super::pipeline_layouts_manager::PHOTO_BINDING;
 use super::render_target::RenderTarget;
-use communication::{RenderScene, graphics::GraphicsStateId, object::ObjectType};
+use communication::{RenderScene, graphics::SceneStateId, object::ObjectType};
 use glam::Mat4;
 use strum::{EnumCount, IntoEnumIterator};
 
@@ -56,7 +56,7 @@ pub(super) struct FrameResources {
     pub objects_set: vk::DescriptorSet,
     pub scene_color: Option<RenderTarget>,
     objects: Vec<GpuBuffer>,
-    pub ranges: [DrawRange; GraphicsStateId::SCENE_COUNT],
+    pub scene_ranges: [DrawRange; SceneStateId::COUNT],
     pub texture_set: vk::DescriptorSet,
     pub indirect: GpuBuffer,
     commands: Vec<vk::DrawIndexedIndirectCommand>,
@@ -121,7 +121,7 @@ impl FrameResources {
             objects_set,
             scene_color: None,
             objects: buffers,
-            ranges: [DrawRange::default(); GraphicsStateId::SCENE_COUNT],
+            scene_ranges: [DrawRange::default(); SceneStateId::COUNT],
             texture_set,
             indirect: GpuBuffer::new_direct_mapped(device, 4096, vk::BufferUsageFlags::INDIRECT_BUFFER)?,
             commands: Vec::new(),
@@ -167,8 +167,8 @@ impl FrameResources {
             }
             buffer.write_and_flush(0, src)?;
         }
-        for (i, draws) in scene.draws.iter().enumerate() {
-            self.ranges[i] = DrawRange {
+        for (range, draws) in self.scene_ranges.iter_mut().zip(&scene.draws) {
+            *range = DrawRange {
                 offset: size_of_val(self.commands.as_slice()) as u64,
                 count: draws.len().try_into().unwrap(),
             };

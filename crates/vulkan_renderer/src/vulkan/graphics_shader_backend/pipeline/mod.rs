@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    ColorFormatsId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager, VertexInputId,
-    VertexShader,
+    ColorFormatsId, FragmentOutputId, FragmentShader, GraphicsStateKey, PipelineDescriptorSetId, PipelineLayoutsManager,
+    VertexInputId, VertexShader,
 };
 use crate::vulkan::context::RenderFeatures;
 use creation::PipelineLibraries;

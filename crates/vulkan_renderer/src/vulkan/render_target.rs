@@ -3,7 +3,7 @@ use super::pipeline_layouts_manager::SCENE_COLOR_BINDING;
 use ash::vk;
 use std::sync::Arc;
 
-/// SDR 场景的线性颜色附件。每个在途帧独占，输出 Pass 用 Load 按像素读取。
+/// SDR 场景的线性颜色附件。每个在途帧独占，输出阶段按像素读取。
 pub(super) struct RenderTarget {
     device: Arc<DeviceContext>,
     allocation: vk_mem::Allocation,
@@ -27,10 +27,16 @@ impl RenderTarget {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED)
+            .usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::INPUT_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+            )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let alloc = vk_mem::AllocationCreateInfo {
             usage: vk_mem::MemoryUsage::AutoPreferDevice,
+            //只有用的到才分配,片上缓存有可能全程不分配
+            preferred_flags: vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
             ..Default::default()
         };
         let (image, allocation) = unsafe { vk_mem::Alloc::create_image(device.allocator(), &info, &alloc)? };
@@ -54,11 +60,11 @@ impl RenderTarget {
         target.view = unsafe { device.create_image_view(&view, None)? };
         let descriptor = [vk::DescriptorImageInfo::default()
             .image_view(target.view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            .image_layout(vk::ImageLayout::RENDERING_LOCAL_READ_KHR)];
         let write = vk::WriteDescriptorSet::default()
             .dst_set(set)
             .dst_binding(SCENE_COLOR_BINDING)
-            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
             .image_info(&descriptor);
         unsafe { device.update_descriptor_sets(&[write], &[]) };
         Ok(target)

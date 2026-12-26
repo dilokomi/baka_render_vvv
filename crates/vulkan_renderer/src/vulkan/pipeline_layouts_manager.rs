@@ -51,7 +51,7 @@ impl DescriptorSetLayoutId {
         const CAMERA: &[Binding] = &[binding(0, Type::UNIFORM_BUFFER, Stage::VERTEX)];
         const TEXTURE: &[Binding] = &[
             binding(PHOTO_BINDING, Type::COMBINED_IMAGE_SAMPLER, Stage::FRAGMENT),
-            binding(SCENE_COLOR_BINDING, Type::SAMPLED_IMAGE, Stage::FRAGMENT),
+            binding(SCENE_COLOR_BINDING, Type::INPUT_ATTACHMENT, Stage::FRAGMENT),
         ];
         match self {
             Self::Camera => CAMERA,
