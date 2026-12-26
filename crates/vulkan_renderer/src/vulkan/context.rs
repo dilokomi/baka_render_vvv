@@ -20,6 +20,7 @@ bitflags! {
         const GraphicsPipelineLibraryFastLinking    = 1<<4;
         ///一些设备支持但是这种情况下不能ShaderReadOnlyOptimal,此时不启用
         const HostImageCopy                         = 1<<5;
+        const DynamicRenderingUnusedAttachments     = 1<<6;
     }
 }
 //这个结构体只用作raii封装,为了保证析构顺序
@@ -410,10 +411,13 @@ impl VulkanContext {
         if Self::has_extension(available_extensions, vk::EXT_HDR_METADATA_NAME) {
             features.insert(RenderFeatures::HDRMetadata);
         }
+        let mut supported_dynamic_rendering_unused_attachments =
+            vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
         let mut supported_host_image_copy = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
         let mut supported_shader_object = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
         let mut supported_graphics_pipeline_library = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
         let mut supported_features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut supported_dynamic_rendering_unused_attachments)
             .push_next(&mut supported_host_image_copy)
             .push_next(&mut supported_shader_object)
             .push_next(&mut supported_graphics_pipeline_library);
@@ -421,6 +425,11 @@ impl VulkanContext {
             vulkan_instance.get_physical_device_features2(physical_device, &mut supported_features);
         }
         // 仅当设备同时支持扩展和对应特性时才启用.
+        if Self::has_extension(available_extensions, vk::EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_NAME)
+            && supported_dynamic_rendering_unused_attachments.dynamic_rendering_unused_attachments == vk::TRUE
+        {
+            features.insert(RenderFeatures::DynamicRenderingUnusedAttachments);
+        }
         let supports_host_image_copy = Self::has_extension(available_extensions, vk::EXT_HOST_IMAGE_COPY_NAME)
             && supported_host_image_copy.host_image_copy == vk::TRUE;
         if Self::has_extension(available_extensions, vk::EXT_SHADER_OBJECT_NAME)
@@ -503,7 +512,7 @@ impl VulkanContext {
 
         let use_gpl = render_features.contains(RenderFeatures::GraphicsPipelineLibrary);
         let use_host_copy = render_features.contains(RenderFeatures::HostImageCopy);
-        let mut extension_ptrs = Vec::with_capacity(7);
+        let mut extension_ptrs = Vec::new();
         extension_ptrs.push(vk::KHR_DYNAMIC_RENDERING_LOCAL_READ_NAME.as_ptr());
         extension_ptrs.push(vk::KHR_SWAPCHAIN_NAME.as_ptr());
         if use_host_copy {
@@ -545,6 +554,12 @@ impl VulkanContext {
         let mut local_read = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default().dynamic_rendering_local_read(true);
         enabled_features = enabled_features.push_next(&mut local_read);
         //上面是必须的features,下面是可选的
+        let mut enabled_dynamic_rendering_unused_attachments =
+            vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default().dynamic_rendering_unused_attachments(true);
+        if render_features.contains(RenderFeatures::DynamicRenderingUnusedAttachments) {
+            extension_ptrs.push(vk::EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_NAME.as_ptr());
+            enabled_features = enabled_features.push_next(&mut enabled_dynamic_rendering_unused_attachments);
+        }
         let mut enabled_host_copy = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default().host_image_copy(true);
         if use_host_copy {
             enabled_features = enabled_features.push_next(&mut enabled_host_copy);

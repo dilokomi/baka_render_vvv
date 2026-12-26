@@ -1,6 +1,7 @@
 mod cache;
 mod compilation;
 mod creation;
+mod slots;
 mod state;
 
 use crate::vulkan::context::DeviceContext;
@@ -17,6 +18,10 @@ use crate::vulkan::context::RenderFeatures;
 use creation::PipelineLibraries;
 use redb::Database;
 
+fn create_slots(count: usize) -> Box<[OnceLock<vk::Pipeline>]> {
+    std::iter::repeat_with(OnceLock::new).take(count).collect()
+}
+
 pub(super) struct PipelineStore {
     vulkan_device: Arc<DeviceContext>,
     pipeline_cache: PipelineCache,
@@ -24,7 +29,8 @@ pub(super) struct PipelineStore {
     libraries: Option<Box<PipelineLibraries>>,
     pipeline_layouts_manager: Arc<PipelineLayoutsManager>,
     /// 每个槽位只发布一次最终管线,直到 GPU 空闲且预热结束后统一销毁.
-    pipelines: [OnceLock<vk::Pipeline>; GraphicsStateKey::COUNT],
+    pipelines: Box<[OnceLock<vk::Pipeline>]>,
+    unused_attachments: bool,
     fast_linking: bool,
     /// 已占用的槽位数,包括正在编译的管线.
     occupied_slot_count: AtomicUsize,
@@ -52,9 +58,15 @@ impl PipelineStore {
                 .expect("Failed to create a shader module")
         };
 
+        let unused_attachments = render_features.contains(RenderFeatures::DynamicRenderingUnusedAttachments);
+        let pipeline_count = if unused_attachments {
+            GraphicsStateKey::COUNT_WITH_UNUSED_ATTACHMENTS
+        } else {
+            GraphicsStateKey::COUNT
+        };
         let libraries = render_features
             .contains(RenderFeatures::GraphicsPipelineLibrary)
-            .then(|| Box::new(PipelineLibraries::new(Arc::clone(&vulkan_device))));
+            .then(|| Box::new(PipelineLibraries::new(Arc::clone(&vulkan_device), unused_attachments)));
         Self {
             libraries,
             vulkan_device,
@@ -63,15 +75,17 @@ impl PipelineStore {
             pipeline_layouts_manager,
             fast_linking: render_features
                 .contains(RenderFeatures::GraphicsPipelineLibrary | RenderFeatures::GraphicsPipelineLibraryFastLinking),
-            pipelines: std::array::from_fn(|_| OnceLock::new()),
+            pipelines: create_slots(pipeline_count),
+            unused_attachments,
             occupied_slot_count: AtomicUsize::new(0),
         }
     }
 
     fn get_or_create_pipeline(&self, key: GraphicsStateKey) -> vk::Pipeline {
-        let index = usize::from(key);
+        let index = key.pipeline_index(self.unused_attachments);
         // get_or_init保证只执行一次(其他会阻塞)
         *self.pipelines[index].get_or_init(|| {
+            let key = key.creation_key(self.unused_attachments);
             self.occupied_slot_count.fetch_add(1, Ordering::Relaxed);
             if self.libraries.is_none() {
                 return self.compile_pipeline(key);
