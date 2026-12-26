@@ -12,6 +12,9 @@ pub(super) struct VertexInput {
 }
 
 impl VertexInput {
+    // Position 固定占一个绑定，每个可选属性再占一个。
+    pub(super) const MAX_BINDINGS: usize = 1 + VertexFlags::all().bits().count_ones() as usize;
+
     // 两种后端和 MeshPool 共用同一份紧密排列的 binding。
     pub(super) fn for_layout(layout: VertexLayout) -> &'static VertexInput {
         static INPUTS: [OnceLock<VertexInput>; VertexLayout::COUNT] = [const { OnceLock::new() }; VertexLayout::COUNT];

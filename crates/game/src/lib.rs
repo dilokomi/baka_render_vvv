@@ -6,16 +6,19 @@ mod scene;
 
 use camera::Camera;
 use communication::{RenderCamera, RenderScene, Renderer};
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 struct Object {
     grid_index: usize,
     quad: scene::Quad,
+    // 待删除列表下标加一，None 表示尚未登记。
+    removal_index: Option<NonZeroUsize>,
 }
 
 pub struct Game {
     camera: Camera,
     objects: Vec<Object>,
+    pending_removals: Vec<usize>,
     elapsed: Duration,
 }
 impl Game {
@@ -25,19 +28,39 @@ impl Game {
             objects: scene::grid(renderer)
                 .into_iter()
                 .enumerate()
-                .map(|(grid_index, quad)| Object { grid_index, quad })
+                .map(|(grid_index, quad)| Object {
+                    grid_index,
+                    quad,
+                    removal_index: None,
+                })
                 .collect(),
+            pending_removals: Vec::new(),
             elapsed: Duration::ZERO,
         }
     }
 
-    /// 按当前下标删除对象，末尾对象会移到空出的位置。
+    /// 按当前下标登记删除，当前帧仍绘制该对象。
     pub fn remove_object(&mut self, index: usize) -> bool {
-        if index >= self.objects.len() {
+        let Some(object) = self.objects.get_mut(index) else {
             return false;
+        };
+        if object.removal_index.is_none() {
+            self.pending_removals.push(index);
+            object.removal_index = NonZeroUsize::new(self.pending_removals.len());
         }
-        self.objects.swap_remove(index);
         true
+    }
+
+    pub fn finish_frame(&mut self) {
+        while let Some(index) = self.pending_removals.pop() {
+            self.objects.swap_remove(index);
+            // 若移入的末尾物体也已登记，修正它在待删除列表中的物体下标。
+            if let Some(moved) = self.objects.get(index)
+                && let Some(position) = moved.removal_index
+            {
+                self.pending_removals[position.get() - 1] = index;
+            }
+        }
     }
 
     pub fn update(&mut self, input: &FrameInput, elapsed: Duration) {

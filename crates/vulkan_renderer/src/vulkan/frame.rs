@@ -38,11 +38,6 @@ impl FrameManager {
         &mut self.slots[self.current.0]
     }
 
-    // 首帧提交前所有帧槽的 fence 均已置位。
-    pub(super) fn last_draw_fence(&self) -> vk::Fence {
-        self.slots[(self.current.0 + MAX_FRAMES_IN_FLIGHT - 1) % MAX_FRAMES_IN_FLIGHT].in_flight
-    }
-
     pub(super) fn advance(&mut self) {
         self.current.0 = (self.current.0 + 1) % MAX_FRAMES_IN_FLIGHT;
     }

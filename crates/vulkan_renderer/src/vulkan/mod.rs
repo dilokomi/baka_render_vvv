@@ -8,6 +8,7 @@ pub(crate) use graphics_shader_backend::StageProgress;
 mod mesh;
 pub(super) mod render;
 mod render_target;
+mod staging_ring;
 mod swapchain;
 mod uploader;
 mod vertex_input;

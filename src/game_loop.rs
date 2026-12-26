@@ -32,7 +32,9 @@ pub(crate) fn run(
         if control.take_backend_toggle() {
             renderer.toggle_backend();
         }
-        let Some(frame) = renderer.begin_frame(&state) else { continue };
+        let Some(frame) = renderer.begin_frame(&state) else {
+            continue;
+        };
         if frame.resumed {
             processor.reset_statistics();
         }
@@ -42,6 +44,7 @@ pub(crate) fn run(
         game.extract_render_scene(&mut scene);
         //控制帧数的sleep也发生在这一步
         frame.draw(&scene);
+        game.finish_frame();
     }
     // BakaRender 在此线程销毁,直到清理结束主线程仍在泵送 SDL 事件.
 }

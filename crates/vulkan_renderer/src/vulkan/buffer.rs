@@ -2,10 +2,6 @@ use super::context::DeviceContext;
 use ash::vk;
 use std::sync::Arc;
 
-pub(super) trait StagingResource {
-    fn take_staging(&mut self) -> Option<RawBuffer>;
-}
-
 pub(super) struct RawBuffer {
     device: Arc<DeviceContext>,
     handle: vk::Buffer,
@@ -20,6 +16,7 @@ impl RawBuffer {
         usage: vk::BufferUsageFlags,
         memory: vk_mem::MemoryUsage,
         extra_flags: vk_mem::AllocationCreateFlags,
+        required_flags: vk::MemoryPropertyFlags,
     ) -> Result<Self, vk::Result> {
         assert!(size > 0, "Buffer size must be nonzero");
         let info = vk::BufferCreateInfo::default()
@@ -28,6 +25,7 @@ impl RawBuffer {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let alloc = vk_mem::AllocationCreateInfo {
             usage: memory,
+            required_flags,
             flags: vk_mem::AllocationCreateFlags::MAPPED
                 | vk_mem::AllocationCreateFlags::HOST_ACCESS_SEQUENTIAL_WRITE
                 | vk_mem::AllocationCreateFlags::STRATEGY_MIN_MEMORY//分配时优先考虑最小内存占用
@@ -44,14 +42,20 @@ impl RawBuffer {
         })
     }
 
-    pub(super) fn staging(device: &Arc<DeviceContext>, size: vk::DeviceSize) -> Result<Self, vk::Result> {
-        Self::new(
+    /// 图片和网格上传共用一致性内存，写入后无需显式刷新。
+    pub(super) fn staging(device: &Arc<DeviceContext>, size: u64) -> Result<Self, vk::Result> {
+        let buffer = Self::new(
             device,
             size,
             vk::BufferUsageFlags::TRANSFER_SRC,
             vk_mem::MemoryUsage::AutoPreferHost,
             vk_mem::AllocationCreateFlags::empty(),
-        )
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        if buffer.mapped_data().is_null() {
+            return Err(vk::Result::ERROR_MEMORY_MAP_FAILED);
+        }
+        Ok(buffer)
     }
 
     pub(super) fn handle(&self) -> vk::Buffer {
@@ -103,8 +107,7 @@ fn range_size(capacity: u64, offset: u64, size: u64) -> u64 {
 
 enum UploadMode {
     Direct,
-    // 首次写入时分配，移交给上传批次后恢复为 None。
-    Staging(Option<RawBuffer>),
+    Staging,
 }
 
 impl UploadMode {
@@ -113,7 +116,7 @@ impl UploadMode {
         if mapped && flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
             Self::Direct
         } else {
-            Self::Staging(None)
+            Self::Staging
         }
     }
 }
@@ -132,6 +135,7 @@ impl GpuBuffer {
             usage | vk::BufferUsageFlags::TRANSFER_DST,
             vk_mem::MemoryUsage::AutoPreferDevice,
             vk_mem::AllocationCreateFlags::HOST_ACCESS_ALLOW_TRANSFER_INSTEAD,
+            vk::MemoryPropertyFlags::empty(),
         )?;
         let allocator = device.allocator();
         let info = allocator.get_allocation_info(&buffer.allocation);
@@ -152,6 +156,7 @@ impl GpuBuffer {
             usage,
             vk_mem::MemoryUsage::AutoPreferDevice,
             vk_mem::AllocationCreateFlags::empty(),
+            vk::MemoryPropertyFlags::empty(),
         )?;
         Ok(Self {
             buffer,
@@ -167,23 +172,16 @@ impl GpuBuffer {
         self.buffer.size
     }
 
-    /// 数据布局由调用方与 shader 约定,offset 以字节为单位.
-    pub(super) fn write<T: Copy>(&mut self, offset: u64, data: &[T]) -> Result<(), vk::Result> {
-        let dst = match &mut self.upload {
-            UploadMode::Direct => &mut self.buffer,
-            UploadMode::Staging(Some(src)) => src,
-            UploadMode::Staging(slot @ None) => {
-                // 首次写入先检查范围，空写入不创建 staging。
-                if range_size(self.buffer.size, offset, size_of_val(data) as u64) == 0 {
-                    return Ok(());
-                }
-                slot.insert(RawBuffer::staging(&self.buffer.device, self.buffer.size)?)
-            }
-        };
-        dst.write(offset, data)
+    pub(super) fn needs_staging(&self) -> bool {
+        matches!(self.upload, UploadMode::Staging)
     }
 
-    /// 帧数据直接写入映射内存，网格仍由上传批次统一刷新。
+    pub(super) fn write_direct(&mut self, offset: u64, bytes: &[u8]) -> Result<(), vk::Result> {
+        debug_assert!(!self.needs_staging());
+        self.buffer.write(offset, bytes)
+    }
+
+    /// 帧槽独占的映射内存可能不一致，写入后仍需刷新。
     pub(super) fn write_and_flush<T: Copy>(&mut self, offset: u64, data: &[T]) -> Result<(), vk::Result> {
         if !matches!(self.upload, UploadMode::Direct) {
             return Err(vk::Result::ERROR_MEMORY_MAP_FAILED);
@@ -194,57 +192,5 @@ impl GpuBuffer {
             return Ok(());
         }
         self.buffer.flush(offset, size)
-    }
-
-    /// Staging 路径要求整个复制区间有效
-    /// 这里传一个闭包是为了按需创建命令缓冲区
-    /// 直接映射的 Buffer 不需要命令缓冲区.
-    pub(super) fn record_upload(
-        &self,
-        command_buffer: impl FnOnce() -> Result<vk::CommandBuffer, vk::Result>,
-        offset: u64,
-        size: u64,
-    ) -> Result<(), vk::Result> {
-        let size = range_size(self.size(), offset, size);
-        if size == 0 {
-            return Ok(());
-        }
-        let src = match &self.upload {
-            UploadMode::Direct => return self.buffer.flush(offset, size),
-            UploadMode::Staging(Some(src)) => src,
-            UploadMode::Staging(None) => return Err(vk::Result::ERROR_MEMORY_MAP_FAILED),
-        };
-        src.flush(offset, size)?;
-        let cmd = command_buffer()?;
-        let regions = [vk::BufferCopy2::default().src_offset(offset).dst_offset(offset).size(size)];
-        let copy = vk::CopyBufferInfo2::default()
-            .src_buffer(src.handle())
-            .dst_buffer(self.handle())
-            .regions(&regions);
-        let barriers = [vk::BufferMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .buffer(self.handle())
-            .offset(offset)
-            .size(size)];
-        let dependency = vk::DependencyInfo::default().buffer_memory_barriers(&barriers);
-        unsafe {
-            self.buffer.device.cmd_copy_buffer2(cmd, &copy);
-            self.buffer.device.cmd_pipeline_barrier2(cmd, &dependency);
-        }
-        Ok(())
-    }
-}
-
-impl StagingResource for GpuBuffer {
-    fn take_staging(&mut self) -> Option<RawBuffer> {
-        match &mut self.upload {
-            UploadMode::Direct => None,
-            UploadMode::Staging(slot) => slot.take(),
-        }
     }
 }

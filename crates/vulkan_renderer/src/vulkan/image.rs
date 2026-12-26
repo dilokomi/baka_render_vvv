@@ -1,5 +1,5 @@
 use super::{
-    buffer::{RawBuffer, StagingResource},
+    buffer::RawBuffer,
     context::{DeviceContext, UploadMethod},
 };
 use ash::vk;
@@ -127,7 +127,6 @@ pub(super) struct GpuImage {
     view: vk::ImageView,
     sampler: vk::Sampler,
     extent: vk::Extent3D,
-    plan: TexturePlan,
     staging: Option<RawBuffer>,
 }
 
@@ -166,7 +165,6 @@ impl GpuImage {
             view: vk::ImageView::null(),
             sampler: vk::Sampler::null(),
             extent,
-            plan,
             staging: None,
         };
         let view_info = vk::ImageViewCreateInfo::default()
@@ -185,7 +183,11 @@ impl GpuImage {
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         texture.sampler = unsafe { device.create_sampler(&sampler_info, None)? };
-        texture.upload(&image)?;
+        match &image {
+            DynamicImage::ImageRgb32F(rgb) => texture.write_pixels(plan.upload, &Vec::<f16>::from_f32_slice(rgb.as_raw())),
+            DynamicImage::ImageRgba32F(rgba) => texture.write_pixels(plan.upload, &Vec::<f16>::from_f32_slice(rgba.as_raw())),
+            _ => texture.write_pixels(plan.upload, image.as_bytes()),
+        }?;
         Ok(texture)
     }
 
@@ -207,35 +209,16 @@ impl GpuImage {
         self.extent.width as f32 / self.extent.height as f32
     }
 
-    /// 整张替换.直接上传前须等待 GPU 对图像的访问结束,
-    /// 复用 staging 前须等待上一次读取它的复制完成.
-    pub(super) fn write(&mut self, image: DynamicImage) -> TextureResult<()> {
-        if image.width() != self.extent.width || image.height() != self.extent.height {
-            return Err("Texture dimensions changed".into());
-        }
-        let image = self.plan.prepare(image)?;
-        self.upload(&image)?;
-        Ok(())
-    }
-
-    fn upload(&mut self, image: &DynamicImage) -> Result<(), vk::Result> {
-        match image {
-            DynamicImage::ImageRgb32F(rgb) => self.write_pixels(&Vec::<f16>::from_f32_slice(rgb.as_raw())),
-            DynamicImage::ImageRgba32F(rgba) => self.write_pixels(&Vec::<f16>::from_f32_slice(rgba.as_raw())),
-            _ => self.write_pixels(image.as_bytes()),
-        }
-    }
-
-    fn write_pixels<T: Copy>(&mut self, pixels: &[T]) -> Result<(), vk::Result> {
-        if self.plan.upload == UploadMethod::Host {
+    fn write_pixels<T: Copy>(&mut self, upload: UploadMethod, pixels: &[T]) -> Result<(), vk::Result> {
+        if upload == UploadMethod::Host {
             let host = self.device.host_image_copy().expect("Host upload requires HostImageCopy");
             return self.upload_host(host, pixels);
         }
-        if self.staging.is_none() {
-            let size = std::mem::size_of_val(pixels) as u64;
-            self.staging = Some(RawBuffer::staging(&self.device, size)?);
-        }
-        self.staging.as_mut().unwrap().write(0, pixels)
+        let size = std::mem::size_of_val(pixels) as u64;
+        let mut staging = RawBuffer::staging(&self.device, size)?;
+        staging.write(0, pixels)?;
+        self.staging = Some(staging);
+        Ok(())
     }
 
     fn layers() -> vk::ImageSubresourceLayers {
@@ -265,17 +248,12 @@ impl GpuImage {
         }
     }
 
+    pub(super) fn staging_handle(&self) -> Option<vk::Buffer> {
+        self.staging.as_ref().map(RawBuffer::handle)
+    }
+
     /// 在图形队列的 Rendering 之外录制整图上传,调用方负责提交.
-    pub(super) fn record_upload(
-        &self,
-        command_buffer: impl FnOnce() -> Result<vk::CommandBuffer, vk::Result>,
-    ) -> Result<(), vk::Result> {
-        if self.plan.upload == UploadMethod::Host {
-            return Ok(());
-        }
-        let staging = self.staging.as_ref().ok_or(vk::Result::ERROR_MEMORY_MAP_FAILED)?;
-        staging.flush(0, vk::WHOLE_SIZE)?;
-        let cmd = command_buffer()?;
+    pub(super) fn record_upload(&self, cmd: vk::CommandBuffer, src: vk::Buffer) {
         let barrier = vk::ImageMemoryBarrier2::default()
             .image(self.handle)
             .subresource_range(Self::range())
@@ -293,7 +271,7 @@ impl GpuImage {
             .image_subresource(Self::layers())
             .image_extent(self.extent)];
         let copy = vk::CopyBufferToImageInfo2::default()
-            .src_buffer(staging.handle())
+            .src_buffer(src)
             .dst_image(self.handle)
             .dst_image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .regions(&regions);
@@ -311,12 +289,9 @@ impl GpuImage {
             self.device
                 .cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&after));
         }
-        Ok(())
     }
-}
 
-impl StagingResource for GpuImage {
-    fn take_staging(&mut self) -> Option<RawBuffer> {
+    pub(super) fn take_staging(&mut self) -> Option<RawBuffer> {
         self.staging.take()
     }
 }

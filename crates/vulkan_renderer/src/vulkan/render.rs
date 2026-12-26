@@ -100,13 +100,10 @@ impl BakaRender {
         .expect("Failed to allocate Vulkan Command Buffers")
         .try_into()
         .expect("Failed to convert the Vulkan Command Buffers to a fixed-size array");
-        let mut uploader = Uploader::new(&context, command_pool.handle);
+        let mut uploader = Uploader::new(&context, command_pool.handle).expect("Failed to create mesh staging ring");
         let mut photo =
             GpuImage::from_file(vulkan_device, UV_TEXTURE).unwrap_or_else(|err| panic!("Failed to load {UV_TEXTURE}: {err}"));
-        let mut batch = uploader.begin();
-        batch.flush_image(&photo).expect("Failed to upload UV texture");
-        batch.release_staging(&mut photo);
-        batch.submit().expect("Failed to submit UV texture");
+        uploader.upload_image(&mut photo).expect("Failed to upload UV texture");
         let layouts = shader_backend.descriptor_set_layouts(PipelineDescriptorSetId::Graphics);
         let frames = FrameManager::new(command_buffers.map(|command_buffer| {
             FrameResources::new(vulkan_device, command_buffer, descriptor_pool, layouts, photo.descriptor())
@@ -177,7 +174,7 @@ impl BakaRender {
         vertices: V,
         indices: &[u16],
     ) -> Result<MeshHandle<V::Layout>, vk::Result> {
-        self.pools[V::LAYOUT as usize].upload(&mut self.uploader, self.frames.last_draw_fence(), vertices, indices)
+        self.pools[V::LAYOUT as usize].upload(&mut self.uploader, vertices, indices)
     }
 
     fn create_descriptor_pool(vulkan_device: &ash::Device) -> vk::DescriptorPool {
@@ -357,11 +354,7 @@ impl BakaRender {
         };
     }
     fn prepare_frame(&mut self, scene: &RenderScene) -> Option<GraphicsStateKey> {
-        let mut batch = self.uploader.begin();
-        for pool in &mut self.pools {
-            pool.flush(&mut batch).expect("Failed to flush geometry");
-        }
-        batch.submit().expect("Failed to submit geometry");
+        self.uploader.submit_meshes().expect("Failed to submit geometry");
         let camera = &scene.camera;
         let view = camera.view;
         let extent = self.swapchain.extent;
@@ -451,7 +444,7 @@ impl BakaRender {
                 .expect("Failed to submit the draw command buffer");
         }
 
-        for pool in &self.pools {
+        for pool in &mut self.pools {
             pool.frame_submitted(self.frames.current_slot());
         }
         self.swapchain.present(self.context.queue, image_index);
